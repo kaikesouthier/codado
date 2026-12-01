@@ -9,7 +9,27 @@ import type { SessionId } from '@/lib/protocol/types';
 import { getUiValue, setUiValue, useUiValue } from '@/lib/uiState';
 
 export type MainView = 'session' | 'home' | 'settings';
-export type SettingsSection = 'general' | 'providers' | 'search' | 'models' | 'permissions' | 'appearance' | 'notifications' | 'keyboard' | 'daemon' | 'about';
+/** One page of Settings (DESIGN.md §6.19): the nav item, the page title and this id are one thing. */
+export type SettingsSection = 'providers' | 'search' | 'defaults' | 'daemon' | 'appearance' | 'notifications' | 'keyboard';
+export const SETTINGS_SECTIONS: readonly SettingsSection[] = ['providers', 'search', 'defaults', 'daemon', 'appearance', 'notifications', 'keyboard'];
+
+/**
+ * Ids of the pages before the 2026-12 regrouping, still accepted wherever an id comes from outside
+ * this build (a stored value, a test): General is gone (its rows live on Appearance and Daemon &
+ * about), Models & defaults and Permissions became Session defaults, About joined the daemon page.
+ */
+const LEGACY_SECTIONS: Record<string, { section: SettingsSection | null; row?: string }> = {
+  general: { section: null },
+  models: { section: 'defaults' },
+  permissions: { section: 'defaults', row: 'permission-mode' },
+  about: { section: 'daemon', row: 'about' },
+};
+
+/** A section id (current or legacy) as a page and an optional row; null keeps the page that is open. */
+export function normalizeSettingsSection(id: string | null | undefined): { section: SettingsSection | null; row?: string } {
+  if (id && (SETTINGS_SECTIONS as readonly string[]).includes(id)) return { section: id as SettingsSection };
+  return (id && LEGACY_SECTIONS[id]) || { section: null };
+}
 
 export const ROUTE_KEY = 'app:view';
 export const SETTINGS_SECTION_KEY = 'app:settings-section';
@@ -59,12 +79,33 @@ export function getMainView(): MainView {
   return getUiValue<MainView>(ROUTE_KEY, 'session');
 }
 
-/** A request to scroll the settings page to a card (value changes on every request). */
-export const SETTINGS_SCROLL_KEY = 'app:settings-scroll';
+/**
+ * The last deliberate `openSettings` request (a new object every time): the page shows `row`
+ * (scrolled into view and flashed once), and Providers focuses a key field that needs one.
+ */
+export const SETTINGS_REQUEST_KEY = 'app:settings-request';
+export interface SettingsRequest {
+  section: SettingsSection;
+  row?: string;
+  at: number;
+}
 
-export function openSettings(section: SettingsSection = 'general'): void {
-  setUiValue(SETTINGS_SECTION_KEY, section);
-  setUiValue(SETTINGS_SCROLL_KEY, { section, at: Date.now() });
+/** The settings page on screen (Providers until another one was opened). */
+export function useSettingsSection(): SettingsSection {
+  const [stored] = useUiValue<string>(SETTINGS_SECTION_KEY, 'providers');
+  return normalizeSettingsSection(stored).section ?? 'providers';
+}
+
+/**
+ * Open Settings. Without a section it returns to the page open last (Providers the first time);
+ * with one (a current or legacy id) it opens that page, and `row` scrolls to one row and flashes it.
+ */
+export function openSettings(section?: SettingsSection | string, row?: string): void {
+  const target = normalizeSettingsSection(section);
+  if (target.section) {
+    setUiValue(SETTINGS_SECTION_KEY, target.section);
+    setUiValue<SettingsRequest>(SETTINGS_REQUEST_KEY, { section: target.section, row: row ?? target.row, at: Date.now() });
+  }
   setUiValue(ROUTE_KEY, 'settings');
 }
 

@@ -5,7 +5,7 @@
  * Lane "shell".
  */
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
-import { DAEMON_PORT_MESSAGE, IPC, type AppCommand, type AppSettings, type CodadoPreloadApi, type PreloadBootInfo, type RestartDaemonResult, type WindowState } from '../src/lib/ipc-contract';
+import { DAEMON_PORT_MESSAGE, IPC, type AppCommand, type AppSettings, type CodadoPreloadApi, type DaemonRestartPlan, type DaemonRestartResult, type PreloadBootInfo, type RestartDaemonResult, type WindowState } from '../src/lib/ipc-contract';
 import { SHELL_IPC } from './channels';
 import { toUploadPayload } from './upload-bytes';
 
@@ -113,6 +113,8 @@ function buildApi(boot: PreloadBootInfo): ShellApi {
     openPath: (path) => invoke(IPC.openPath, path),
 
     restartDaemon: () => invoke<RestartDaemonResult>(SHELL_IPC.restartDaemon),
+    planDaemonRestart: () => invoke<DaemonRestartPlan>(SHELL_IPC.planDaemonRestart),
+    restartDaemonWithHandoff: () => invoke<DaemonRestartResult>(SHELL_IPC.restartDaemonWithHandoff),
 
     window: {
       minimize: () => ipcRenderer.send(IPC.windowMinimize),

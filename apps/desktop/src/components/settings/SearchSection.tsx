@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowUp, ArrowUpRight, Earth, Globe, KeyRound, MoreHorizontal, Play, Trash2 } from 'lucide-react';
+import { ArrowDown, ArrowUp, ArrowUpRight, Globe, KeyRound, MoreHorizontal, Play, Trash2 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { fetchSearchEngines, setSearchKey, testSearchEngine, updateConfig, useConfig, useConnection, useNow } from '@/lib/api';
 import { getBridge } from '@/lib/bridge';
@@ -66,6 +66,26 @@ function statusLine(e: SearchEngineStatus): { text: string; tone: 'ok' | 'warn' 
  * (or the DeepSeek provider's, or a SearXNG address), a free-allowance note, and ⋯ for testing and
  * ordering. Keys go to the daemon via `set_search_key` and are never read back.
  */
+/**
+ * The engines' names for "Search settings" (asked once per connection while Settings is open),
+ * so "brave" finds Brave Search's row without opening the Web search page.
+ */
+export function useSearchEngineNames(): ReadonlyArray<{ id: string; name: string }> {
+  const connected = useConnection().status === 'connected';
+  const [names, setNames] = useState<ReadonlyArray<{ id: string; name: string }>>([]);
+  useEffect(() => {
+    if (!connected) return;
+    let live = true;
+    fetchSearchEngines()
+      .then((list) => live && list && setNames(list.map((e) => ({ id: e.id, name: e.label }))))
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [connected]);
+  return names;
+}
+
 export function SearchSection() {
   const config = useConfig();
   const connected = useConnection().status === 'connected';
@@ -93,14 +113,14 @@ export function SearchSection() {
   };
 
   return (
-    <SettingsCard id="search" icon={<Earth size={16} strokeWidth={1.75} />} title="Web search" description="Keys stay in the daemon's .env, never in the app.">
+    <SettingsCard id="search">
       {engines === null ? (
         <p className="m-0 border-t border-border-subtle px-4 py-4 text-sm text-fg-3">This daemon has no search settings yet. Update it to use them.</p>
       ) : engines === undefined ? (
         <p className="m-0 border-t border-border-subtle px-4 py-4 text-sm text-fg-3">Waiting for the daemon's engine list…</p>
       ) : (
         <>
-          <SetRow label="Search with" help={costText(engines, mode)}>
+          <SetRow row="search-mode" label="Search with" help={costText(engines, mode)}>
             <Segmented<SearchMode>
               label="How engines are used"
               value={mode}
@@ -198,7 +218,7 @@ function EngineRow({
   ) : null;
 
   return (
-    <div data-search-engine={e.id} className="grid grid-cols-1 gap-2 border-t border-border-subtle px-4 py-3">
+    <div id={`settings-row-engine-${e.id}`} data-search-engine={e.id} className="grid grid-cols-1 gap-2 border-t border-border-subtle px-4 py-3">
       <div className="flex min-w-0 items-center gap-2.5">
         <span className="grid size-8 shrink-0 place-items-center rounded-md bg-sunken-2 text-fg-3">
           <Globe size={16} strokeWidth={1.75} aria-hidden />

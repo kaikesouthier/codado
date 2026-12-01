@@ -1,32 +1,45 @@
-import { Box, ChevronsUpDown } from 'lucide-react';
+import { ChevronsUpDown } from 'lucide-react';
 import { updateConfig, useConfig, useFeature, useModel, useModels } from '@/lib/api';
 import { modelLabel, splitModelRef } from '@/lib/format';
-import type { Effort } from '@/lib/protocol/types';
-import { ProviderTile, Switch } from '../common';
+import { PERMISSION_MODES, type Effort, type PermissionMode } from '@/lib/protocol/types';
+import { Kbd, ProviderTile, RadioCard, Tag } from '../common';
 import { openModelPicker } from '../app/route';
 import { EffortSegment } from '../composer/EffortSegment';
+import { MODE_MEANING, MODE_TITLE } from '../header/ModePill';
 import { SetRow, SettingsCard, Unsupported, saveSetting } from './SettingsCard';
 
 /**
- * Settings › Models & defaults (DESIGN.md §6.19): default model (opens the model picker; Enter sets
- * the default) and reasoning effort (only the model's levels; Off is hidden for models with mandatory
- * thinking). Changing these never touches a running session.
+ * Settings › Session defaults (DESIGN.md §6.19): what a new session starts with. Card Model: the
+ * default model (opens the model picker; Enter sets the default) and reasoning effort (only the
+ * model's levels). Card Permissions: the default permission mode as four radio cards, and a
+ * footnote on "Always allow" rules (they belong to one session; the inspector lists them).
+ * Changing a default never touches a running session.
  */
 export function DefaultsSection() {
+  return (
+    <>
+      <ModelCard />
+      <PermissionsCard />
+    </>
+  );
+}
+
+function ModelCard() {
   const config = useConfig();
   const models = useModels();
   const model = useModel(config?.default_model);
   const canWrite = useFeature('update_config') !== false;
   if (!config) {
     return (
-      <SettingsCard id="models" icon={<Box size={16} strokeWidth={1.75} />} title="Defaults for new sessions" description="Changing these never touches a running session.">
+      <SettingsCard id="defaults-model" title="Model" description="Changing these never touches a running session.">
         <Unsupported>This daemon doesn't share its configuration with the app yet. Defaults come from config.toml.</Unsupported>
       </SettingsCard>
     );
   }
   return (
-    <SettingsCard id="models" icon={<Box size={16} strokeWidth={1.75} />} title="Defaults for new sessions" description="Changing these never touches a running session.">
+    <SettingsCard id="defaults-model" title="Model" description="Changing these never touches a running session.">
       <SetRow
+        row="default-model"
         label="Model"
         help={
           <>
@@ -46,33 +59,43 @@ export function DefaultsSection() {
         </button>
       </SetRow>
       {model?.effort_levels.length ? (
-        <SetRow label="Reasoning effort" help="Off is hidden for models with mandatory thinking">
-          <EffortSegment
-            model={model}
-            value={config.default_effort}
-            onChange={(e: Effort) => void saveSetting('the default effort', () => updateConfig({ default_effort: e }))}
-          />
+        <SetRow row="default-effort" label="Reasoning effort" help="Only the levels this model has.">
+          <EffortSegment model={model} value={config.default_effort} onChange={(e: Effort) => void saveSetting('the default effort', () => updateConfig({ default_effort: e }))} />
         </SetRow>
       ) : null}
-      <SetRow label="Resume on start" help="Turns interrupted by a daemon restart continue when it comes back">
-        <ResumeSwitch />
-      </SetRow>
       {!canWrite ? <Unsupported>This daemon can't change its configuration from the app yet.</Unsupported> : null}
     </SettingsCard>
   );
 }
 
-
-function ResumeSwitch() {
+/** The default permission mode (Auto "Risky", Accept edits, Ask before writes, Read-only). */
+export function PermissionsCard() {
   const config = useConfig();
-  const canWrite = useFeature('update_config') !== false;
-  if (!config) return null;
+  const canWrite = useFeature('update_config') !== false && !!config;
+  const mode: PermissionMode = config?.permission_mode ?? 'ask_writes';
+  const pick = (m: PermissionMode) => {
+    if (canWrite && m !== mode) void saveSetting('the permission mode', () => updateConfig({ permission_mode: m }));
+  };
   return (
-    <Switch
-      label="Resume interrupted turns on start"
-      checked={config.resume_on_start}
-      disabled={!canWrite}
-      onChange={(v) => void saveSetting('resume on start', () => updateConfig({ resume_on_start: v }))}
-    />
+    <SettingsCard id="defaults-permissions" title="Permissions" description="What new sessions may do without asking you first.">
+      <SetRow row="permission-mode" column label="Permission mode" help="Each session can still change its own mode from the header.">
+        <div role="radiogroup" aria-label="Default permission mode" className="grid grid-cols-2 gap-2">
+          {PERMISSION_MODES.map((m) => (
+            <RadioCard
+              key={m}
+              checked={mode === m}
+              onSelect={() => pick(m)}
+              title={MODE_TITLE[m]}
+              badge={m === 'auto' ? <Tag tone="warn">Risky</Tag> : undefined}
+              description={MODE_MEANING[m]}
+            />
+          ))}
+        </div>
+        <p className="m-0 text-xs text-fg-3">
+          “Always allow” rules belong to one session. Review or remove them in the inspector (<Kbd keys="Ctrl+I" />).
+        </p>
+      </SetRow>
+      {!canWrite ? <Unsupported>This daemon can't change its configuration from the app yet; the default mode comes from config.toml.</Unsupported> : null}
+    </SettingsCard>
   );
 }

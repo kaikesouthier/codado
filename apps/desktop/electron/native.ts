@@ -19,7 +19,7 @@ import {
 } from '../src/lib/ipc-contract';
 import type { AttachmentMeta } from '../src/lib/protocol/types';
 import { AttachmentError, cancelled, downloadAttachment, mimeFor, pngSize, uploadAttachment } from './attachments';
-import { SHELL_IPC, type RestartDaemonResult } from './channels';
+import { SHELL_IPC, type DaemonRestartPlan, type DaemonRestartResult, type RestartDaemonResult } from './channels';
 import { openExternalLimited } from './external';
 import { createLimiter, knowsCwd, MAX_CONCURRENT_READS, readLocalImage } from './local-image';
 import { isNetworkPath, isOpenableExtension, localFsPath } from './paths';
@@ -41,6 +41,10 @@ export interface NativeContext {
    * way a refusal would: the outcome is in the result.
    */
   restartDaemon(): Promise<RestartDaemonResult>;
+  /** Settings' "Restart daemon": what it would do now. */
+  planDaemonRestart(): Promise<DaemonRestartPlan>;
+  /** Settings' "Restart daemon": the live hand-off onto the plan's binary (worked out again). */
+  restartDaemonWithHandoff(): Promise<DaemonRestartResult>;
   /**
    * `readImage`: the cwds of the daemon's sessions (main asks the daemon; the page's claim is
    * checked against it), null when unknown. Without it only the attachment store is readable.
@@ -143,6 +147,8 @@ export function registerNativeHandlers(ctx: NativeContext): void {
   const daemon = () => ctx.link.whenConnected(15_000);
   /** One restart at a time: a second click while one runs shares its outcome. */
   let restarting: Promise<RestartDaemonResult> | null = null;
+  /** One hand-off restart at a time, likewise. */
+  let handingOff: Promise<DaemonRestartResult> | null = null;
   const asBytes = (v: unknown): Uint8Array | null => (v instanceof Uint8Array ? v : v instanceof ArrayBuffer ? new Uint8Array(v) : null);
   const rethrow = (e: unknown): never => {
     if (e instanceof AttachmentError) throw new Error(`${e.message}`);
@@ -344,6 +350,26 @@ export function registerNativeHandlers(ctx: NativeContext): void {
       restarting = null;
     });
     return restarting;
+  });
+  handle(SHELL_IPC.planDaemonRestart, async (): Promise<DaemonRestartPlan> => {
+    try {
+      return await ctx.planDaemonRestart();
+    } catch (e) {
+      return { kind: 'unavailable', running: null, reason: message(e) };
+    }
+  });
+  handle(SHELL_IPC.restartDaemonWithHandoff, (): Promise<DaemonRestartResult> => {
+    const run = async (): Promise<DaemonRestartResult> => {
+      try {
+        return await ctx.restartDaemonWithHandoff();
+      } catch (e) {
+        return { ok: false, message: message(e), plan: { kind: 'unavailable', running: null, reason: message(e) } };
+      }
+    };
+    handingOff ??= run().finally(() => {
+      handingOff = null;
+    });
+    return handingOff;
   });
 
   // -- window ---------------------------------------------------------------------------------

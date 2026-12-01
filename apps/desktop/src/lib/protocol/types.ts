@@ -953,7 +953,7 @@ export interface DaemonInfo {
  * What the renderer may know about the daemon (never the token). `features` = the hello's
  * `features` (empty or absent from older daemons, and before the hello answered).
  */
-export type DaemonPublicInfo = Omit<DaemonInfo, 'token'> & { features?: string[]; build?: BuildInfo | null };
+export type DaemonPublicInfo = Omit<DaemonInfo, 'token'> & { features?: string[]; build?: BuildInfo | null; exe?: string | null };
 
 /** The source a codado binary was built from (`codado version --json`, `HelloResult.build`). */
 export interface BuildInfo {
@@ -977,6 +977,11 @@ export interface HelloResult {
   features: string[];
   /** The build the daemon runs; absent from daemons older than build stamps. */
   build?: BuildInfo | null;
+  /**
+   * The executable the daemon runs from (on Windows its private copy under `<data>\bin`), so the
+   * app can restart it on the same build (`<exe> upgrade`). Absent from older daemons.
+   */
+  exe?: string | null;
 }
 
 /** `result` of `get_session`. */

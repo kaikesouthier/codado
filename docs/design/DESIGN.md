@@ -368,7 +368,7 @@ halo stop, sheets appear without sliding.
 - **Linux**: same custom header. Read the desktop's button layout (`gsettings get
   org.gnome.desktop.wm.preferences button-layout` / KDE equivalent) on the Rust side and render
   GNOME-style 24 px round buttons on the side it says. On tiling WMs (Sway, i3, Hyprland) hide caption
-  buttons. Settings › General › "Use system title bar" turns `decorations` back on as an escape hatch;
+  buttons. Settings › Appearance › "Use system title bar" turns `decorations` back on as an escape hatch;
   the header then drops its caption area.
 - Double-click on the drag region maximizes. The drag region never covers interactive elements.
 
@@ -714,34 +714,75 @@ Keys: ↑↓, ⏎ open, Ctrl ⏎ open in split, Esc. Selected row = accent-soft 
 
 ### 6.19 Settings
 
-Full page in the main area; the sidebar becomes the settings nav (Back to sessions · Esc; Workspace:
-General, Providers, Models & defaults, Permissions; App: Appearance, Notifications, Keyboard, Daemon &
-SSH, About; footer shows daemon version and the config path). Header: "Settings / Applies to every
-client of this daemon" + "Search settings" (Ctrl F). Body: max 1104 px, two-column card grid
-(1.08fr / 1fr), cards radius 14 with header (icon tile, title, one-line description, optional action).
+Full page in the main area; the sidebar becomes the settings nav: Back to sessions · Esc, then two
+groups named for who a setting applies to. **Every client** (saved by the daemon in config.toml; the
+desktop app, the TUI and the CLI all use it): Providers, Web search, Session defaults, Daemon & about.
+**This app** (saved on this computer): Appearance, Notifications, Keyboard. A nav item carries one
+trailing hint at most: Providers "1 issue" (danger); Daemon & about "Not connected" (danger) or
+"Update ready" (accent, a newer codado is installed). No nav footer. Up / Down move between items.
 
-- **Providers**: one row per provider: tile, name + tag (Default, Coding plan), host (mono), status on
-  the right (connected · models · latency / rate limited · reset / key rejected / not configured).
-  Key field: masked with the real last four characters ("sk-••••3f9a"), eye (reveal for 10 s),
-  Replace, ⋯. A rejected key shows an inline explanation box (danger-soft): what the provider said,
-  when, which key (last four), what is paused and what is not, then a focused "Paste a new key" field
-  + "Save and test" + "Get a key ↗". Keys are written via `set_api_key` and never read back.
-  OpenAI-compatible: base URL field + Connect.
-- **Defaults for new sessions**: Model (select with provider tile), Reasoning effort (segment; Off
-  hidden for models with mandatory thinking), Small model (titles, summaries, compaction), Permission
+**One page per nav item, single column.** The nav label, the page title and the section id are one
+thing; there is no scroll spy. Header bar: "Settings", the save status ("Saving…" / "All changes
+saved" / "Some changes weren't saved"; settings apply at once, there is no Save button), "Search
+settings" (Ctrl F). Page: column `--col-w`, centered (§3.3); h1 = the page title (22 px) with a scope
+tag on its line ("Every client" / "This app only", outline tag, its tooltip says where the setting is
+saved), one purpose line, then cards (radius 14, `--border-subtle`) 16 px apart. A card has a header
+(title, optional one-line description and action, no icon tile) only when its page has more than one
+card. Rows: label + one-line help on the left, control on the right, 56 px minimum, hairline between
+rows; each row has an id (`#settings-row-<id>`). `openSettings()` returns to the page open last
+(Providers the first time); `openSettings(id, row)` opens a page and flashes one row (accent-soft,
+fading; only the scroll under Reduce motion). Old ids still land: models and permissions → Session
+defaults, about → Daemon & about, general → the page open last.
+
+**Search** matches rows on every page (label, help, keywords, page title; providers, engines and
+shortcuts by name) and replaces the page with "Results for …": one card per page with matches (page
+icon, title, scope tag), each match a link (label, help, chevron) that opens its page and flashes the
+row. Pages without a match dim in the nav. Esc clears; Down moves into the results.
+
+- **Providers**: one card. One row per provider: tile, name + tag (Default, Coding plan), host (mono),
+  status on the right (connected · models · latency / rate limited · reset / key rejected / not
+  configured). Key field: masked with the real last four characters ("sk-••••3f9a"), eye (reveal for
+  10 s), Replace, ⋯. A rejected key shows an inline explanation box (danger-soft): what the provider
+  said, when, which key (last four), what is paused and what is not, then a focused "Paste a new key"
+  field + "Save and test" + "Get a key ↗". Keys are written via `set_api_key` and never read back.
+  Last row: Add a provider (dialog with presets and any OpenAI-compatible server).
+- **Web search**: one card. "Search with" (All at once / One at a time, the cost in the help line),
+  then one row per engine: switch, key field as for providers, order arrows for the API engines.
+- **Session defaults**: card Model: Model (button with provider tile; opens the model picker, Enter
+  sets the default), Reasoning effort (segment; only the model's levels). Card Permissions: Permission
   mode as four radio cards (Auto "Risky", Accept edits, Ask before writes, Read-only) with one-line
-  meanings.
-- **Appearance**: theme preview cards (Ink, Paper, Match system; the card for what is on screen is
-  checked), Reading font (Serif / Sans), Density (Comfortable / Compact), Interface / Reading / Code
-  size sliders with px or % readouts, Reduce motion switch. No accent picker (it multiplies the
-  contrast matrix; C).
-- **Notifications**: Needs permission (also when focused, if that session is not on screen), Session
-  finished (cost + files changed), Errors, rate limits and stalls, Quiet hours (time fields; permission
-  requests still notify).
-- **Daemon & SSH**: local daemon (version, pid, uptime, address) + "Restart with hand-off"; SSH hosts
-  with status, latency, session count, Manage / Connect.
-- **Keyboard**: the table in section 7 (read-only in v1).
-- "All changes saved" confirms autosave (settings apply immediately; there is no Save button).
+  meanings; a footnote says "Always allow" rules belong to one session and live in the inspector.
+  Changing a default never touches a running session.
+- **Daemon & about**: card Daemon: Status (connected · pid · uptime · address), Restart daemon
+  (below), Resume interrupted turns (switch: after a restart or a crash, running turns continue on
+  their own; off, they wait), Config file (path + Open config file). Card About: app version, platform,
+  daemon version (with its commit) and protocol.
+  **Restart daemon** is a live hand-off, the same as `codado upgrade`: a new daemon asks the running
+  one to hand off; running turns pause and continue on it (or stop and wait when Resume interrupted
+  turns is off); background jobs that sessions started are stopped. The row says before the click
+  what will happen and on which version, worked out by the shell when the page opens (`<installed
+  codado> version --json` against the daemon's `hello`): a newer codado installed (the copy the app
+  ships in `resources/bin`, `CODADO_BIN`, PATH, or the repository build in development) → tag "Update
+  ready", a sunken version strip (Running version · commit · date / Installed version · commit · date ·
+  where it comes from, and its path), primary "Restart to 0.3.1"; otherwise the daemon restarts on its
+  own build (`hello.exe`, its private copy) → help names the version, secondary "Restart". It never goes
+  back to an older installed copy. Checking: spinner, disabled. Restarting: busy "Restarting…". Done:
+  toast "Daemon restarted · 0.3.0 → 0.3.1". Failed: inline danger-soft box ("The daemon didn't
+  restart." whether the old one still runs, what the CLI said, Copy details) and "Try again". Disabled
+  with the reason when not connected, in the browser preview, or with no codado to restart with.
+  Asks first (neutral ConfirmDialog) only while sessions or background jobs run: "Restart the daemon
+  with 3 sessions running?" with what happens to them and the version it comes back on.
+- **Appearance**: card Theme: preview cards (Ink, Paper, Match system; the card for what is on screen
+  is checked). Card Text: Reading font (Serif / Sans), Reading size, Code size, Interface size (sliders
+  with px or % readouts), Density (Comfortable / Compact). Card Window and motion: Reduce motion, Use
+  system title bar (from the next launch). No accent picker (it multiplies the contrast matrix; C).
+- **Notifications**: card Notify me when: Needs permission (also when focused, if that session is not
+  on screen), Session finished (cost + files changed), Errors, rate limits and stalls. Card Quiet hours:
+  the switch in its header, the time fields below; permission requests still notify.
+- **Keyboard**: one card, the table in section 7 (read-only in v1).
+
+Remote hosts (SSH) get their own page in the Every client group when they ship; there is no
+placeholder until then.
 
 ### 6.20 Empty state / Home
 
@@ -786,7 +827,8 @@ focus between panes.
 
 Below the header, full stage width, 36 px: warn-soft "Reconnecting to the daemon… attempt 3.
 Sessions keep running." with spinner (after 2 s of disconnection; silent before that); danger-soft
-"Can't reach the daemon for 40s." + Restart after 30 s. Composer stays usable; sends queue locally and
+"Can't reach the daemon for 40s." + "Force restart" after 30 s (ends a daemon that does not answer
+and starts a fresh one; Settings' Restart daemon is the polite hand-off). Composer stays usable; sends queue locally and
 flush on reconnect. Live daemon upgrade shows "Updating the daemon…" (neutral) and never closes the
 window.
 

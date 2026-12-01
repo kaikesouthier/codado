@@ -80,6 +80,9 @@ pub struct DaemonOptions {
     pub actor_idle_timeout: Duration,
     /// The build this daemon runs, reported in `hello` (the `codado` binary passes its own).
     pub build: Option<codado_core::protocol::BuildInfo>,
+    /// The executable this daemon runs from, reported in `hello` so a client can restart it on
+    /// the same build (the `codado` binary passes its own; in-process daemons have none).
+    pub exe: Option<PathBuf>,
 }
 
 impl DaemonOptions {
@@ -97,6 +100,7 @@ impl DaemonOptions {
             handoff_grace: DEFAULT_HANDOFF_GRACE,
             actor_idle_timeout: DEFAULT_ACTOR_IDLE_TIMEOUT,
             build: None,
+            exe: None,
         }
     }
 }
@@ -140,6 +144,7 @@ impl Daemon {
             handoff_grace,
             actor_idle_timeout,
             build,
+            exe,
         } = opts;
         // Owner-only on Unix (mode 0700, verified); the files below are created owner-only too.
         codado_tools::privdir::ensure_private_data_dir(&data_dir)
@@ -241,6 +246,7 @@ impl Daemon {
             closing: closing.clone(),
             max_upload: usize::try_from(config.limits.max_attachment_bytes).unwrap_or(usize::MAX),
             build,
+            exe: exe.map(|p| p.to_string_lossy().into_owned()),
         };
         let app = server::router(state);
 

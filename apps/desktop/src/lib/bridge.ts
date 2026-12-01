@@ -17,6 +17,8 @@ import type {
   LocalImageFile,
   ConnectionInfo,
   ConnectionStatus,
+  DaemonRestartPlan,
+  DaemonRestartResult,
   PickedFile,
   PickFilesOptions,
   Platform,
@@ -38,6 +40,10 @@ export type {
   PickedFile,
   PickFilesOptions,
   Platform,
+  CodadoBuildView,
+  DaemonRestartPlan,
+  DaemonRestartResult,
+  RestartBinarySource,
   RestartDaemonResult,
   TitleBarOverlayColors,
   WindowChrome,
@@ -171,6 +177,14 @@ export interface Bridge {
    * only; the browser and mock bridges resolve `RESTART_NOT_AVAILABLE`. Never rejects.
    */
   restartDaemon(): Promise<RestartDaemonResult>;
+  /**
+   * Settings' "Restart daemon": what a restart would do now (onto a newer installed codado, or on
+   * the daemon's own build). Electron works it out; the browser bridge says it is not available
+   * and the mock bridge plays one out. Never rejects.
+   */
+  planDaemonRestart(): Promise<DaemonRestartPlan>;
+  /** Settings' "Restart daemon": the live hand-off restart (`codado upgrade`). Never rejects. */
+  restartDaemonWithHandoff(): Promise<DaemonRestartResult>;
 
   readonly window: WindowControls;
 
@@ -197,7 +211,7 @@ declare global {
 export interface BridgeSelection {
   /**
    * `?mock=1` → MockBridge. Options: `scenario` (main | empty | long | idle | permission | states |
-   * fresh), `stream=0` (no live stream: stable screenshots), `speed`, `theme`, `density`, `platform`.
+   * fresh), `stream=0` (no live stream: stable screenshots), `speed`, `theme`, `density`, `platform`, `restart` (Settings' "Restart daemon": same | newer | unavailable | fail).
    */
   mock: {
     scenario: string;
@@ -206,6 +220,8 @@ export interface BridgeSelection {
     theme?: AppSettings['theme'];
     density?: AppSettings['density'];
     platform?: Platform;
+    /** Settings' "Restart daemon" in the mock: same | newer | unavailable | fail. */
+    restart?: 'same' | 'newer' | 'unavailable' | 'fail';
   } | null;
   /** `?daemon=<port>&token=<token>` (dev/tests only). */
   daemon: { port: number; token: string | null } | null;
@@ -223,6 +239,7 @@ export function readBridgeSelection(search: string): BridgeSelection {
           theme: pick(q.get('theme'), ['dark', 'light', 'system'] as const),
           density: pick(q.get('density'), ['comfortable', 'compact'] as const),
           platform: pick(q.get('platform'), ['win32', 'linux', 'darwin'] as const),
+          restart: pick(q.get('restart'), ['same', 'newer', 'unavailable', 'fail'] as const),
         }
       : null;
   const port = Number(q.get('daemon'));

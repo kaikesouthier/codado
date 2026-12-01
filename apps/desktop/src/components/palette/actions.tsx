@@ -18,6 +18,7 @@ import {
   PanelLeft,
   PanelRight,
   Pencil,
+  RotateCw,
   Rows3,
   Settings,
   Shield,
@@ -113,6 +114,9 @@ export function paletteActions(ctx: ActionContext): PaletteAction[] {
       run: () => void setAppSettings({ density: ctx.settings.density === 'compact' ? 'comfortable' : 'compact' }),
     },
     { id: 'providers', label: 'Providers and API keys', keywords: 'settings key deepseek openrouter glm z.ai', icon: KeyRound, run: () => openSettings('providers') },
+    { id: 'session-defaults', label: 'Session defaults', keywords: 'settings default model effort permission mode', icon: Cpu, run: () => openSettings('defaults') },
+    // Opens the row (it says what a restart does and on which version); never restarts from here.
+    { id: 'restart-daemon', label: 'Restart the daemon…', keywords: 'settings daemon restart upgrade update version', icon: RotateCw, run: () => openSettings('daemon', 'restart') },
     { id: 'settings', label: 'Settings', keywords: 'preferences config', icon: Settings, shortcut: 'Ctrl+,', run: () => openSettings() },
   );
   return out;

@@ -6,7 +6,7 @@
  */
 import type { Bridge, BridgePickedFile, Connection } from './bridge';
 import { FrameConnection, type FrameTransport, type FrameTransportHandlers } from './connection';
-import { INITIAL_CONNECTION_INFO, RESTART_NOT_AVAILABLE, type ConnectionInfo } from './ipc-contract';
+import { INITIAL_CONNECTION_INFO, RESTART_NOT_AVAILABLE, RESTART_PLAN_NOT_AVAILABLE, type ConnectionInfo } from './ipc-contract';
 import { LocalSettingsStore } from './local-settings';
 import { AttachmentMetaSchema } from './protocol/schemas';
 import { PROTOCOL_VERSION, type AttachmentMeta, type HelloResult } from './protocol/types';
@@ -167,6 +167,8 @@ export function createBrowserBridge(opts: BrowserBridgeOptions): Bridge {
     revealPath: async () => {},
     openPath: async () => {},
     restartDaemon: async () => RESTART_NOT_AVAILABLE,
+    planDaemonRestart: async () => RESTART_PLAN_NOT_AVAILABLE,
+    restartDaemonWithHandoff: async () => ({ ok: false, message: RESTART_PLAN_NOT_AVAILABLE.reason, plan: RESTART_PLAN_NOT_AVAILABLE }),
     window: browserWindowControls(),
     getSettings: async () => settings.get(),
     setSettings: async (patch) => settings.set(patch),

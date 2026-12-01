@@ -39,15 +39,16 @@ import {
   type IpcMainEvent,
   type IpcMainInvokeEvent,
 } from 'electron';
+import { existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { IPC, INITIAL_CONNECTION_INFO, type AppCommand, type AppSettings, type PortDownMessage, type PreloadBootInfo } from '../src/lib/ipc-contract';
+import { IPC, INITIAL_CONNECTION_INFO, type AppCommand, type AppSettings, type DaemonRestartPlan, type PortDownMessage, type PreloadBootInfo } from '../src/lib/ipc-contract';
 import { SHELL_IPC } from './channels';
 import { createCrashBudget } from './crash-budget';
 import type { DaemonPublicInfo } from '../src/lib/protocol/types';
-import { parseCliBuildInfo, shouldUpgradeDaemon } from './build-info';
-import { dataDir, discover, ensureDaemon, resolveCodadoBinary, runCodado, stopDaemonNow } from './daemon';
+import { parseCliBuildInfo, planDaemonRestart as planRestart, shouldUpgradeDaemon } from './build-info';
+import { dataDir, discover, ensureDaemon, inspectInstalledCli, resolveCodadoBinary, restartWithHandoff, runCodado, stopDaemonNow } from './daemon';
 import { openExternalLimited } from './external';
 import { registerNativeHandlers, windowState } from './native';
 import { decideWindowChrome, isTrustedSender, overlayColors, parseArgvCommand, resolveDevSwitches, safeExternalUrl, windowBackground, type ChromeDecision } from './platform';
@@ -182,6 +183,13 @@ function start(): void {
     log(`the running daemon (pid ${daemon.pid}, build ${daemon.build?.commit ?? 'unstamped'}) is older than the bundled CLI (${bundled?.commit}): upgrading`);
     const r = await runCodado(bin.path, ['upgrade'], { cwd: dataDir(), timeoutMs: 60_000 });
     log(r.code === 0 ? `daemon upgraded: ${r.output}` : `daemon upgrade failed (exit ${r.code ?? 'timeout'}): ${r.output}`);
+  }
+
+  /** What Settings' "Restart daemon" would do now (the installed CLI is asked anew every time). */
+  async function planDaemonRestart(): Promise<DaemonRestartPlan> {
+    const installed = await inspectInstalledCli({ resourcesPath: app.isPackaged ? process.resourcesPath : null, isPackaged: app.isPackaged, appPath: app.getAppPath() });
+    const running = link.connectionStatus === 'connected' ? link.connectionInfo.daemon : null;
+    return planRestart(running, installed, (p) => existsSync(p));
   }
 
   let mainWindow: BrowserWindow | null = null;
@@ -654,6 +662,15 @@ function start(): void {
         const r = await stopDaemonNow({ resourcesPath: app.isPackaged ? process.resourcesPath : null, isPackaged: app.isPackaged, appPath: app.getAppPath() });
         log(`restart requested: ${r.ok ? 'the daemon was stopped' : 'the daemon was not stopped'} (${r.message})`);
         link.retryNow({ allowSpawn: true });
+        return r;
+      },
+      // Settings' "Restart daemon": onto a newer installed codado, else the daemon's own build.
+      planDaemonRestart,
+      restartDaemonWithHandoff: async () => {
+        const plan = await planDaemonRestart();
+        log(`restart with hand-off requested: ${plan.kind === 'unavailable' ? plan.reason : `${plan.kind} build, ${plan.target.path} upgrade`}`);
+        const r = await restartWithHandoff(plan);
+        log(r.ok ? `daemon restarted: ${r.message}` : `daemon restart failed: ${r.message}`);
         return r;
       },
       sessionCwds: (options) => link.sessionCwds(undefined, options),

@@ -5,6 +5,29 @@ and versions follow [Semantic Versioning](https://semver.org/) (see [docs/VERSIO
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-01
+
+### Added
+
+- **Restart daemon, in Settings.** Settings › Daemon & about restarts the daemon with the live
+  hand-off of `codado upgrade`: running turns pause and continue on the new daemon. When a newer codado
+  is installed than the one running (a newer app, `CODADO_BIN`, PATH), the restart comes back on it;
+  otherwise it restarts on the same build, never an older one. The row says which version it will be
+  before you click, and asks first while sessions or background jobs run. The daemon now reports the
+  file it runs from in `hello` (`exe`), and restarting from its private copy no longer copies it again.
+
+### Changed
+
+- **Settings, regrouped.** Seven pages instead of ten, one page per nav item in one column, grouped by
+  who a setting applies to: Every client (Providers, Web search, Session defaults, Daemon & about) and
+  This app (Appearance, Notifications, Keyboard). General is gone (the title bar switch is under
+  Appearance, the config file under Daemon & about), Permissions joined Session defaults, About joined
+  the daemon page, and "Resume interrupted turns" sits next to Restart. Each page says where its
+  settings are saved. Search finds single rows on every page, and a result opens its page with the
+  row highlighted. The duplicated version readouts and the SSH placeholder are gone.
+- The connection banner's emergency button is now "Force restart", so it is not confused with the
+  hand-off restart in Settings.
+
 ## [0.3.0] - 2026-12-01
 
 ### Added

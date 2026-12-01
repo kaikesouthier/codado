@@ -11,6 +11,7 @@ import {
   FEATURE_CLIENT_MSG_ID,
   isSessionLevelEvent,
   type AbortResult,
+  type BuildInfo,
   type Command,
   type CompactionState,
   type CompactSessionResult,
@@ -121,9 +122,11 @@ function turnRange(messages: readonly Message[], at: number): [number, number] {
 
 export class MockDaemon {
   readonly world: MockWorld;
-  readonly version = '0.4.2-mock';
-  readonly pid = 4242;
-  readonly startedAt: number;
+  /** Which daemon this is: a simulated restart (Settings › Daemon & about) changes all four. */
+  version = '0.4.2-mock';
+  pid = 4242;
+  startedAt: number;
+  build: BuildInfo = { commit: '05eba1b2c3d4', commit_time: 1_796_083_200, dirty: false };
   private readonly listeners = new Set<(ev: Event) => void>();
   private readonly searchKeys = new Map<string, string>();
   private readonly subscribed = new Set<SessionId>();
@@ -601,7 +604,7 @@ export class MockDaemon {
     const w = this.world;
     switch (cmd.type) {
       case 'hello':
-        return { protocol_version: 1, daemon_version: this.version, pid: this.pid, features: [FEATURE_CLIENT_MSG_ID] };
+        return { protocol_version: 1, daemon_version: this.version, pid: this.pid, features: [FEATURE_CLIENT_MSG_ID], build: this.build };
       case 'list_sessions':
         return [...w.sessions.values()].map((s) => clone(s.session));
       case 'create_session': {

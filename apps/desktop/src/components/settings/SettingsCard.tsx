@@ -1,35 +1,49 @@
+import { AppWindow, Share2 } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { setUiValue, useUiValue } from '@/lib/uiState';
-import { cx } from '../common';
+import { Tag, Tooltip, cx } from '../common';
 import { pushToast } from '../app/toastStore';
-import type { SettingsSection } from '../app/route';
 
 /**
- * Settings card (DESIGN.md §6.19): radius 14, header with icon tile, title, one-line description
- * and an optional action; rows below separated by hairlines. `id` makes the nav scroll to it.
+ * Settings card (DESIGN.md §6.19): radius 14 on the canvas. It has a header (title, one-line
+ * description, optional action on the right) only when its page has more than one card; a page's
+ * only card starts with its rows, because the page title already names it.
  */
-export function SettingsCard({ id, title, description, icon, action, children, className }: { id: SettingsSection; title: string; description?: ReactNode; icon?: ReactNode; action?: ReactNode; children: ReactNode; className?: string }) {
+export function SettingsCard({ id, title, description, action, children, className }: { id?: string; title?: string; description?: ReactNode; action?: ReactNode; children: ReactNode; className?: string }) {
+  const headed = !!title;
   return (
-    <section id={`settings-${id}`} data-settings-card={id} aria-labelledby={`settings-${id}-title`} className={cx('ui-card scroll-mt-6 overflow-hidden rounded-xl border border-border-subtle bg-canvas', className)}>
-      <header className="flex items-start gap-3 px-4 pt-4 pb-3">
-        {icon ? <span className="grid size-8 shrink-0 place-items-center rounded-md bg-sunken-2 text-fg-2">{icon}</span> : null}
-        <div className="min-w-0 flex-1">
-          <h2 id={`settings-${id}-title`} className="m-0 text-md leading-[1.3] font-semibold text-fg">
-            {title}
-          </h2>
-          {description ? <p className="m-0 mt-0.5 text-xs text-fg-3">{description}</p> : null}
-        </div>
-        {action}
-      </header>
+    <section
+      id={id ? `settings-${id}` : undefined}
+      aria-labelledby={headed && id ? `settings-${id}-title` : undefined}
+      className={cx('ui-card overflow-hidden rounded-xl border border-border-subtle bg-canvas', !headed && '[&>*:first-child]:border-t-0', className)}
+    >
+      {headed ? (
+        <header className="flex items-start gap-3 px-4 pt-3.5 pb-3">
+          <div className="min-w-0 flex-1">
+            <h2 id={id ? `settings-${id}-title` : undefined} className="m-0 text-md leading-[1.3] font-semibold text-fg">
+              {title}
+            </h2>
+            {description ? <p className="m-0 mt-0.5 text-xs text-fg-3">{description}</p> : null}
+          </div>
+          {action}
+        </header>
+      ) : null}
       {children}
     </section>
   );
 }
 
-/** One labelled row (reference `.set-row`): label + one-line help on the left, control on the right. */
-export function SetRow({ label, help, children, column, htmlFor }: { label: ReactNode; help?: ReactNode; children?: ReactNode; column?: boolean; htmlFor?: string }) {
+/**
+ * One labelled row (reference `.set-row`): label + one-line help on the left, control on the
+ * right. `row` names it for search results and deep links (`#settings-row-<row>`).
+ */
+export function SetRow({ row, label, help, children, column, htmlFor, className }: { row?: string; label: ReactNode; help?: ReactNode; children?: ReactNode; column?: boolean; htmlFor?: string; className?: string }) {
   return (
-    <div className={cx('flex min-h-14 gap-4 border-t border-border-subtle px-4 py-3', column ? 'flex-col items-stretch gap-2.5' : 'items-center')}>
+    <div
+      id={row ? `settings-row-${row}` : undefined}
+      data-settings-row={row}
+      className={cx('flex min-h-14 gap-4 border-t border-border-subtle px-4 py-3', column ? 'flex-col items-stretch gap-2.5' : 'items-center', className)}
+    >
       <div className="min-w-0 flex-1">
         {htmlFor ? (
           <label htmlFor={htmlFor} className="block text-sm font-semibold text-fg">
@@ -41,6 +55,51 @@ export function SetRow({ label, help, children, column, htmlFor }: { label: Reac
         {help ? <span className="mt-px block text-xs text-fg-3">{help}</span> : null}
       </div>
       {children}
+    </div>
+  );
+}
+
+export type SettingsScope = 'shared' | 'app';
+
+const SCOPE: Record<SettingsScope, { label: string; tip: string; icon: ReactNode }> = {
+  shared: {
+    label: 'Every client',
+    tip: 'Saved by the daemon in config.toml. The desktop app, the TUI and the CLI all use it.',
+    icon: <Share2 size={12} strokeWidth={1.75} aria-hidden />,
+  },
+  app: {
+    label: 'This app only',
+    tip: 'Saved on this computer. Other codado clients are not affected.',
+    icon: <AppWindow size={12} strokeWidth={1.75} aria-hidden />,
+  },
+};
+
+/** "Every client" / "This app only": where a page's settings are saved (tooltip says it in full). */
+export function ScopeTag({ scope }: { scope: SettingsScope }) {
+  const s = SCOPE[scope];
+  return (
+    <Tooltip content={s.tip}>
+      <span tabIndex={0} aria-label={`${s.label}: ${s.tip}`} className="inline-flex rounded-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus">
+        <Tag tone="outline">
+          {s.icon}
+          {s.label}
+        </Tag>
+      </span>
+    </Tooltip>
+  );
+}
+
+/** Page head: h1 (the nav label) with the scope tag on its line, and one purpose line. */
+export function PageHead({ title, purpose, scope, headingRef }: { title: string; purpose: ReactNode; scope?: SettingsScope; headingRef?: React.Ref<HTMLHeadingElement> }) {
+  return (
+    <div className="mb-5">
+      <div className="flex items-center justify-between gap-4">
+        <h1 ref={headingRef} tabIndex={-1} className="m-0 font-display text-xl leading-[1.2] font-semibold text-fg outline-none">
+          {title}
+        </h1>
+        {scope ? <ScopeTag scope={scope} /> : null}
+      </div>
+      <p className="m-0 mt-1 text-sm text-fg-3">{purpose}</p>
     </div>
   );
 }

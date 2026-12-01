@@ -76,7 +76,7 @@ function RestartButton() {
       icon={busy ? <Spinner size={12} decorative /> : <RefreshCw size={14} strokeWidth={1.75} aria-hidden />}
       onClick={() => void onClick()}
     >
-      {busy ? 'Restarting…' : 'Restart daemon'}
+      {busy ? 'Restarting…' : 'Force restart'}
     </Button>
   );
 }

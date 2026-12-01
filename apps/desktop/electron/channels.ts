@@ -11,7 +11,14 @@ export const SHELL_IPC = {
    * connection banner's "Restart" button (`CodadoPreloadApi.restartDaemon`) is its only caller.
    */
   restartDaemon: 'codado:restart-daemon',
+  /** preload → main (invoke, trusted frames only): Settings' restart plan (`DaemonRestartPlan`). */
+  planDaemonRestart: 'codado:plan-daemon-restart',
+  /**
+   * preload → main (invoke, trusted frames only): Settings' "Restart daemon", a live hand-off
+   * (`<binary> upgrade`) onto the plan's binary. Resolves `DaemonRestartResult`.
+   */
+  restartDaemonWithHandoff: 'codado:restart-daemon-handoff',
 } as const;
 
 /** What `SHELL_IPC.restartDaemon` resolves with (`CodadoPreloadApi.restartDaemon`). */
-export type { RestartDaemonResult } from '../src/lib/ipc-contract';
+export type { DaemonRestartPlan, DaemonRestartResult, RestartDaemonResult } from '../src/lib/ipc-contract';

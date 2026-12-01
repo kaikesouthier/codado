@@ -12,7 +12,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { agentMetaOf, bySpawn, costWithAgents, isAgentSession, isHiddenSession, isSubagentJob, type CostWithAgents } from './agents';
 import { AttachmentDrafts, placeholderMeta, useDrafts, type AttachmentDraft, type AttachmentInput, type AttachmentOptions } from './attachments';
-import { getBridge, type AppSettings, type BridgePickedFile, type ConnectionInfo, type ConnectionStatus, type RequestOptions, type RestartDaemonResult } from './bridge';
+import { getBridge, type AppSettings, type BridgePickedFile, type ConnectionInfo, type ConnectionStatus, type DaemonRestartPlan, type DaemonRestartResult, type RequestOptions, type RestartDaemonResult } from './bridge';
 import { client, Client, COMPACT_TIMEOUT_MS } from './client';
 import { canRetryTurn, sessionGlyph, sessionLine2, turnDurationMs, type Line2, type StatusGlyphKind } from './derive';
 import { baseName, displayPath, findModel, recencyGroup, sshHost, type RecencyGroup } from './format';
@@ -1008,6 +1008,65 @@ export async function restartDaemon(): Promise<RestartDaemonResult> {
   } catch (e) {
     return { ok: false, message: e instanceof Error ? e.message : String(e) };
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Settings › Daemon & about: "Restart daemon"
+
+const RESTART_PLAN_KEY = 'app:daemon-restart-plan';
+let planAsking: Promise<void> | null = null;
+/** The daemon pid the plan was last asked for (once per pid, so a plan that cannot name it never loops). */
+let planAskedFor: number | null | undefined;
+
+/**
+ * Ask the shell what "Restart daemon" would do now (main runs `<installed codado> version --json`
+ * and compares it with the running daemon). Concurrent calls share one question.
+ */
+export function refreshDaemonRestartPlan(): Promise<void> {
+  planAsking ??= getBridge()
+    .planDaemonRestart()
+    .catch((e: unknown): DaemonRestartPlan => ({ kind: 'unavailable', running: null, reason: e instanceof Error ? e.message : String(e) }))
+    .then((plan) => setUiValue(RESTART_PLAN_KEY, plan))
+    .finally(() => {
+      planAsking = null;
+    });
+  return planAsking;
+}
+
+/**
+ * What "Restart daemon" would do for the daemon this app is connected to: null while it is being
+ * worked out (and while not connected). Asked once per daemon pid, so a restart (new pid) asks
+ * again; `fresh` asks again on mount too (the Restart row: a newer codado may have been installed
+ * since the last look).
+ */
+export function useDaemonRestartPlan(fresh = false): DaemonRestartPlan | null {
+  const [plan] = useUiValue<DaemonRestartPlan | null>(RESTART_PLAN_KEY, null);
+  const { status, info } = useConnection();
+  const pid = status === 'connected' ? (info.daemon?.pid ?? null) : null;
+  useEffect(() => {
+    if (pid === null || (planAskedFor === pid && !fresh)) return;
+    planAskedFor = pid;
+    void refreshDaemonRestartPlan();
+  }, [pid, fresh]);
+  if (pid === null || !plan) return null;
+  // A plan for another daemon (the one before a restart) is stale: still working it out.
+  return plan.running && plan.running.pid !== pid ? null : plan;
+}
+
+/**
+ * Settings' "Restart daemon": the live hand-off restart (onto a newer installed codado, else on the
+ * daemon's own build). Never rejects; afterwards the plan is asked again for the new daemon.
+ */
+export async function restartDaemonWithHandoff(): Promise<DaemonRestartResult> {
+  let r: DaemonRestartResult;
+  try {
+    r = await getBridge().restartDaemonWithHandoff();
+  } catch (e) {
+    const reason = e instanceof Error ? e.message : String(e);
+    r = { ok: false, message: reason, plan: { kind: 'unavailable', running: null, reason } };
+  }
+  planAskedFor = undefined;
+  return r;
 }
 
 /** Spend totals since the start of today (status bar), refreshed by `refreshUsageSummary` and after usage changes. */

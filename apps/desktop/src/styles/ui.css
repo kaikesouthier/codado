@@ -328,12 +328,19 @@ body {
   opacity: 0.6;
 }
 
-/* ------------------------------------------------------------------ settings grid (DESIGN.md §6.19: 1.08fr / 1fr) */
-.ui-settings-grid {
-  grid-template-columns: minmax(0, 1.08fr) minmax(0, 1fr);
+/* ------------------------------------------------------------------ settings row flash (DESIGN.md §6.19: a search result or a deep link shows its row) */
+.ui-row-flash {
+  background: var(--accent-soft);
+  transition: background-color 600ms var(--ease-out);
 }
-@media (max-width: 1199px) {
-  .ui-settings-grid {
-    grid-template-columns: minmax(0, 1fr);
+.ui-row-flash[data-flash="off"] {
+  background: transparent;
+}
+@media (prefers-reduced-motion: reduce) {
+  .ui-row-flash {
+    transition: none;
   }
+}
+:root[data-motion="reduce"] .ui-row-flash {
+  transition: none;
 }

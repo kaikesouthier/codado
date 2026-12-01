@@ -13,7 +13,7 @@
  *   Main owns discovery/spawn, the WebSocket, the token, `hello`, and reconnect; it forwards raw text
  *   frames both ways (no re-encoding). The renderer never sees the daemon token.
  */
-import type { AttachmentId, AttachmentMeta, DaemonPublicInfo, SessionId, ThemePreference } from './protocol/types';
+import type { AttachmentId, AttachmentMeta, BuildInfo, DaemonPublicInfo, SessionId, ThemePreference } from './protocol/types';
 
 /** `MessageEvent.data` of the window message that carries the daemon port in `event.ports[0]`. */
 export const DAEMON_PORT_MESSAGE = 'codado:daemon-port';
@@ -273,6 +273,51 @@ export interface RestartDaemonResult {
 /** `restartDaemon` of the browser and mock bridges, which cannot stop a daemon. */
 export const RESTART_NOT_AVAILABLE: RestartDaemonResult = Object.freeze({ ok: false, message: 'not available' });
 
+/** A codado build as Settings shows it: "0.3.0 (4fb28ed)". */
+export interface CodadoBuildView {
+  version: string;
+  /** Null when that binary does not say (built before build stamps). */
+  build: BuildInfo | null;
+}
+
+/** Where a restart's binary comes from: what the app would start a daemon with, or the daemon's own file. */
+export type RestartBinarySource = 'CODADO_BIN' | 'resources' | 'PATH' | 'repository' | 'daemon';
+
+/**
+ * What Settings › Daemon's "Restart daemon" will do, worked out by main when asked (never cached:
+ * an install may have replaced the binary since). Both restarts are the live hand-off of
+ * `codado upgrade`: running turns pause and continue on the new daemon.
+ * - `newer`: the codado the app would start a daemon with (the copy it ships in
+ *   `resources/bin`, `CODADO_BIN`, PATH, or the repository build in development) is a later build
+ *   than the running daemon: the restart comes back on it.
+ * - `same`: the daemon restarts on its own build (`hello.exe`, or an installed binary of the same build).
+ * - `unavailable`: there is nothing to restart with; `reason` says why in one sentence.
+ */
+export type DaemonRestartPlan =
+  | {
+      kind: 'newer' | 'same';
+      running: CodadoBuildView & { pid: number };
+      target: CodadoBuildView & { path: string; source: RestartBinarySource };
+    }
+  | { kind: 'unavailable'; running: (CodadoBuildView & { pid: number }) | null; reason: string };
+
+/** `planDaemonRestart` of the browser bridge, which cannot run the codado CLI. */
+export const RESTART_PLAN_NOT_AVAILABLE: Extract<DaemonRestartPlan, { kind: 'unavailable' }> = Object.freeze({
+  kind: 'unavailable',
+  running: null,
+  reason: 'Not available in the browser preview. In a terminal, run `codado upgrade`.',
+});
+
+/** What `restartDaemonWithHandoff` resolves with. Never a rejection. */
+export interface DaemonRestartResult {
+  /** A new daemon took over (`codado upgrade` exited 0). */
+  ok: boolean;
+  /** One line: what the CLI reported ("daemon upgraded: pid … → pid …"), or why it did not run. */
+  message: string;
+  /** The plan that ran, or why none could (re-worked out at the click). */
+  plan: DaemonRestartPlan;
+}
+
 export interface CodadoPreloadApi {
   readonly apiVersion: 1;
   readonly platform: Exclude<Platform, 'browser'>;
@@ -328,6 +373,13 @@ export interface CodadoPreloadApi {
    * reconnects, starting a fresh daemon. Concurrent calls share one restart. Never rejects.
    */
   restartDaemon(): Promise<RestartDaemonResult>;
+  /** Settings' "Restart daemon": what it would do now (`DaemonRestartPlan`). Never rejects. */
+  planDaemonRestart(): Promise<DaemonRestartPlan>;
+  /**
+   * Settings' "Restart daemon": a live hand-off (`<binary> upgrade`) onto the plan's binary, worked
+   * out again at the call. Concurrent calls share one restart. Never rejects.
+   */
+  restartDaemonWithHandoff(): Promise<DaemonRestartResult>;
 
   window: {
     minimize(): void;

@@ -616,6 +616,7 @@ export const HelloResultSchema: z.ZodType<T.HelloResult> = z.object({
   features: arr(z.string()).catch(() => []),
   // Absent from daemons older than build stamps; a malformed one counts as absent.
   build: BuildInfoSchema.nullable().optional().catch(() => null),
+  exe: z.string().nullable().optional().catch(() => null),
 });
 
 export const SessionSnapshotSchema: z.ZodType<T.SessionSnapshot> = z.object({

@@ -49,10 +49,11 @@ pub fn spawn_detached(exe: &Path, args: &[String]) -> io::Result<DetachedChild> 
 
 /// Like [`spawn_detached`], but on Windows runs a private copy of the executable (kept under
 /// `<data_dir>/bin`) so the long-lived daemon does not lock the original file: rebuilding
-/// codado and running `codado upgrade` must keep working while the old daemon runs.
+/// codado and running `codado upgrade` must keep working while the old daemon runs. An `exe`
+/// that already is such a copy (a daemon restarted on its own build) runs as it is.
 pub fn spawn_daemon(exe: &Path, args: &[String]) -> io::Result<DetachedChild> {
     #[cfg(windows)]
-    {
+    if !imp::is_private_copy(exe) {
         match imp::shadow_copy(exe) {
             Ok(copy) => match spawn_detached(&copy, args) {
                 Ok(child) => return Ok(child),
@@ -375,6 +376,15 @@ mod imp {
         fn drop(&mut self) {
             // SAFETY: `list` was initialised in `with_handle_list` and is deleted only here.
             unsafe { DeleteProcThreadAttributeList(self.list) };
+        }
+    }
+
+    /// Whether `exe` lives in `<data_dir>/bin`, where [`shadow_copy`] puts its copies.
+    pub(super) fn is_private_copy(exe: &Path) -> bool {
+        let dir = codado_core::paths::data_dir().join("bin");
+        match (exe.parent().map(fs::canonicalize), fs::canonicalize(&dir)) {
+            (Some(Ok(parent)), Ok(dir)) => parent == dir,
+            _ => false,
         }
     }
 

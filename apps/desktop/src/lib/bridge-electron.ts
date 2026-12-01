@@ -118,6 +118,8 @@ export function createElectronBridge(api: CodadoPreloadApi): Bridge {
     revealPath: (path) => api.revealPath(path),
     openPath: (path) => api.openPath(path),
     restartDaemon: () => api.restartDaemon(),
+    planDaemonRestart: () => api.planDaemonRestart(),
+    restartDaemonWithHandoff: () => api.restartDaemonWithHandoff(),
     window: {
       minimize: () => api.window.minimize(),
       maximizeToggle: () => api.window.maximizeToggle(),

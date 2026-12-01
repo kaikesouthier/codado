@@ -523,6 +523,7 @@ export class DaemonLink {
       pid: typeof hello.pid === 'number' ? hello.pid : pub.pid,
       features: Array.isArray(hello.features) ? hello.features.filter((f): f is string => typeof f === 'string') : [],
       build: asBuildInfo(hello.build),
+      exe: typeof hello.exe === 'string' && hello.exe ? hello.exe : null,
     };
     this.setStatus('connected', { attempt: 0, since: null, error: null, upgrading: false, daemon });
     this.o.onConnected?.(daemon);

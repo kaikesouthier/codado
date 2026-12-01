@@ -1484,6 +1484,11 @@ pub struct HelloResult {
     /// upgrade an older daemon it finds running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<BuildInfo>,
+    /// The executable this daemon runs from (on Windows its private copy under `<data_dir>/bin`),
+    /// so a client can restart it on the same build with `<exe> upgrade`. Absent from older
+    /// daemons and from in-process daemons that were not given one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe: Option<String>,
 }
 
 /// The source a codado binary was built from (`codado version --json`, `HelloResult.build`).

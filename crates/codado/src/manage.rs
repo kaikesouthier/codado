@@ -287,6 +287,8 @@ pub async fn daemon_foreground(args: &DaemonArgs) -> anyhow::Result<ExitCode> {
     opts.port = args.port.unwrap_or(0);
     opts.replace = args.replace;
     opts.build = Some(crate::buildinfo::current());
+    // On Windows this is the daemon's private copy (`spawn_daemon`): restarting from it keeps the build.
+    opts.exe = std::env::current_exe().ok();
     let daemon = Daemon::start(opts).await.context("starting the daemon")?;
     let info = daemon.info().clone();
     tracing::info!(pid = info.pid, port = info.port, version = %version(&info), "daemon ready");

@@ -1,4 +1,3 @@
-import { Keyboard } from 'lucide-react';
 import { Kbd } from '../common';
 import { SettingsCard } from './SettingsCard';
 
@@ -57,23 +56,24 @@ export const SHORTCUTS: Array<{ scope: string; rows: Array<[keys: string, action
 
 /**
  * Settings › Keyboard: the shortcut table of DESIGN.md §7 (read-only in v1). One grid for every
- * scope, so the action column lines up across Global / Session / Composer / Permission.
+ * scope, so the action column lines up across Global / Session / Composer / Permission; each row is
+ * `#settings-row-shortcut-<scope>-<n>` for search results.
  */
 export function KeyboardSection() {
   return (
-    <SettingsCard id="keyboard" icon={<Keyboard size={16} strokeWidth={1.75} />} title="Keyboard" description="Every action has a key; nothing destructive fires by accident.">
+    <SettingsCard id="keyboard-table">
       <dl className="m-0 grid grid-cols-[max-content_minmax(0,1fr)] gap-x-5 pb-3 text-xs">
         {SHORTCUTS.map((g, gi) => (
           <div key={g.scope} className="contents">
-            <dt className={`col-span-2 mb-1 border-t border-border-subtle px-4 pt-3 pb-1 text-2xs font-semibold tracking-[.04em] text-fg-3 uppercase ${gi ? 'mt-2' : ''}`}>
+            <dt className={`col-span-2 mb-1 px-4 pt-3 pb-1 text-2xs font-semibold tracking-[.04em] text-fg-3 uppercase ${gi ? 'mt-2 border-t border-border-subtle' : ''}`}>
               {g.scope}
             </dt>
-            {g.rows.map(([keys, action]) => (
-              <div key={keys + action} className="contents">
+            {g.rows.map(([keys, action], i) => (
+              <div key={keys + action} id={`settings-row-shortcut-${g.scope.toLowerCase()}-${i}`} className="col-span-2 grid grid-cols-subgrid">
                 <dt className="flex items-center gap-1 py-0.75 pl-4">
-                  {keys.split(' / ').map((k, i) => (
+                  {keys.split(' / ').map((k, ki) => (
                     <span key={k} className="flex items-center gap-1">
-                      {i ? (
+                      {ki ? (
                         <span className="text-faint" aria-hidden>
                           /
                         </span>

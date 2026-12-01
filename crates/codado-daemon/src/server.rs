@@ -72,6 +72,8 @@ pub(crate) struct ServerState {
     pub max_upload: usize,
     /// Reported in `hello` (`DaemonOptions::build`).
     pub build: Option<codado_core::protocol::BuildInfo>,
+    /// Reported in `hello` (`DaemonOptions::exe`).
+    pub exe: Option<String>,
 }
 
 /// What the handlers share: the daemon's state plus the cap on sockets that have not yet shown
@@ -511,6 +513,7 @@ impl Connection {
                     pid: state.info.pid,
                     features: codado_core::protocol::FEATURES.iter().map(|f| (*f).to_owned()).collect(),
                     build: state.build.clone(),
+                    exe: state.exe.clone(),
                 });
                 if let Flow::Close(_) = Self::send(&mut sink, response_frame(id, result)).await {
                     return;
@@ -659,6 +662,7 @@ impl Connection {
                     pid: self.state.info.pid,
                     features: codado_core::protocol::FEATURES.iter().map(|f| (*f).to_owned()).collect(),
                     build: self.state.build.clone(),
+                    exe: self.state.exe.clone(),
                 });
                 Self::send(sink, response_frame(id, result)).await
             }

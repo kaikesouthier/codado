@@ -20,8 +20,10 @@ import { constants as fsConstants, promises as fsp } from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import type { DaemonRestartPlan, DaemonRestartResult } from '../src/lib/ipc-contract';
 import type { DaemonInfo } from '../src/lib/protocol/types';
 import { sleep } from './backoff';
+import { parseCliVersion, type InstalledCli } from './build-info';
 
 // ---------------------------------------------------------------------------------------------
 // Paths (crates/codado-core/src/paths.rs)
@@ -484,6 +486,36 @@ export async function stopDaemonNow(opts: RestartOptions = {}): Promise<StopResu
   if (r.code === 0) return { ok: true, message: said || 'the daemon was stopped' };
   if (r.code === null) return { ok: false, message: said || 'stopping the daemon timed out' };
   return { ok: false, message: said || `codado stop --now failed (exit ${r.code})` };
+}
+
+/**
+ * The codado CLI the app would start a daemon with (`resolveCodadoBinary`) and what
+ * `<bin> version --json` says about it; null when there is none or it will not say. Asked anew
+ * each time: installing a newer app replaces `resources/bin/codado.exe` under a running app.
+ */
+export async function inspectInstalledCli(opts: BinaryContext = {}): Promise<InstalledCli | null> {
+  const bin = await resolveCodadoBinary(opts);
+  if (!bin) return null;
+  const r = await runCodado(bin.path, ['version', '--json'], { env: opts.env, timeoutMs: 15_000 });
+  const v = r.code === 0 ? parseCliVersion(r.output) : null;
+  return v ? { ...v, path: bin.path, source: bin.source } : null;
+}
+
+/**
+ * Settings' "Restart daemon": `<plan binary> upgrade`, the live hand-off of `codado upgrade` (a new
+ * daemon asks the running one to hand off; running turns pause and continue on it), from the plan's
+ * binary: a newer installed codado, or the daemon's own file. The CLI waits until the new daemon
+ * answers (up to 90 s while running turns reach a step boundary); the link reconnects by itself.
+ */
+export async function restartWithHandoff(plan: DaemonRestartPlan, opts: RestartOptions = {}): Promise<DaemonRestartResult> {
+  if (plan.kind === 'unavailable') return { ok: false, message: plan.reason, plan };
+  const dir = opts.dir ?? dataDir(opts.env, opts.platform);
+  await fsp.mkdir(dir, { recursive: true }).catch(() => {});
+  const r = await runCodado(plan.target.path, ['upgrade'], { env: opts.env, cwd: dir, timeoutMs: opts.timeoutMs ?? 120_000 });
+  const said = lastLines(r.output);
+  if (r.code === 0) return { ok: true, message: said || 'the daemon was restarted', plan };
+  if (r.code === null) return { ok: false, message: said || 'restarting the daemon timed out', plan };
+  return { ok: false, message: said || `codado upgrade failed (exit ${r.code})`, plan };
 }
 
 export interface EnsureOptions extends BinaryContext {

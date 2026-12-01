@@ -10,7 +10,7 @@ import type { Bridge, BridgePickedFile, Connection } from '../bridge';
 import { browserWindowControls, pickWithInput } from '../bridge-browser';
 import { abortError, createElectronBridge } from '../bridge-electron';
 import { FrameConnection, type FrameTransport, type FrameTransportHandlers } from '../connection';
-import { DEFAULT_APP_SETTINGS, RESTART_NOT_AVAILABLE, type AppSettings, type CodadoPreloadApi, type Platform } from '../ipc-contract';
+import { DEFAULT_APP_SETTINGS, RESTART_NOT_AVAILABLE, type AppSettings, type ConnectionInfo, type DaemonRestartPlan, type DaemonRestartResult, type CodadoPreloadApi, type Platform } from '../ipc-contract';
 import { LocalSettingsStore } from '../local-settings';
 import { ProtocolError } from '../protocol/schemas';
 import { FEATURE_ABORT_KEEP_AGENTS, FEATURE_CLIENT_MSG_ID, type AttachmentMeta, type ClientFrame } from '../protocol/types';
@@ -24,6 +24,12 @@ export interface MockBridgeOptions extends MockDaemonOptions {
   theme?: AppSettings['theme'];
   density?: AppSettings['density'];
   platform?: Platform;
+  /**
+   * Settings' "Restart daemon" (`?restart=`): `same` (default) restarts on the running build,
+   * `newer` has a newer codado "installed" (0.4.3-mock) that the restart switches to, `unavailable`
+   * finds no codado to restart with, `fail` says why the new daemon did not take over.
+   */
+  restart?: 'same' | 'newer' | 'unavailable' | 'fail';
   /** Persist app settings in localStorage (default false: every load starts clean). */
   persistSettings?: boolean;
   /**
@@ -45,15 +51,33 @@ class MockTransport implements FrameTransport {
     this.off = this.daemon.onEvent((event) => this.deliver(JSON.stringify({ type: 'event', event })));
     setTimeout(() => {
       if (this.closed) return;
-      handlers.status('connected', {
-        attempt: 0,
-        since: null,
-        error: null,
-        upgrading: false,
-        daemon: { pid: this.daemon.pid, port: 0, version: this.daemon.version, protocol_version: 1, started_at: this.daemon.startedAt, features: [FEATURE_CLIENT_MSG_ID, FEATURE_ABORT_KEEP_AGENTS] },
-      });
+      handlers.status('connected', this.connected());
       setTimeout(() => this.daemon.emitInitialActivity(), 50);
     }, 0);
+  }
+
+  private connected(): ConnectionInfo {
+    const d = this.daemon;
+    return {
+      attempt: 0,
+      since: null,
+      error: null,
+      upgrading: false,
+      daemon: { pid: d.pid, port: 0, version: d.version, protocol_version: 1, started_at: d.startedAt, features: [FEATURE_CLIENT_MSG_ID, FEATURE_ABORT_KEEP_AGENTS], build: d.build },
+    };
+  }
+
+  /** A live hand-off as the app sees it: the connection drops ("daemon stopping") and comes back. */
+  bounce(): Promise<void> {
+    const h = this.handlers;
+    if (!h || this.closed) return Promise.resolve();
+    h.status('reconnecting', { attempt: 1, since: Date.now(), error: 'daemon stopping', upgrading: true, daemon: null });
+    return new Promise((resolve) =>
+      setTimeout(() => {
+        if (!this.closed) h.status('connected', this.connected());
+        resolve();
+      }, 900),
+    );
   }
 
   send(text: string): void {
@@ -116,7 +140,37 @@ export function createMockBridge(opts: MockBridgeOptions = {}): MockBridge {
     return meta;
   };
 
-  const connect = () => (connection ??= new FrameConnection(new MockTransport(daemon)));
+  let transport: MockTransport | null = null;
+  const connect = () => (connection ??= new FrameConnection((transport = new MockTransport(daemon))));
+
+  // Settings' "Restart daemon", played out against the mock daemon (`?restart=`).
+  const restartMode = opts.restart ?? 'same';
+  let newerInstalled = restartMode === 'newer';
+  const NEWER = { version: '0.4.3-mock', build: { commit: '9c41d7e0aa11', commit_time: 1_796_169_600, dirty: false } };
+  const running = () => ({ version: daemon.version, build: daemon.build, pid: daemon.pid });
+  const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const planDaemonRestart = async (): Promise<DaemonRestartPlan> => {
+    await pause(200);
+    if (restartMode === 'unavailable') return { kind: 'unavailable', running: running(), reason: 'The codado program was not found (reinstall the app, or set CODADO_BIN).' };
+    if (newerInstalled) return { kind: 'newer', running: running(), target: { ...NEWER, path: String.raw`C:\Users\alice\AppData\Local\Programs\codado-desktop\resources\bin\codado.exe`, source: 'resources' } };
+    return { kind: 'same', running: running(), target: { version: daemon.version, build: daemon.build, path: String.raw`C:\Users\alice\AppData\Local\codado\bin\codado-1d4c00-187a2b3c4d5e6f70.exe`, source: 'daemon' } };
+  };
+  const restartDaemonWithHandoff = async (): Promise<DaemonRestartResult> => {
+    const plan = await planDaemonRestart();
+    if (plan.kind === 'unavailable') return { ok: false, message: plan.reason, plan };
+    await pause(600);
+    if (restartMode === 'fail') return { ok: false, message: `the daemon (pid ${daemon.pid + 1}) was not ready after 90s; see the logs in ${String.raw`C:\Users\alice\AppData\Local\codado\logs`}`, plan };
+    const from = `pid ${daemon.pid} (v${daemon.version})`;
+    daemon.pid += 1;
+    daemon.startedAt = Date.now();
+    if (plan.kind === 'newer') {
+      daemon.version = plan.target.version;
+      daemon.build = NEWER.build;
+      newerInstalled = false;
+    }
+    await transport?.bounce();
+    return { ok: true, message: `daemon upgraded: ${from} → pid ${daemon.pid} (v${daemon.version}), port 0`, plan };
+  };
   const dispose = () => {
     daemon.stop();
     connection?.close();
@@ -132,6 +186,8 @@ export function createMockBridge(opts: MockBridgeOptions = {}): MockBridge {
       connect,
       // The page talks to the mock: never stop the real daemon behind the host.
       restartDaemon: async () => RESTART_NOT_AVAILABLE,
+      planDaemonRestart,
+      restartDaemonWithHandoff,
       uploadAttachment: (file, sessionId, o) => uploadBytes(file.name, file.mime, file.bytes, sessionId, o?.signal),
       uploadPath: async (path, _sid, o) => uploadBytes(path.split(/[\\/]/).pop() ?? 'file', 'application/octet-stream', new ArrayBuffer(0), null, o?.signal),
       downloadAttachment: async (id) => {
@@ -175,6 +231,8 @@ export function createMockBridge(opts: MockBridgeOptions = {}): MockBridge {
     revealPath: async (p) => console.info(`[mock revealPath] ${p}`),
     openPath: async (p) => console.info(`[mock openPath] ${p}`),
     restartDaemon: async () => RESTART_NOT_AVAILABLE,
+    planDaemonRestart,
+    restartDaemonWithHandoff,
     window: browserWindowControls(),
     getSettings: async () => settings.get(),
     setSettings: async (patch) => settings.set(patch),

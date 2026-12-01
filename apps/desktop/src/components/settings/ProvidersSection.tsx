@@ -1,4 +1,4 @@
-import { ArrowUpRight, Globe, KeyRound, MoreHorizontal, Plug, Plus } from 'lucide-react';
+import { ArrowUpRight, Globe, KeyRound, MoreHorizontal, Plus } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { fetchProviderPresets, refreshProviders, removeProvider, setApiKey, testProvider, useConfig, useConnection, useFeature, useNow, useProviders } from '@/lib/api';
 import { getBridge } from '@/lib/bridge';
@@ -6,7 +6,7 @@ import { formatClock, providerTile } from '@/lib/format';
 import type { ProviderConfigView, ProviderPreset, ProviderStatus, TestProviderResult } from '@/lib/protocol/types';
 import { useUiValue } from '@/lib/uiState';
 import { Button, ConfirmDialog, IconButton, Menu, ProviderTile, Spinner, Tag, cx, type MenuItem } from '../common';
-import { SETTINGS_SCROLL_KEY, type SettingsSection } from '../app/route';
+import { SETTINGS_REQUEST_KEY, type SettingsRequest } from '../app/route';
 import { pushToast } from '../app/toastStore';
 import { formatLatency, keyRejected, providerHealth } from '../models/catalog';
 import { providerHost } from '../models/ProviderGroup';
@@ -91,9 +91,10 @@ export function ProvidersSection() {
   }, [connected]);
   const presetById = useMemo(() => new Map((presets ?? []).map((p) => [p.id, p])), [presets]);
   const takenIds = useMemo(() => new Set(entries.map((e) => e.id)), [entries]);
-  const [req] = useUiValue<{ section: SettingsSection; at: number } | null>(SETTINGS_SCROLL_KEY, null);
+  const [req] = useUiValue<SettingsRequest | null>(SETTINGS_REQUEST_KEY, null);
   useEffect(() => {
-    if (req?.section !== 'providers' || req.at <= consumedFocusAt || !entries.length) return;
+    // A request for one row (a search result) shows that row instead.
+    if (req?.section !== 'providers' || req.row || req.at <= consumedFocusAt || !entries.length) return;
     consumedFocusAt = req.at;
     requestAnimationFrame(() => {
       const card = document.getElementById('settings-providers');
@@ -101,13 +102,13 @@ export function ProvidersSection() {
     });
   }, [req, entries.length]);
   return (
-    <SettingsCard id="providers" icon={<Plug size={16} strokeWidth={1.75} />} title="Providers" description="Keys stay in the daemon's .env, never in the app.">
+    <SettingsCard id="providers">
       {entries.map((e) => (
         <ProviderRow key={e.id} entry={e} isDefault={e.id === defaultProvider} canSetKey={canSetKey} now={now} preset={e.config?.preset ? presetById.get(e.config.preset) : undefined} canRemove={!!presets} />
       ))}
       {!entries.length ? <p className="m-0 border-t border-border-subtle px-4 py-4 text-sm text-fg-3">Waiting for the daemon's provider list…</p> : null}
       {presets ? (
-        <div className="flex min-w-0 items-center gap-2.5 border-t border-border-subtle px-4 py-3">
+        <div id="settings-row-add-provider" className="flex min-w-0 items-center gap-2.5 border-t border-border-subtle px-4 py-3">
           <span className="grid size-8 shrink-0 place-items-center rounded-md bg-sunken-2 text-fg-3">
             <Globe size={16} strokeWidth={1.75} aria-hidden />
           </span>
@@ -120,7 +121,7 @@ export function ProvidersSection() {
           </Button>
         </div>
       ) : presets === null ? (
-        <div className="grid grid-cols-1 gap-2.5 border-t border-border-subtle px-4 py-3">
+        <div id="settings-row-add-provider" className="grid grid-cols-1 gap-2.5 border-t border-border-subtle px-4 py-3">
         <div className="flex min-w-0 items-center gap-2.5">
           <span className="grid size-8 shrink-0 place-items-center rounded-md bg-sunken-2 text-fg-3">
             <Globe size={16} strokeWidth={1.75} aria-hidden />
@@ -135,7 +136,7 @@ export function ProvidersSection() {
           </span>
         </div>
         <p className="m-0 pl-10.5 text-xs text-fg-3">
-          Add a <code className="text-code-sm text-fg-2">[providers.&lt;name&gt;]</code> block with <code className="text-code-sm text-fg-2">profile = "openai_compat"</code> and its <code className="text-code-sm text-fg-2">base_url</code> to config.toml (Settings › General › Open config file); the daemon picks it up on restart.
+          Add a <code className="text-code-sm text-fg-2">[providers.&lt;name&gt;]</code> block with <code className="text-code-sm text-fg-2">profile = "openai_compat"</code> and its <code className="text-code-sm text-fg-2">base_url</code> to config.toml (Settings › Daemon &amp; about › Open config file); the daemon picks it up on restart.
         </p>
       </div>
       ) : null}
@@ -249,7 +250,7 @@ function ProviderRow({
   ) : null;
 
   return (
-    <div className="grid grid-cols-1 gap-2.5 border-t border-border-subtle px-4 py-3">
+    <div id={`settings-row-provider-${id}`} className="grid grid-cols-1 gap-2.5 border-t border-border-subtle px-4 py-3">
       <div className="flex min-w-0 items-center gap-2.5">
         <ProviderTile provider={id} size={32} />
         <span className="min-w-0">
