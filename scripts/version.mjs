@@ -72,7 +72,8 @@ function set(next) {
   const log = read(FILES.changelog);
   if (!log.includes(`## [${next}]`)) {
     const today = new Date().toISOString().slice(0, 10);
-    const opened = log.replace(/^## \[Unreleased\]\s*$/m, `## [Unreleased]\n\n## [${next}] - ${today}`);
+    // `[ \t]*`, not `\s*`: the blank line under the heading stays where it is.
+    const opened = log.replace(/^## \[Unreleased\][ \t]*$/m, `## [Unreleased]\n\n## [${next}] - ${today}`);
     if (opened === log) console.warn('CHANGELOG.md has no "## [Unreleased]" section; add the release notes by hand');
     else write(FILES.changelog, opened, log);
   }

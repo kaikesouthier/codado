@@ -1,7 +1,7 @@
 {
   "name": "codado-desktop",
   "productName": "codado",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "codado desktop: the primary client of the codado daemon (Electron + React)",
   "license": "MIT",

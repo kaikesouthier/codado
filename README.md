@@ -10,7 +10,7 @@
 <p align="center">
   <a href="https://github.com/kaikesouthier/codado/actions/workflows/ci.yml"><img src="https://github.com/kaikesouthier/codado/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-4F62CF" alt="MIT license"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.2.0-4F62CF" alt="Version 0.2.0"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.3.0-4F62CF" alt="Version 0.3.0"></a>
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-5f5a51" alt="Windows and Linux">
 </p>
 

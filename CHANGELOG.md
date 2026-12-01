@@ -5,6 +5,8 @@ and versions follow [Semantic Versioning](https://semver.org/) (see [docs/VERSIO
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-01
+
 ### Added
 
 - **Archive sessions.** Archive a session with its agents from the sidebar (Stop and archive while it
