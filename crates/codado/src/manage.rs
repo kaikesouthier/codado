@@ -165,6 +165,14 @@ mod process {
 
     /// The executable's file name, while the process runs.
     pub fn image_name(pid: u32) -> Option<String> {
+        // Linux: the full name from the executable link. `ps -o comm=` gives the kernel's comm,
+        // cut to 15 characters (`codado-22dea00-18ed…` would read `codado-22dea00-`).
+        #[cfg(target_os = "linux")]
+        if let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) {
+            let name = exe.file_name()?.to_string_lossy().into_owned();
+            // A binary replaced since it started (an upgrade) reads "<name> (deleted)".
+            return Some(name.strip_suffix(" (deleted)").unwrap_or(&name).to_owned());
+        }
         let out = Command::new("ps").args(["-p", &pid.to_string(), "-o", "comm="]).output().ok()?;
         if !out.status.success() {
             return None;

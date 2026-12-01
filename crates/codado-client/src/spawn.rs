@@ -532,8 +532,11 @@ mod imp {
         }
     }
 
-    /// File descriptors are close-on-exec in Rust, so only the null stdio reaches the child.
-    /// (A descriptor our own parent leaked to us without close-on-exec would still go along.)
+    /// Only the null stdio reaches the child. Rust opens its own descriptors close-on-exec, but a
+    /// parent can leak us others: Electron hands every process it spawns through Node about a
+    /// hundred (Chromium's sockets, its cache files, the test runner's pipes), and a daemon started
+    /// by the desktop app would hold them for life. The child marks everything from 3 up
+    /// close-on-exec before it execs.
     pub(super) fn spawn_detached(exe: &Path, args: &[String]) -> io::Result<Process> {
         let mut cmd = Command::new(exe);
         cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -544,7 +547,40 @@ mod imp {
         {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
+            // SAFETY: runs in the forked child before exec and makes only async-signal-safe calls
+            // (close_range, getrlimit, fcntl); it allocates nothing and takes no lock.
+            unsafe {
+                cmd.pre_exec(|| {
+                    cloexec_from(3);
+                    Ok(())
+                });
+            }
         }
         cmd.spawn().map(Process)
+    }
+
+    /// Marks every descriptor from `first` up close-on-exec. Async-signal-safe.
+    #[cfg(unix)]
+    fn cloexec_from(first: libc::c_int) {
+        // Linux 5.11+: one close_range(CLOSE_RANGE_CLOEXEC). A raw syscall, so the binary needs no
+        // newer glibc; an older kernel answers ENOSYS or EINVAL and the loop below does it.
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: a plain syscall with integer arguments.
+            let r = unsafe { libc::syscall(libc::SYS_close_range, first as libc::c_uint, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC as libc::c_uint) };
+            if r == 0 {
+                return;
+            }
+        }
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: getrlimit writes the local struct; fcntl takes integers and fails with EBADF on
+        // a descriptor that is not open.
+        let end = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 { limit.rlim_cur.min(65_536) as libc::c_int } else { 1024 };
+        for fd in first..end {
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            if flags >= 0 && flags & libc::FD_CLOEXEC == 0 {
+                unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+            }
+        }
     }
 }

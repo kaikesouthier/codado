@@ -1,11 +1,12 @@
 {
   "name": "codado-desktop",
   "productName": "codado",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "private": true,
   "description": "codado desktop: the primary client of the codado daemon (Electron + React)",
   "license": "MIT",
   "author": "codado",
+  "homepage": "https://github.com/kaikesouthier/codado",
   "type": "module",
   "main": "out/main.cjs",
   "engines": {

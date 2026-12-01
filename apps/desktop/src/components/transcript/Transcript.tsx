@@ -99,6 +99,8 @@ export function useFollowBottom(ref: RefObject<HTMLDivElement | null>, initially
   const stuck = useRef(initiallyStuck);
   const intentAt = useRef(0);
   const held = useRef(false);
+  /** scrollTop at the previous scroll event: which way the view moved. */
+  const lastTop = useRef<number | null>(null);
   const [atBottom, setAtBottom] = useState(initiallyStuck);
   // More than a screen from the end: reason enough to offer the way back, whatever the session does.
   const [far, setFar] = useState(false);
@@ -136,8 +138,18 @@ export function useFollowBottom(ref: RefObject<HTMLDivElement | null>, initially
       onScroll: () => {
         const el = ref.current;
         if (!el) return;
-        const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+        const top = el.scrollTop;
+        const movedUp = lastTop.current !== null && top < lastTop.current - 0.5;
+        lastTop.current = top;
+        const dist = el.scrollHeight - top - el.clientHeight;
         setFar(dist > el.clientHeight);
+        // Scrolling up is always leaving the end, however close to it: a trackpad, a smooth wheel
+        // tick, ArrowUp or a scrollbar drag starts inside PIN_DISTANCE, and re-pinning there made
+        // the next streamed token pull the view straight back down. Only a way down re-pins.
+        if (movedUp && byUser()) {
+          set(false);
+          return;
+        }
         if (dist <= PIN_DISTANCE) {
           if (byUser() || dist <= 2) set(true);
         } else if (byUser()) set(false);

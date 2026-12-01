@@ -5,6 +5,27 @@ and versions follow [Semantic Versioning](https://semver.org/) (see [docs/VERSIO
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-01
+
+### Fixed
+
+- **Scrolling up while an answer streams holds.** A scroll that moved up but ended within 48 px of
+  the end (a trackpad, a smooth wheel tick, ArrowUp, the start of a scrollbar drag) pinned the view
+  to the end again, so the next streamed token pulled it straight back down. Moving up now always
+  leaves the end; only scrolling back down to it follows the stream again.
+- **Linux: live activity once a second again.** The sidebar's activity for sessions you are not
+  looking at (Thinking, the running tool, tokens per second) went out every two seconds on Linux, and
+  states shorter than that, such as Thinking before the first text, never showed. Each tick measured
+  a few microseconds short of the one-second minimum and was skipped.
+- **Linux and macOS: a daemon the desktop app starts no longer keeps the app's files open.**
+  Electron hands every process it starts about a hundred open descriptors (Chromium's sockets, its
+  caches in the app's data, the app's own output pipes), and the daemon kept them for life: a script
+  or test waiting for the app's output to end waited forever. The daemon now starts with only its
+  null stdio, as on Windows.
+- **Linux packages.** `npm run dist` on Linux makes the `.deb` too (electron-builder wanted a
+  homepage), and the AppImage and `.deb` ship the bundled `codado` without its debug info: 44 MB
+  instead of 172 MB.
+
 ## [0.4.0] - 2026-12-01
 
 ### Added

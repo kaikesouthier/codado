@@ -13,6 +13,8 @@ directories:
   buildResources: build
 # Use the Electron that npm installed for this platform (no second download).
 electronDist: node_modules/electron/dist
+# Linux: strip the bundled codado's debug info before the AppImage and deb are made.
+afterPack: scripts/after-pack.cjs
 # main.cjs and preload.cjs are self-contained bundles (ws included) and the renderer is bundled by
 # Vite: no node_modules in the package.
 files:

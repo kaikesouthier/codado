@@ -10,6 +10,12 @@ use std::time::{Duration, Instant};
 
 /// Shortest time between two activity events of one session.
 pub(crate) const MIN_INTERVAL: Duration = Duration::from_secs(1);
+/// How much earlier than [`MIN_INTERVAL`] a tick may come and still send. The ticker fires every
+/// MIN_INTERVAL on schedule, but the previous event was stamped when its tick actually ran, a little
+/// after its schedule: on a precise clock (Linux) the next tick then reads a few microseconds short
+/// of a second and was skipped, so activity went out every two seconds and short states (Thinking
+/// before the first text) were never sent.
+const TICK_SLACK: Duration = Duration::from_millis(100);
 /// The window `tokens_per_sec` is measured over.
 const RATE_WINDOW: Duration = Duration::from_secs(1);
 /// Characters per token, for the rate estimate (the TUI uses the same).
@@ -152,7 +158,7 @@ impl Activity {
         if !self.turn_running() {
             return None;
         }
-        if self.last_sent_at.is_some_and(|t| now.duration_since(t) < MIN_INTERVAL) {
+        if self.last_sent_at.is_some_and(|t| now.duration_since(t) + TICK_SLACK < MIN_INTERVAL) {
             return None;
         }
         let p = self.payload(now);
@@ -229,6 +235,23 @@ mod tests {
         assert_eq!(fields(&idle).0, ActivityKind::Idle);
         assert!(a.end_turn(&sid).is_none());
         assert!(a.tick(&sid, t2 + MIN_INTERVAL * 10).is_none());
+    }
+
+    #[test]
+    fn a_tick_a_hair_short_of_a_second_still_sends() {
+        let sid = SessionId::from("ses_1");
+        let mut a = Activity::default();
+        a.start_turn();
+        a.step_started();
+        let t0 = Instant::now();
+        assert!(a.tick(&sid, t0).is_some());
+        a.streamed(true, 400);
+        // The next scheduled tick, measured against when the previous one actually ran.
+        let ev = a.tick(&sid, t0 + MIN_INTERVAL - Duration::from_micros(40)).expect("sent on the next tick");
+        assert_eq!(fields(&ev).0, ActivityKind::Thinking);
+        // Well inside the second it still waits.
+        a.tool_running("shell", None);
+        assert!(a.tick(&sid, t0 + MIN_INTERVAL + Duration::from_millis(500)).is_none());
     }
 
     #[test]

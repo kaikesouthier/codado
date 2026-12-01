@@ -680,6 +680,8 @@ mod tests {
     fn shell_description_for_explicit_programs() {
         let d = |p: &str| describe_shell(&ShellConfig { program: p.into(), ..ShellConfig::default() });
         assert_eq!(d("pwsh"), "PowerShell 7 (pwsh)");
+        // A Windows path is one only on Windows (elsewhere `\` is part of a file name).
+        #[cfg(windows)]
         assert!(d(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe").starts_with("Windows PowerShell 5.1"));
         assert_eq!(d("/usr/local/bin/fish"), "/usr/local/bin/fish");
         assert!(!d("auto").is_empty());

@@ -10,7 +10,7 @@
 <p align="center">
   <a href="https://github.com/kaikesouthier/codado/actions/workflows/ci.yml"><img src="https://github.com/kaikesouthier/codado/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-4F62CF" alt="MIT license"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.4.0-4F62CF" alt="Version 0.4.0"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.4.1-4F62CF" alt="Version 0.4.1"></a>
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-5f5a51" alt="Windows and Linux">
 </p>
 
@@ -90,13 +90,15 @@ cd apps/desktop
 npm ci
 npm run dev                                # the desktop app on a mock daemon, no key needed
 npm run dev:live                           # on the real daemon
-npm run dist                               # the Windows installer in release/
+npm run dist                               # the installer in release/ (Windows), or an AppImage and a .deb (Linux)
 ```
 
 ### Linux
 
-The code is written for Linux too (XDG paths, owner-only files, AppImage and deb packaging, tray)
-and builds there, but it has seen far less use than the Windows build. Reports are welcome.
+The same commands build it on Linux (XDG paths, owner-only files, tray). Every test passes on
+Ubuntu 24.04, including the packaged app, but releases ship only the Windows installer for now, so
+build the AppImage or `.deb` yourself. On Ubuntu 24.04 the AppImage needs `libfuse2t64`, like most
+AppImages. Reports are welcome.
 
 ## Quick start from the terminal
 
