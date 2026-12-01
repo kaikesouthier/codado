@@ -321,9 +321,9 @@ fn layout_message(ctx: &Ctx<'_>, i: usize, msg: &Message, mc: &mut MsgCache, wid
     let mut spinner = None;
     let mut line = 0usize;
     let mut prev: Option<GapKind> = None;
-    for b in 0..n_blocks {
-        ensure_block(ctx, i, msg, b, &mut mc.blocks[b], width, false, c);
-        let Some(r) = &mc.blocks[b].render else { continue };
+    for (b, block) in mc.blocks.iter_mut().enumerate().take(n_blocks) {
+        ensure_block(ctx, i, msg, b, block, width, false, c);
+        let Some(r) = &block.render else { continue };
         let len = r.len();
         if len == 0 {
             continue;

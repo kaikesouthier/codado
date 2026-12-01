@@ -34,6 +34,13 @@ and versions follow [Semantic Versioning](https://semver.org/) (see [docs/VERSIO
   budget and is asked for again, shorter, when cut off; past the model's window compaction always
   runs. This was also how a 128k model could show 250k of context.
 
+### Security
+
+- Dependency updates for seven RustSec findings: SQLite 3.54.1 (`rusqlite` 0.41,
+  RUSTSEC-2026-0459), `rustls-webpki` 0.103.17 and `webpki-root-certs` 1.0.12 (distrusted
+  intermediates), `url` 2.5.9, `pulldown-cmark` 0.13.6, `rustix` 1.1.6, and `clipboard-win` 5.4.3
+  in place of a yanked release.
+
 ### Repository
 
 - A new README with screenshots of the app in the house mark, the MIT `LICENSE`, and the

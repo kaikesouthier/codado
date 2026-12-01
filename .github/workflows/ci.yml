@@ -28,8 +28,11 @@ jobs:
       CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned: a newer clippy brings new lints, so the toolchain moves on purpose, together with
+      # the code (scripts/publish.mjs --verify checks with the same version locally).
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.98.0
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Build
