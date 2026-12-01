@@ -1,0 +1,110 @@
+/* Shared look of the README artwork: the desktop app's tokens (apps/desktop/src/styles/tokens.css)
+   and its bundled fonts. Render with `node docs/art/src/render.mjs` (see that file). */
+
+@font-face {
+  font-family: 'Inter';
+  src: url('../../../apps/desktop/node_modules/@fontsource-variable/inter/files/inter-latin-wght-normal.woff2') format('woff2');
+  font-weight: 100 900;
+}
+@font-face {
+  font-family: 'Source Serif';
+  src: url('../../../apps/desktop/node_modules/@fontsource-variable/source-serif-4/files/source-serif-4-latin-wght-normal.woff2') format('woff2');
+  font-weight: 200 900;
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('../../../apps/desktop/node_modules/@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2') format('woff2');
+  font-weight: 100 800;
+}
+
+:root {
+  --bg-app: #191816;
+  --bg-canvas: #201f1c;
+  --bg-raised: #2a2925;
+  --bg-sunken: #161513;
+  --bg-sunken-2: #2e2c28;
+  --border-subtle: #2d2b27;
+  --border: #3a3833;
+  --border-strong: #4d4a43;
+  --text: #ece8e1;
+  --text-2: #bdb7ad;
+  --text-3: #a29c91;
+  --text-faint: #6e695f;
+  --accent: #4f62cf;
+  --accent-text: #a3b0f7;
+  --accent-soft: #272c48;
+  --accent-border: #3e4980;
+  --ok: #74c08e;
+  --ok-soft: #1e2c22;
+  --warn: #e7aa45;
+  --warn-soft: #2d2416;
+  --danger: #f0897c;
+  --paper: #f2e3bf;
+  --glow: rgba(79, 98, 207, 0.34);
+  --shadow: 0 30px 80px rgba(0, 0, 0, 0.55), 0 8px 24px rgba(0, 0, 0, 0.35);
+  --dots: rgba(255, 245, 225, 0.06);
+  --sans: 'Inter', 'Segoe UI', system-ui, sans-serif;
+  --serif: 'Source Serif', Georgia, serif;
+  --mono: 'JetBrains Mono', Consolas, monospace;
+}
+:root[data-theme='light'] {
+  --bg-app: #f3f0ea;
+  --bg-canvas: #faf8f4;
+  --bg-raised: #ffffff;
+  --bg-sunken: #f2efe8;
+  --bg-sunken-2: #eae6dd;
+  --border-subtle: #e8e3d9;
+  --border: #dcd6ca;
+  --border-strong: #c7bfb0;
+  --text: #1f1d1a;
+  --text-2: #57524a;
+  --text-3: #6b655b;
+  --text-faint: #9a9387;
+  --accent: #3b50b5;
+  --accent-text: #2e419c;
+  --accent-soft: #e9ecf8;
+  --accent-border: #c4cbee;
+  --ok: #2b7345;
+  --ok-soft: #e4f0e6;
+  --warn: #9c5806;
+  --warn-soft: #fbf1df;
+  --danger: #b4382f;
+  --glow: rgba(59, 80, 181, 0.2);
+  --shadow: 0 30px 70px rgba(70, 55, 30, 0.22), 0 8px 22px rgba(70, 55, 30, 0.12);
+  --dots: rgba(70, 55, 30, 0.07);
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { background: transparent; }
+body { font-family: var(--sans); color: var(--text); -webkit-font-smoothing: antialiased; }
+
+/* The image: rounded, on the app background, with a faint dot grid. */
+.canvas {
+  position: relative;
+  overflow: hidden;
+  border-radius: 22px;
+  background:
+    radial-gradient(circle at 1px 1px, var(--dots) 1px, transparent 1.4px) 0 0 / 22px 22px,
+    var(--bg-app);
+  border: 1px solid var(--border-subtle);
+}
+
+.mark { display: inline-block; flex: none; }
+.eyebrow { font: 600 13px/1 var(--sans); letter-spacing: 0.14em; text-transform: uppercase; color: var(--accent-text); }
+.title { font: 600 40px/1.12 var(--serif); letter-spacing: -0.01em; color: var(--text); }
+.lede { font: 400 17px/1.55 var(--sans); color: var(--text-2); }
+.mono { font-family: var(--mono); }
+.chip {
+  display: inline-flex; align-items: center; gap: 8px;
+  height: 30px; padding: 0 12px; border-radius: 999px;
+  font: 500 13px/1 var(--sans); color: var(--text-2);
+  background: var(--bg-raised); border: 1px solid var(--border);
+  white-space: nowrap;
+}
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; }
+.dot.ok { background: var(--ok); }
+.dot.warn { background: var(--warn); }
+.card {
+  background: var(--bg-raised); border: 1px solid var(--border); border-radius: 14px;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.18);
+}

@@ -1,0 +1,75 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>codado: hero</title>
+<link rel="stylesheet" href="art.css">
+<script>
+  const params = new URLSearchParams(location.search);
+  document.documentElement.dataset.theme = params.get('theme') || 'dark';
+  // ?flat: square edges, for the repository's social preview (docs/art/social-preview.png).
+  if (params.has('flat')) document.documentElement.classList.add('flat');
+</script>
+<style>
+  .canvas { width: 1200px; height: 600px; }
+  .flat .canvas { border-radius: 0; border: 0; }
+  .glow { position: absolute; right: -200px; top: -160px; width: 1000px; height: 900px; background: radial-gradient(closest-side, var(--glow), transparent 72%); }
+  .copy { position: absolute; left: 64px; top: 58px; width: 420px; }
+  .brand { display: flex; align-items: center; gap: 12px; font: 750 27px/1 var(--sans); letter-spacing: -0.02em; }
+  .eyebrow { margin-top: 46px; display: block; }
+  .title { margin-top: 14px; font-size: 48px; line-height: 1.06; letter-spacing: -0.015em; }
+  .title em { font-style: normal; color: var(--accent-text); }
+  .lede { margin-top: 20px; font-size: 17px; }
+  .chips { margin-top: 26px; display: flex; flex-wrap: wrap; gap: 8px; }
+  .shot { position: absolute; left: 560px; top: 66px; width: 780px; border-radius: 14px; overflow: hidden; border: 1px solid var(--border); box-shadow: var(--shadow); }
+  .shot img { display: block; width: 100%; }
+  .float { position: absolute; padding: 14px 16px; }
+  .search { left: 516px; top: 404px; width: 268px; }
+  .search .head { display: flex; align-items: center; gap: 8px; font: 600 13px/1 var(--sans); color: var(--text); }
+  .search .head span { color: var(--text-3); font-weight: 500; margin-left: auto; }
+  .engines { margin-top: 12px; display: grid; grid-template-columns: 1fr 1fr; gap: 7px 10px; }
+  .engines div { display: flex; align-items: center; gap: 7px; font: 500 12.5px/1 var(--sans); color: var(--text-2); }
+  .tick { width: 14px; height: 14px; flex: none; }
+  .live { left: 588px; top: 26px; display: flex; align-items: center; gap: 10px; padding: 10px 14px; font: 500 13px/1 var(--sans); color: var(--text-2); border-radius: 999px; }
+  .live b { color: var(--text); font-weight: 600; }
+  .pulse { width: 9px; height: 9px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 4px color-mix(in srgb, var(--ok) 22%, transparent); }
+</style>
+</head>
+<body>
+<div class="canvas">
+  <div class="glow"></div>
+  <div class="shot"><img id="shot" alt=""></div>
+  <div class="card float live"><span class="pulse"></span><b>daemon</b> up 3 days · 4 sessions running</div>
+  <div class="card float search">
+    <div class="head">
+      <svg class="tick" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      web_search <span>6 engines · 1.5 s</span>
+    </div>
+    <div class="engines">
+      <div><span class="dot ok"></span>Serper</div>
+      <div><span class="dot ok"></span>DeepSeek</div>
+      <div><span class="dot ok"></span>Brave Search</div>
+      <div><span class="dot ok"></span>Exa</div>
+      <div><span class="dot ok"></span>Tavily</div>
+      <div><span class="dot ok"></span>SearXNG</div>
+    </div>
+  </div>
+  <div class="copy">
+    <div class="brand">
+      <svg class="mark" width="40" height="40" viewBox="0 0 512 512"><rect width="512" height="512" rx="112" fill="#4F62CF"/><path d="M309.6 225.7A100 100 0 1 0 309.6 354.3" fill="none" stroke="#FFFFFF" stroke-width="68"/><rect x="345" y="88" width="68" height="336" fill="#F2E3BF"/></svg>
+      codado
+    </div>
+    <span class="eyebrow">Open-source coding agent</span>
+    <h1 class="title">Agents that keep working, <em>with any model you like.</em></h1>
+    <p class="lede">A fast Rust daemon runs every session, so closing the window stops nothing. Search every engine you have a key for. Desktop app, terminal and CLI, on Windows and Linux.</p>
+    <div class="chips">
+      <span class="chip">DeepSeek</span><span class="chip">GLM</span><span class="chip">OpenRouter</span><span class="chip">OpenAI-compatible</span><span class="chip">Ollama &amp; local</span>
+    </div>
+  </div>
+</div>
+<script>
+  const light = document.documentElement.dataset.theme === 'light';
+  document.getElementById('shot').src = light ? '../screenshots/hero-light.png' : '../screenshots/hero.png';
+</script>
+</body>
+</html>

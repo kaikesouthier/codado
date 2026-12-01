@@ -1,0 +1,106 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>codado: one daemon, every client</title>
+<link rel="stylesheet" href="art.css">
+<script>document.documentElement.dataset.theme = new URLSearchParams(location.search).get('theme') || 'dark';</script>
+<style>
+  .canvas { width: 1200px; height: 640px; }
+  .glow { position: absolute; left: 330px; top: 150px; width: 560px; height: 480px; background: radial-gradient(closest-side, var(--glow), transparent 75%); }
+  .head { position: absolute; left: 56px; top: 46px; width: 1090px; }
+  .title { margin-top: 12px; font-size: 36px; }
+  .lede { margin-top: 10px; font-size: 16px; max-width: 920px; }
+  svg.wires { position: absolute; inset: 0; width: 1200px; height: 640px; }
+  .wire { fill: none; stroke: var(--accent); stroke-opacity: .6; stroke-width: 1.6; }
+  .wire.off { stroke: var(--text-faint); stroke-dasharray: 4 5; }
+
+  .clients { position: absolute; left: 56px; top: 222px; width: 232px; display: flex; flex-direction: column; gap: 14px; }
+  .client { padding: 14px 16px; }
+  .client .name { display: flex; align-items: center; gap: 9px; font: 600 14.5px/1 var(--sans); }
+  .client .name svg { width: 18px; height: 18px; color: var(--text-2); flex: none; }
+  .client .state { margin-top: 8px; font: 500 12.5px/1.3 var(--sans); color: var(--text-3); display: flex; align-items: center; gap: 7px; }
+  .client.closed { background: transparent; border-style: dashed; box-shadow: none; }
+  .client.closed .name { color: var(--text-3); }
+
+  .daemon { position: absolute; left: 372px; top: 206px; width: 440px; padding: 18px 18px 14px; border-color: var(--accent-border); }
+  .dhead { display: flex; align-items: center; gap: 10px; }
+  .dhead b { font: 700 16px/1 var(--sans); }
+  .dhead span { margin-left: auto; font: 500 12px/1 var(--mono); color: var(--text-3); }
+  .sessions { margin-top: 14px; display: flex; flex-direction: column; gap: 8px; }
+  .s { display: grid; grid-template-columns: 16px 1fr; gap: 10px; padding: 10px 12px; border-radius: 10px; background: var(--bg-sunken); border: 1px solid var(--border-subtle); }
+  .s.sub { margin-left: 22px; }
+  .s .t { font: 600 13.5px/1.25 var(--sans); color: var(--text); }
+  .s .m { margin-top: 4px; font: 500 12px/1.25 var(--sans); color: var(--text-3); }
+  .s .m code { font: 500 11.5px/1 var(--mono); color: var(--text-2); }
+  .spin { width: 13px; height: 13px; margin-top: 2px; border-radius: 50%; border: 2px solid var(--accent-soft); border-top-color: var(--accent-text); }
+  .waitdot { width: 10px; height: 10px; margin: 3px 0 0 2px; border-radius: 50%; background: var(--warn); }
+  .handoff { margin-top: 12px; display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 10px; background: var(--accent-soft); border: 1px solid var(--accent-border); font: 500 12.5px/1.3 var(--sans); color: var(--text-2); }
+  .handoff code { font: 600 12px/1 var(--mono); color: var(--accent-text); }
+  .handoff svg { width: 16px; height: 16px; color: var(--accent-text); flex: none; }
+
+  .right { position: absolute; left: 896px; top: 222px; width: 248px; display: flex; flex-direction: column; gap: 14px; }
+  .box { padding: 14px 16px; }
+  .box .label { font: 600 11.5px/1 var(--sans); letter-spacing: .1em; text-transform: uppercase; color: var(--text-3); }
+  .box .v { margin-top: 9px; font: 500 13px/1.45 var(--sans); color: var(--text-2); }
+  .box .v b { color: var(--text); font-weight: 600; }
+</style>
+</head>
+<body>
+<div class="canvas">
+  <div class="glow"></div>
+  <svg class="wires" viewBox="0 0 1200 640">
+    <path class="wire off" d="M288 255 C 330 255, 330 300, 372 300"/>
+    <path class="wire" d="M288 343 C 330 343, 330 330, 372 330"/>
+    <path class="wire" d="M288 431 C 330 431, 330 360, 372 360"/>
+    <path class="wire" d="M812 330 C 854 330, 854 258, 896 258"/>
+    <path class="wire" d="M812 345 C 854 345, 854 360, 896 360"/>
+    <path class="wire" d="M812 360 C 854 360, 854 462, 896 462"/>
+  </svg>
+
+  <div class="head">
+    <span class="eyebrow">One daemon, every client</span>
+    <h2 class="title">Close the window. The work goes on.</h2>
+    <p class="lede">Sessions, model streams, tool calls, agents and background jobs live in one background daemon. Windows, terminals and scripts come and go; an upgrade hands running turns to the new daemon.</p>
+  </div>
+
+  <div class="clients">
+    <div class="card client closed">
+      <div class="name"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M3 9h18"/></svg>Desktop app</div>
+      <div class="state">closed 40 minutes ago</div>
+    </div>
+    <div class="card client">
+      <div class="name"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="m7.5 10 3 2.5-3 2.5M13 15h4"/></svg>Terminal UI</div>
+      <div class="state"><span class="dot ok"></span>same session, live</div>
+    </div>
+    <div class="card client">
+      <div class="name"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="m5 7 5 5-5 5M12 17h7"/></svg><span class="mono" style="font-size:13.5px">codado run --json</span></div>
+      <div class="state"><span class="dot ok"></span>one event per line</div>
+    </div>
+  </div>
+
+  <div class="card daemon">
+    <div class="dhead">
+      <svg class="mark" width="26" height="26" viewBox="0 0 512 512"><rect width="512" height="512" rx="112" fill="#4F62CF"/><path d="M309.6 225.7A100 100 0 1 0 309.6 354.3" fill="none" stroke="#FFFFFF" stroke-width="68"/><rect x="345" y="88" width="68" height="336" fill="#F2E3BF"/></svg>
+      <b>codado daemon</b><span>127.0.0.1 · up 3 days</span>
+    </div>
+    <div class="sessions">
+      <div class="s"><span class="spin"></span><div><div class="t">Refactor the auth middleware</div><div class="m">step 41 · editing <code>src/auth/session.rs</code></div></div></div>
+      <div class="s sub"><span class="spin"></span><div><div class="t">Agent: read the migration guide</div><div class="m"><code>web_search</code> on 6 engines · reports back when done</div></div></div>
+      <div class="s"><span class="spin"></span><div><div class="t">Hunt the flaky checkout test</div><div class="m">background job · <code>playwright test --repeat-each 50</code></div></div></div>
+      <div class="s"><span class="waitdot"></span><div><div class="t">Migrate login to passkeys</div><div class="m">waiting for you: approve an edit</div></div></div>
+    </div>
+    <div class="handoff">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h14M13 6l6 6-6 6"/></svg>
+      <span><code>codado upgrade</code> starts the new build and hands it every running turn</span>
+    </div>
+  </div>
+
+  <div class="right">
+    <div class="card box"><div class="label">Models</div><div class="v"><b>DeepSeek, GLM, OpenRouter</b>, OpenAI, Gemini, Groq, Mistral… and Ollama or any local server</div></div>
+    <div class="card box"><div class="label">23 tools</div><div class="v">Edits as diffs to approve, shells in their own process group, web search and fetch, agents</div></div>
+    <div class="card box"><div class="label">Your disk</div><div class="v">SQLite and blobs: every session survives a restart, searchable</div></div>
+  </div>
+</div>
+</body>
+</html>

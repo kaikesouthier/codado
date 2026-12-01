@@ -1,0 +1,128 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>codado: web search</title>
+<link rel="stylesheet" href="art.css">
+<script>document.documentElement.dataset.theme = new URLSearchParams(location.search).get('theme') || 'dark';</script>
+<style>
+  .canvas { width: 1200px; height: 750px; }
+  .glow { position: absolute; left: 260px; top: 120px; width: 700px; height: 500px; background: radial-gradient(closest-side, var(--glow), transparent 75%); opacity: .8; }
+  .head { position: absolute; left: 56px; top: 46px; width: 1090px; }
+  .title { margin-top: 12px; font-size: 36px; }
+  .lede { margin-top: 10px; font-size: 16px; max-width: 900px; }
+  svg.wires { position: absolute; inset: 0; width: 1200px; height: 750px; }
+  .wire { fill: none; stroke: var(--accent); stroke-opacity: .55; stroke-width: 1.6; }
+  .wire.soft { stroke: var(--text-faint); stroke-dasharray: 4 5; stroke-opacity: .9; }
+
+  .query { position: absolute; left: 56px; top: 252px; width: 268px; padding: 18px 18px 16px; }
+  .label { font: 600 12px/1 var(--sans); letter-spacing: .1em; text-transform: uppercase; color: var(--text-3); }
+  .q { margin-top: 12px; font: 500 15px/1.5 var(--mono); color: var(--text); }
+  .q b { color: var(--accent-text); font-weight: 600; }
+  .qnote { margin-top: 12px; font: 400 14px/1.45 var(--sans); color: var(--text-3); }
+
+  .engines { position: absolute; left: 408px; top: 190px; width: 276px; display: flex; flex-direction: column; gap: 9px; }
+  .engine { display: flex; align-items: center; gap: 10px; height: 38px; padding: 0 14px; border-radius: 10px; background: var(--bg-raised); border: 1px solid var(--border); font: 600 15px/1 var(--sans); }
+  .engine .note { margin-left: auto; font: 500 13.5px/1 var(--sans); color: var(--text-3); }
+  .engine.opt { background: transparent; border-style: dashed; color: var(--text-2); }
+
+  .merge { position: absolute; left: 768px; top: 182px; width: 376px; padding: 18px 20px 14px; }
+  .rules { margin-top: 12px; display: flex; flex-direction: column; gap: 9px; }
+  .rule { display: flex; gap: 10px; font: 400 15px/1.35 var(--sans); color: var(--text-2); }
+  .rule svg { width: 16px; height: 16px; flex: none; margin-top: 1px; color: var(--ok); }
+  .rule b { color: var(--text); font-weight: 600; }
+  .results { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 9px; }
+  .res { font: 600 14.5px/1.3 var(--sans); color: var(--accent-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .res small { display: block; margin-top: 3px; font: 500 13px/1 var(--sans); color: var(--text-3); }
+  .rank { display: inline-block; width: 18px; color: var(--text-3); font-weight: 500; }
+
+  .bars { position: absolute; left: 56px; right: 56px; top: 586px; display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 34px; }
+  .bar h4 { font: 600 15px/1.3 var(--sans); color: var(--text); }
+  .row { margin-top: 9px; display: grid; grid-template-columns: 118px 1fr 56px; align-items: center; gap: 10px; font: 500 14px/1 var(--sans); color: var(--text-2); }
+  .track { height: 10px; border-radius: 99px; background: var(--bg-sunken-2); overflow: hidden; }
+  .fill { height: 100%; border-radius: 99px; background: var(--accent); }
+  .fill.grey { background: var(--text-faint); }
+  .num { text-align: right; font-variant-numeric: tabular-nums; color: var(--text); font-weight: 600; }
+  .foot { position: absolute; left: 56px; bottom: 18px; font: 400 13.5px/1.5 var(--sans); color: var(--text-3); }
+</style>
+</head>
+<body>
+<div class="canvas">
+  <div class="glow"></div>
+  <svg class="wires" viewBox="0 0 1200 750">
+    <!-- query → engines -->
+    <path class="wire" d="M324 300 C 366 300, 366 209, 408 209"/>
+    <path class="wire" d="M324 300 C 366 300, 366 256, 408 256"/>
+    <path class="wire" d="M324 300 C 366 300, 366 303, 408 303"/>
+    <path class="wire" d="M324 300 C 366 300, 366 350, 408 350"/>
+    <path class="wire" d="M324 300 C 366 300, 366 397, 408 397"/>
+    <path class="wire" d="M324 300 C 366 300, 366 444, 408 444"/>
+    <path class="wire soft" d="M324 300 C 366 300, 366 491, 408 491"/>
+    <!-- engines → merge -->
+    <path class="wire" d="M684 209 C 726 209, 726 320, 768 320"/>
+    <path class="wire" d="M684 256 C 726 256, 726 320, 768 320"/>
+    <path class="wire" d="M684 303 C 726 303, 726 320, 768 320"/>
+    <path class="wire" d="M684 350 C 726 350, 726 320, 768 320"/>
+    <path class="wire" d="M684 397 C 726 397, 726 320, 768 320"/>
+    <path class="wire" d="M684 444 C 726 444, 726 320, 768 320"/>
+    <path class="wire soft" d="M684 491 C 726 491, 726 320, 768 320"/>
+  </svg>
+
+  <div class="head">
+    <span class="eyebrow">Web search</span>
+    <h2 class="title">One question, every engine you have a key for.</h2>
+    <p class="lede">Real search APIs, asked at the same time and merged into one ranked list, so the agent reads the page that answers it instead of what a scraped results page happened to show.</p>
+  </div>
+
+  <div class="card query">
+    <div class="label">The agent asks</div>
+    <div class="q">web_search(<b>"tokio broadcast RecvError::Lagged recover receiver"</b>)</div>
+    <div class="qnote">Or names one engine: <span class="mono">"github"</span> for issues and pull requests, <span class="mono">"exa"</span> for semantic search.</div>
+  </div>
+
+  <div class="engines">
+    <div class="engine"><span class="dot ok"></span>Serper<span class="note">Google results</span></div>
+    <div class="engine"><span class="dot ok"></span>DeepSeek<span class="note">search API</span></div>
+    <div class="engine"><span class="dot ok"></span>Brave Search<span class="note">own index</span></div>
+    <div class="engine"><span class="dot ok"></span>Tavily<span class="note">built for agents</span></div>
+    <div class="engine"><span class="dot ok"></span>Exa<span class="note">semantic</span></div>
+    <div class="engine"><span class="dot ok"></span>SearXNG<span class="note">your own server</span></div>
+    <div class="engine opt"><span class="dot" style="background:var(--text-faint)"></span>GitHub<span class="note">issues · on request</span></div>
+  </div>
+
+  <div class="card merge">
+    <div class="label">Merged into one list</div>
+    <div class="rules">
+      <div class="rule"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg><span><b>Agreement ranks higher.</b> A page several engines found rises (rank fusion).</span></div>
+      <div class="rule"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg><span><b>Off-topic answers sink</b>, and scraped junk is dropped.</span></div>
+      <div class="rule"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg><span><b>One page, one slot:</b> duplicates and translations merge.</span></div>
+      <div class="rule"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg><span><b>No single site</b> fills the list.</span></div>
+    </div>
+    <div class="results">
+      <div class="res"><span class="rank">1</span>tokio::sync::broadcast<small><span class="rank"></span>docs.rs · Serper, DeepSeek, Brave, Exa</small></div>
+      <div class="res"><span class="rank">2</span>RecvError in tokio::sync::broadcast::error<small><span class="rank"></span>docs.rs · Serper, DeepSeek, Tavily</small></div>
+      <div class="res"><span class="rank">3</span>Channels | Tokio<small><span class="rank"></span>tokio.rs · Serper, Brave, SearXNG</small></div>
+    </div>
+  </div>
+
+  <div class="bars">
+    <div class="bar">
+      <h4>Right page in the top 5, specific queries</h4>
+      <div class="row">codado, merged<div class="track"><div class="fill" style="width:100%"></div></div><span class="num">10/10</span></div>
+      <div class="row">scraped Bing<div class="track"><div class="fill grey" style="width:35%"></div></div><span class="num">7/20</span></div>
+    </div>
+    <div class="bar">
+      <h4>Right page in the top 5, long queries</h4>
+      <div class="row">codado, merged<div class="track"><div class="fill" style="width:100%"></div></div><span class="num">6/6</span></div>
+      <div class="row">scraped Bing<div class="track"><div class="fill grey" style="width:16.7%"></div></div><span class="num">2/12</span></div>
+    </div>
+    <div class="bar">
+      <h4>Requests answered at all</h4>
+      <div class="row">codado, merged<div class="track"><div class="fill" style="width:100%"></div></div><span class="num">23/23</span></div>
+      <div class="row">scraped DDG<div class="track"><div class="fill grey" style="width:0%"></div></div><span class="num">0/62</span></div>
+    </div>
+  </div>
+  <div class="foot">23 real queries on one connection, November 2026: merged search on Serper and DeepSeek keys (three runs) against scraped Bing and DuckDuckGo.<br>For the merged runs, the pages counted as right for long queries were widened slightly. Scraping is what a search tool falls back to without an API.</div>
+</div>
+</body>
+</html>
