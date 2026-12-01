@@ -1,0 +1,420 @@
+/* ==========================================================================
+   codado desktop: design tokens (FINAL)
+   Source of truth for docs/design/DESIGN.md. Import once, before any component CSS.
+
+   Themes
+     - Dark ("Ink") is the DEFAULT. Light ("Paper") and "follow system" are options.
+     - The app sets <html data-theme="dark|light"> explicitly. With no attribute the system
+       preference decides (dark tokens live under prefers-color-scheme AND [data-theme=dark]).
+   Density
+     - <html data-density="comfortable|compact">. Comfortable is the default (serif reading
+       column). Compact swaps prose to the UI sans and tightens rows.
+   Reading font
+     - <html data-reading="serif|sans">. Serif by default; independent of density.
+
+   Rules (enforced in review / lint):
+     - Components read ONLY these variables. No literal colors, radii, font sizes or spacing.
+     - --text-3 is the dimmest color allowed for information; it is >= 4.5:1 on every surface
+       listed below. --text-faint is decoration only (separators, chevrons, disabled glyphs).
+     - --accent is a FILL under --on-accent text. --accent-text is the accent used AS text/icon.
+     - Hover/active are alpha overlays so they compose on any surface.
+   ========================================================================== */
+
+:root {
+  color-scheme: dark;
+
+  /* ---------------------------------------------------------------- type */
+  /* Bundled with the app via @fontsource-variable (Inter, Source Serif 4, JetBrains Mono).
+     Fallbacks keep the look close if a bundle fails to load. */
+  --font-ui: "Inter Variable", "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Noto Sans", Cantarell, Ubuntu, sans-serif;
+  --font-display: "Inter Variable", "Inter", "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+  --font-prose: "Source Serif 4 Variable", "Source Serif 4", "Sitka Text", Charter, "Iowan Old Style", "Noto Serif", Georgia, serif;
+  --font-mono: "JetBrains Mono Variable", "JetBrains Mono", "Cascadia Mono", "Cascadia Code", ui-monospace, "SF Mono", Consolas, "DejaVu Sans Mono", monospace;
+
+  /* Inter: l with tail + I with serifs (disambiguates l/I/1 in paths), tabular figures are opt-in per element */
+  --ff-ui-features: "cv05" 1, "cv08" 1;
+  /* Mono never uses programming ligatures: what you see is what runs. */
+  --ff-mono-features: "liga" 0, "calt" 0;
+
+  --fs-2xs: 11px;    /* kbd, status bar, micro labels, badges */
+  --fs-xs: 12px;     /* meta, timestamps, hints, sidebar line 2 */
+  --fs-sm: 13px;     /* UI base: sidebar titles, tool headers, buttons, menus */
+  --fs-md: 14px;     /* composer, user bubble, tables, panel body, thinking */
+  --fs-prose: 16px;  /* assistant prose (serif) */
+  --fs-lg: 18px;     /* section titles in prose (h2), settings card titles at large */
+  --fs-xl: 22px;     /* page titles */
+  --fs-2xl: 30px;    /* empty-state greeting (serif) */
+  --fs-code: 12.5px; /* code blocks, diffs, terminal, command wells */
+  --fs-code-sm: 11.5px; /* line-number gutters, inline paths in meta */
+
+  --lh-tight: 1.25;
+  --lh-ui: 1.45;
+  --lh-prose: 1.65;
+  --lh-code: 1.6;
+
+  /* Inter dynamic tracking (em) */
+  --ls-2xs: .01em;
+  --ls-sm: 0em;
+  --ls-lg: -.011em;
+  --ls-xl: -.017em;
+  --ls-2xl: -.021em;
+
+  --fw-regular: 400;
+  --fw-medium: 500;   /* UI labels, pills */
+  --fw-semibold: 600; /* titles, verbs, buttons, unread rows */
+  --fw-bold: 700;     /* prose <strong> only */
+
+  /* ------------------------------------------------------------- spacing */
+  /* 4px grid. Tailwind v4: --spacing: 4px, so p-3 = 12px. Half steps exist for icon optics only. */
+  --spacing: 4px;
+  --sp-0-5: 2px;
+  --sp-1: 4px;
+  --sp-1-5: 6px;
+  --sp-2: 8px;
+  --sp-2-5: 10px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-8: 32px;
+  --sp-10: 40px;
+  --sp-12: 48px;
+  --sp-16: 64px;
+
+  /* --------------------------------------------------------------- radii */
+  --r-xs: 4px;    /* kbd, badges, inline code */
+  --r-sm: 6px;    /* chips, small buttons, segment items */
+  --r-md: 8px;    /* buttons, rows, inputs, menu items */
+  --r-lg: 10px;   /* tool cards, code blocks, tables, attachment chips */
+  --r-xl: 14px;   /* permission card, settings cards, popovers, palette */
+  --r-2xl: 18px;  /* composer, user bubble */
+  --r-full: 999px;
+
+  /* -------------------------------------------------------------- layout */
+  --header-h: 56px;        /* main header = custom title bar (drag region) */
+  --statusbar-h: 24px;
+  --sidebar-w: 264px;
+  --rail-w: 56px;
+  --inspector-w: 304px;
+  --col-w: 760px;          /* reading column (comfortable) */
+  --gutter: 32px;          /* min space between column and pane edge */
+  --tool-h: 36px;          /* tool card header */
+  --row-h: 32px;           /* menu rows, borderless tool rows */
+  --control-h: 32px;       /* buttons, inputs */
+  --control-h-sm: 26px;    /* pills, segment controls */
+  --target-min: 24px;      /* WCAG 2.5.8: nothing clickable is smaller */
+  --winctl-w: 46px;        /* Windows caption buttons */
+
+  /* -------------------------------------------------------------- motion */
+  --dur-instant: 80ms;     /* press */
+  --dur-fast: 140ms;       /* hover, color */
+  --dur-base: 200ms;       /* expand/collapse, toggles */
+  --dur-slow: 320ms;       /* panels, sheets */
+  --dur-spin: 900ms;
+  --dur-shimmer: 2000ms;
+  --dur-pulse: 2000ms;     /* needs-you halo breathing (opacity only) */
+  --dur-caret: 1100ms;
+  --ease-out: cubic-bezier(.2, .8, .2, 1);
+  --ease-in-out: cubic-bezier(.65, 0, .35, 1);
+
+  /* ------------------------------------------------------------- z-index */
+  --z-base: 0;
+  --z-sticky: 10;      /* transcript fades, sticky table heads */
+  --z-dock: 20;        /* composer dock, jump-to-latest */
+  --z-sheet: 30;       /* inspector as overlay sheet (< 1360px) */
+  --z-menu: 40;        /* dropdowns, context menus, @ and / popovers */
+  --z-scrim: 50;
+  --z-modal: 60;       /* palette, model picker, lightbox, confirm */
+  --z-toast: 70;
+  --z-tooltip: 80;
+  --z-dropzone: 90;    /* drag-and-drop overlay */
+  --z-winctl: 100;     /* caption buttons stay clickable above everything */
+
+  /* ================================================== color: DARK "Ink" (default) */
+  --bg-app: #191816;        /* window base: sidebar, inspector, status bar */
+  --bg-canvas: #201F1C;     /* reading surface, header */
+  --bg-raised: #2A2925;     /* composer, popovers, selected row, permission card */
+  --bg-sunken: #161513;     /* code, diff, terminal, command wells, inputs */
+  --bg-sunken-2: #2E2C28;   /* kbd, table heads, segment track */
+  --bg-user: #312F2A;       /* user bubble */
+  --bg-raised-hover: #393834; /* secondary button hover (precomputed: no color-mix in production CSS) */
+  --bubble-code: rgba(236, 232, 225, .08);
+  --perm-band: #2B2821;     /* permission card action band: 28% warn-soft over raised */
+  --bg-hover: rgba(255, 245, 225, .05);
+  --bg-active: rgba(255, 245, 225, .085);
+  --bg-selected: rgba(255, 245, 225, .07);
+  --scrim: rgba(0, 0, 0, .44);
+  --scrim-strong: rgba(0, 0, 0, .82);   /* lightbox */
+
+  --border-subtle: #2D2B27;
+  --border: #3A3833;
+  --border-strong: #4D4A43;
+
+  --text: #ECE8E1;          /* 13.5:1 on canvas */
+  --text-2: #BDB7AD;        /*  8.3:1 on canvas */
+  --text-3: #A29C91;        /*  6.0:1 canvas, 6.5 app, 5.3 raised, 5.1 sunken-2, 4.9 user bubble, 4.7 selected row */
+  --text-faint: #6E695F;    /* decoration only */
+  --text-on-image: #FFFFFF;
+
+  --accent: #4F62CF;        /* fill; white text 5.28:1 */
+  --accent-hover: #5567D3;  /* white text 4.92:1 */
+  --accent-text: #A3B0F7;   /* accent as text/icon; 7.9:1 on canvas */
+  --accent-soft: #272C48;   /* selected chip, hunk header, reasoning badge bg */
+  --accent-border: #3E4980;
+  --on-accent: #FFFFFF;
+  --focus: #A3B0F7;         /* 2px solid ring, 2px offset; 7.9:1 on canvas */
+
+  --ok: #74C08E;
+  --ok-soft: #1E2C22;
+  --ok-border: #2F4A37;
+  --warn: #E7AA45;          /* needs-you text */
+  --warn-dot: #E7A23A;      /* needs-you glyph (non-text, 3:1+) */
+  --warn-soft: #2D2416;
+  --warn-border: #6A4F22;
+  --warn-ring: rgba(231, 162, 58, .16);
+  --danger: #F0897C;
+  --danger-soft: #331D1A;
+  --danger-border: #5E2F29;
+  --danger-solid: #C93A2E;  /* destructive fill (confirm delete), white text */
+
+  /* status glyphs (non-text; each >= 3:1 on --bg-app) */
+  --st-running: #A3B0F7;
+  --st-attn: #E7A23A;
+  --st-unread: #8394EE;
+  --st-error: #F0897C;
+  --st-idle: #6E695F;
+  --st-done: #74C08E;
+
+  /* provider monograms (white letter, >= 4.5:1) */
+  --prov-deepseek: #3E5BD6;
+  --prov-openrouter: #5A616C;
+  --prov-zai: #0C7463;
+  --prov-custom: #6A5F4F;
+
+  /* project tiles in the narrow rail (white letter, >= 4.5:1) */
+  --tile-1: #3E5BD6;
+  --tile-2: #0C7463;
+  --tile-3: #8A4FB0;
+  --tile-4: #A0521D;
+  --tile-5: #5A616C;
+
+  /* diff */
+  --diff-bg: #161513;
+  --diff-add-bg: #1A291E;
+  --diff-add-gutter: #203425;
+  --diff-add-word: #2A4A33;
+  --diff-add-fg: #A3DDB0;
+  --diff-del-bg: #2E1F1C;
+  --diff-del-gutter: #3C2521;
+  --diff-del-word: #5A2E28;
+  --diff-del-fg: #F4ADA3;
+  --diff-hunk-bg: #23263A;
+  --diff-hunk-fg: #A9B4EE;
+  --diffstat-add: #74C08E;
+  --diffstat-del: #F0897C;
+  --diffstat-none: #3A3833;
+
+  /* syntax (Shiki theme "codado-ink"; all >= 4.5:1 on --bg-sunken and diff rows) */
+  --syn-fg: #E4DFD6;
+  --syn-kw: #D4A0E8;
+  --syn-fn: #A3B0F7;
+  --syn-type: #E5BE79;
+  --syn-str: #9FD3A6;
+  --syn-num: #F2A97E;
+  --syn-macro: #7FCFD6;
+  --syn-comment: #9A9488;
+  --syn-punct: #BDB7AD;
+  --syn-attr: #D9B07A;
+
+  /* terminal (ANSI 16 mapped onto these) */
+  --term-bg: #141311;
+  --term-fg: #DCD7CE;
+  --term-dim: #8E887D;
+  --term-green: #84CF98;
+  --term-red: #F0897C;
+  --term-yellow: #E8C06E;
+  --term-blue: #A3B0F7;
+  --term-magenta: #D4A0E8;
+  --term-cyan: #7FCFD6;
+
+  /* context breakdown segments */
+  --ctx-system: #8E887D;
+  --ctx-conversation: #6B7DE0;
+  --ctx-reasoning: #B3A0D9;
+  --ctx-free: rgba(255, 245, 225, .07);
+
+  /* elevation: dark relies on borders + a 1px top highlight, not heavy shadows */
+  --hl-top: inset 0 1px 0 rgba(255, 245, 225, .04);
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, .3), 0 0 0 1px rgba(255, 255, 255, .025);
+  --shadow-2: 0 2px 6px -1px rgba(0, 0, 0, .35), 0 8px 24px -8px rgba(0, 0, 0, .45);
+  --shadow-composer: 0 1px 2px rgba(0, 0, 0, .3), 0 8px 26px -10px rgba(0, 0, 0, .55);
+  --shadow-pop: 0 24px 56px -16px rgba(0, 0, 0, .7), 0 8px 20px -10px rgba(0, 0, 0, .5);
+}
+
+/* ================================================== color: LIGHT "Paper" */
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --bg-app: #F3F0EA;
+  --bg-canvas: #FAF8F4;
+  --bg-raised: #FFFFFF;
+  --bg-sunken: #F2EFE8;
+  --bg-sunken-2: #EAE6DD;
+  --bg-user: #ECE7DE;
+  --bg-raised-hover: #F3F1ED;
+  --bubble-code: rgba(31, 29, 26, .07);
+  --perm-band: #FEFBF6;
+  --bg-hover: rgba(70, 55, 30, .055);
+  --bg-active: rgba(70, 55, 30, .09);
+  --bg-selected: rgba(70, 55, 30, .07);
+  --scrim: rgba(38, 32, 22, .24);
+  --scrim-strong: rgba(20, 18, 14, .86);
+
+  --border-subtle: #E8E3D9;
+  --border: #DCD6CA;
+  --border-strong: #C7BFB0;
+
+  --text: #1F1D1A;          /* 16.0:1 on canvas */
+  --text-2: #57524A;        /*  7.3:1 on canvas */
+  --text-3: #6B655B;        /*  5.5:1 canvas, 5.1 app, 5.8 raised, 4.6 sunken-2, 4.7 user bubble, 4.9 accent-soft */
+  --text-faint: #9A9387;    /* decoration only */
+
+  --accent: #3B50B5;        /* white text 7.0:1 */
+  --accent-hover: #31449E;
+  --accent-text: #2E419C;
+  --accent-soft: #E9ECF8;
+  --accent-border: #C4CBEE;
+  --on-accent: #FFFFFF;
+  --focus: #3B50B5;         /* 6.6:1 on canvas */
+
+  --ok: #2B7345;
+  --ok-soft: #E4F0E6;
+  --ok-border: #BFDCC6;
+  --warn: #9C5806;
+  --warn-dot: #B87100;      /* 3.4:1 on --bg-app (non-text minimum 3:1) */
+  --warn-soft: #FBF1DF;
+  --warn-border: #E3BF80;
+  --warn-ring: rgba(184, 113, 0, .14);
+  --danger: #B4382F;
+  --danger-soft: #FBE9E6;
+  --danger-border: #EFC4BD;
+  --danger-solid: #B4382F;
+
+  --st-running: #3B50B5;
+  --st-attn: #B87100;
+  --st-unread: #3B50B5;
+  --st-error: #B4382F;
+  --st-idle: #8C8476;
+  --st-done: #2B7345;
+
+  --prov-deepseek: #3550C8;
+  --prov-openrouter: #535A64;
+  --prov-zai: #0B6B5B;
+  --prov-custom: #6A5F4F;
+
+  --tile-1: #3550C8;
+  --tile-2: #0B6B5B;
+  --tile-3: #7E46A3;
+  --tile-4: #985019;
+  --tile-5: #535A64;
+
+  --diff-bg: #F7F5F0;
+  --diff-add-bg: #EAF3E8;
+  --diff-add-gutter: #DCEBD9;
+  --diff-add-word: #D9ECD5;
+  --diff-add-fg: #1E5C31;
+  --diff-del-bg: #FAECE9;
+  --diff-del-gutter: #F3DCD7;
+  --diff-del-word: #F3D3CC;
+  --diff-del-fg: #8E2A22;
+  --diff-hunk-bg: #EEF0F8;
+  --diff-hunk-fg: #3D4A8C;
+  --diffstat-add: #2B7345;
+  --diffstat-del: #B4382F;
+  --diffstat-none: #D6CFC2;
+
+  --syn-fg: #1F1D1A;
+  --syn-kw: #8A3FA0;
+  --syn-fn: #3B50B5;
+  --syn-type: #965800;
+  --syn-str: #2B7345;
+  --syn-num: #A1460F;
+  --syn-macro: #0F6E78;
+  --syn-comment: #6B655B;
+  --syn-punct: #57524A;
+  --syn-attr: #8B5A1F;
+
+  --term-bg: #F2EFE8;
+  --term-fg: #2E2B26;
+  --term-dim: #6B655B;
+  --term-green: #2B7444;
+  --term-red: #B4382F;
+  --term-yellow: #8A5600;
+  --term-blue: #3B50B5;
+  --term-magenta: #8A3FA0;
+  --term-cyan: #0F6E78;
+
+  --ctx-system: #A39B8D;
+  --ctx-conversation: #3B50B5;
+  --ctx-reasoning: #9C86C9;
+  --ctx-free: rgba(70, 55, 30, .08);
+
+  --hl-top: inset 0 1px 0 rgba(255, 255, 255, .7);
+  --shadow-1: 0 1px 2px rgba(48, 36, 12, .06), 0 0 0 1px rgba(48, 36, 12, .04);
+  --shadow-2: 0 2px 6px -1px rgba(48, 36, 12, .08), 0 8px 24px -8px rgba(48, 36, 12, .12);
+  --shadow-composer: 0 1px 2px rgba(48, 36, 12, .05), 0 6px 22px -10px rgba(48, 36, 12, .16);
+  --shadow-pop: 0 24px 56px -16px rgba(40, 28, 6, .26), 0 8px 20px -10px rgba(40, 28, 6, .12);
+}
+
+/* "Follow system": no data-theme attribute + light OS preference -> Paper.
+   (Dark is the :root default, so only the light override needs a media query.) */
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) {
+    color-scheme: light;
+    --bg-app: #F3F0EA; --bg-canvas: #FAF8F4; --bg-raised: #FFFFFF; --bg-sunken: #F2EFE8; --bg-sunken-2: #EAE6DD; --bg-user: #ECE7DE;
+    --bg-raised-hover: #F3F1ED; --bubble-code: rgba(31, 29, 26, .07); --perm-band: #FEFBF6;
+    --bg-hover: rgba(70, 55, 30, .055); --bg-active: rgba(70, 55, 30, .09); --bg-selected: rgba(70, 55, 30, .07);
+    --scrim: rgba(38, 32, 22, .24); --scrim-strong: rgba(20, 18, 14, .86);
+    --border-subtle: #E8E3D9; --border: #DCD6CA; --border-strong: #C7BFB0;
+    --text: #1F1D1A; --text-2: #57524A; --text-3: #6B655B; --text-faint: #9A9387;
+    --accent: #3B50B5; --accent-hover: #31449E; --accent-text: #2E419C; --accent-soft: #E9ECF8; --accent-border: #C4CBEE; --focus: #3B50B5;
+    --ok: #2B7345; --ok-soft: #E4F0E6; --ok-border: #BFDCC6;
+    --warn: #9C5806; --warn-dot: #B87100; --warn-soft: #FBF1DF; --warn-border: #E3BF80; --warn-ring: rgba(184, 113, 0, .14);
+    --danger: #B4382F; --danger-soft: #FBE9E6; --danger-border: #EFC4BD; --danger-solid: #B4382F;
+    --st-running: #3B50B5; --st-attn: #B87100; --st-unread: #3B50B5; --st-error: #B4382F; --st-idle: #8C8476; --st-done: #2B7345;
+    --prov-deepseek: #3550C8; --prov-openrouter: #535A64; --prov-zai: #0B6B5B;
+    --tile-1: #3550C8; --tile-2: #0B6B5B; --tile-3: #7E46A3; --tile-4: #985019; --tile-5: #535A64;
+    --diff-bg: #F7F5F0; --diff-add-bg: #EAF3E8; --diff-add-gutter: #DCEBD9; --diff-add-word: #D9ECD5; --diff-add-fg: #1E5C31;
+    --diff-del-bg: #FAECE9; --diff-del-gutter: #F3DCD7; --diff-del-word: #F3D3CC; --diff-del-fg: #8E2A22;
+    --diff-hunk-bg: #EEF0F8; --diff-hunk-fg: #3D4A8C; --diffstat-add: #2B7345; --diffstat-del: #B4382F; --diffstat-none: #D6CFC2;
+    --syn-fg: #1F1D1A; --syn-kw: #8A3FA0; --syn-fn: #3B50B5; --syn-type: #965800; --syn-str: #2B7345; --syn-num: #A1460F;
+    --syn-macro: #0F6E78; --syn-comment: #6B655B; --syn-punct: #57524A; --syn-attr: #8B5A1F;
+    --term-bg: #F2EFE8; --term-fg: #2E2B26; --term-dim: #6B655B; --term-green: #2B7444; --term-red: #B4382F;
+    --term-yellow: #8A5600; --term-blue: #3B50B5; --term-magenta: #8A3FA0; --term-cyan: #0F6E78;
+    --ctx-system: #A39B8D; --ctx-conversation: #3B50B5; --ctx-reasoning: #9C86C9; --ctx-free: rgba(70, 55, 30, .08);
+    --hl-top: inset 0 1px 0 rgba(255, 255, 255, .7);
+    --shadow-1: 0 1px 2px rgba(48, 36, 12, .06), 0 0 0 1px rgba(48, 36, 12, .04);
+    --shadow-2: 0 2px 6px -1px rgba(48, 36, 12, .08), 0 8px 24px -8px rgba(48, 36, 12, .12);
+    --shadow-composer: 0 1px 2px rgba(48, 36, 12, .05), 0 6px 22px -10px rgba(48, 36, 12, .16);
+    --shadow-pop: 0 24px 56px -16px rgba(40, 28, 6, .26), 0 8px 20px -10px rgba(40, 28, 6, .12);
+  }
+}
+
+/* ================================================== density */
+:root[data-density="compact"] {
+  --col-w: 860px;
+  --tool-h: 32px;
+  --row-h: 28px;
+  --header-h: 48px;
+  --lh-prose: 1.6;
+}
+
+/* ================================================== reading font
+   Serif (default) for assistant prose; "sans" uses the UI face one step smaller. */
+:root { --prose-font: var(--font-prose); --prose-size: var(--fs-prose); }
+:root[data-reading="sans"],
+:root[data-density="compact"]:not([data-reading="serif"]) { --prose-font: var(--font-ui); --prose-size: 15px; }
+
+/* ================================================== user-adjustable sizes
+   Settings > Appearance writes these three; everything else derives from tokens. */
+:root { --ui-scale: 1; --code-size: var(--fs-code); }

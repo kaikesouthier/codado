@@ -1,0 +1,23 @@
+/** Shared UI primitives (DESIGN.md §5). Owner: lane "ui"; every lane may import them. */
+export { cx } from './cx';
+export { Button, type ButtonProps, type ButtonVariant } from './Button';
+export { IconButton, type IconButtonProps } from './IconButton';
+export { Kbd, type KbdProps } from './Kbd';
+export { Tag, type TagTone } from './Tag';
+export { Tooltip, TooltipProvider, type TooltipProps } from './Tooltip';
+export { Spinner } from './Spinner';
+export { StatusGlyph, GLYPH_LABEL } from './StatusGlyph';
+export { ProviderTile } from './ProviderTile';
+export { ContextRing } from './ContextRing';
+export { BrandMark } from './BrandMark';
+export { Segmented, type SegmentItem, type SegmentedProps } from './Segmented';
+export { Switch } from './Switch';
+export { Slider, type SliderProps } from './Slider';
+export { Input, type InputProps } from './Input';
+export { RadioCard } from './RadioCard';
+export { Modal, type ModalProps } from './Modal';
+export { ConfirmDialog, type ConfirmDialogProps } from './ConfirmDialog';
+export { Menu, type MenuItem, type MenuProps } from './Menu';
+export { Popover, type PopoverProps } from './Popover';
+export { Lightbox, type LightboxProps } from './Lightbox';
+export { useNarrow } from './useNarrow';

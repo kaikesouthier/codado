@@ -1,0 +1,348 @@
+/**
+ * Electron main ⇄ preload ⇄ renderer contract. Types only, no runtime imports, so both the
+ * renderer (tsconfig.json) and electron/ (electron/tsconfig.json) compile it.
+ *
+ * SHARED CONTRACT (foundation). The shell lane implements it in electron/preload.ts + main.ts; the
+ * data lane consumes it in src/lib/bridge-electron.ts. Change only with both lanes' agreement.
+ *
+ * Daemon traffic (see DESKTOP.md "Shell decision update"):
+ *   renderer --window.codado.requestDaemonPort()--> preload --ipc--> main
+ *   main creates a MessageChannelMain, keeps port1, sends port2 to the preload, the preload forwards
+ *   it to the main world with `window.postMessage(DAEMON_PORT_MESSAGE, '*', [port])`.
+ *   Over the port: main → renderer `PortDownMessage`, renderer → main `PortUpMessage`.
+ *   Main owns discovery/spawn, the WebSocket, the token, `hello`, and reconnect; it forwards raw text
+ *   frames both ways (no re-encoding). The renderer never sees the daemon token.
+ */
+import type { AttachmentId, AttachmentMeta, DaemonPublicInfo, SessionId, ThemePreference } from './protocol/types';
+
+/** `MessageEvent.data` of the window message that carries the daemon port in `event.ports[0]`. */
+export const DAEMON_PORT_MESSAGE = 'codado:daemon-port';
+
+/** IPC channel names (ipcMain.handle / ipcRenderer.invoke unless noted). */
+export const IPC = {
+  requestDaemonPort: 'codado:request-daemon-port',
+  /** main → preload: `webContents.postMessage(IPC.daemonPort, null, [port2])` */
+  daemonPort: 'codado:daemon-port',
+  uploadAttachment: 'codado:upload-attachment',
+  uploadPath: 'codado:upload-path',
+  /** renderer → main (ipcRenderer.send): abort the upload started with this `uploadId` */
+  cancelUpload: 'codado:cancel-upload',
+  downloadAttachment: 'codado:download-attachment',
+  pickFolder: 'codado:pick-folder',
+  pickFiles: 'codado:pick-files',
+  readClipboardImage: 'codado:read-clipboard-image',
+  readImage: 'codado:read-image',
+  /** renderer → main (ipcRenderer.send): a path obtained from a drop (`getPathForFile`) may be uploaded */
+  allowPath: 'codado:allow-path',
+  notify: 'codado:notify',
+  /** main → renderer (webContents.send): a notification was clicked; payload SessionId | null */
+  notificationClick: 'codado:notification-click',
+  openExternal: 'codado:open-external',
+  revealPath: 'codado:reveal-path',
+  openPath: 'codado:open-path',
+  windowMinimize: 'codado:window-minimize',
+  windowMaximizeToggle: 'codado:window-maximize-toggle',
+  windowClose: 'codado:window-close',
+  windowIsMaximized: 'codado:window-is-maximized',
+  /** main → renderer (webContents.send): payload WindowState */
+  windowState: 'codado:window-state',
+  windowSetTitleBarOverlay: 'codado:window-set-title-bar-overlay',
+  windowSetZoom: 'codado:window-set-zoom',
+  /** sendSync at preload time: returns PreloadBootInfo */
+  bootInfo: 'codado:boot-info',
+  getSettings: 'codado:get-settings',
+  setSettings: 'codado:set-settings',
+  /** main → renderer (webContents.send): payload AppSettings */
+  settingsChanged: 'codado:settings-changed',
+  setBadge: 'codado:set-badge',
+  /** main → renderer (webContents.send): payload AppCommand */
+  appCommand: 'codado:app-command',
+} as const;
+
+// ---------------------------------------------------------------------------------------------
+// Connection status
+
+export type ConnectionStatus = 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
+
+export interface ConnectionInfo {
+  /** 1-based reconnect attempt while `reconnecting`, else 0. */
+  attempt: number;
+  /** When the connection was lost (epoch ms); null while connected. Banner: silent < 2 s, warn, danger ≥ 30 s. */
+  since: number | null;
+  /** Daemon identity once `connected` (never the token). */
+  daemon: DaemonPublicInfo | null;
+  /** Last transport error in plain words ("daemon not running", "ECONNREFUSED"), or null. */
+  error: string | null;
+  /** A live daemon upgrade / hand-off is in progress ("Updating the daemon…"). */
+  upgrading: boolean;
+}
+
+export const INITIAL_CONNECTION_INFO: ConnectionInfo = {
+  attempt: 0,
+  since: null,
+  daemon: null,
+  error: null,
+  upgrading: false,
+};
+
+/** Main → renderer over the daemon port. */
+export type PortDownMessage =
+  /** One raw daemon text frame (a ServerFrame as JSON text). */
+  | { t: 'frame'; data: string }
+  /**
+   * Several raw daemon frames, in socket order (frames that arrived within one event-loop turn in
+   * main). Only sent after the renderer posted `{ t: 'hello', batch: true }` on this port.
+   */
+  | { t: 'frames'; data: string[] }
+  | { t: 'status'; status: ConnectionStatus; info: ConnectionInfo };
+
+/** Renderer → main over the daemon port. */
+export type PortUpMessage =
+  /** One raw ClientFrame as JSON text. Never `hello` (main does the handshake on every socket). */
+  | { t: 'send'; data: string }
+  /**
+   * Capabilities of this port's consumer, posted once right after the port arrives (not the daemon
+   * `hello`). `batch: true` lets main coalesce frames into `{ t: 'frames' }`.
+   */
+  | { t: 'hello'; batch?: boolean }
+  /** The renderer is done with this port (window unload / bridge close). */
+  | { t: 'close' };
+
+// ---------------------------------------------------------------------------------------------
+// Platform, window, settings
+
+export type Platform = 'win32' | 'linux' | 'darwin' | 'browser';
+
+/**
+ * How the caption area is drawn (DESIGN.md §6.1):
+ * - `overlay`: Windows `titleBarOverlay` draws native caption buttons (with Snap Layouts) over the
+ *   header's right edge; the header reserves `windowControlsWidth` px and draws nothing there.
+ * - `custom`: frameless; the renderer draws its own caption buttons (Linux, browser/mock previews).
+ * - `native`: OS title bar ("Use system title bar"); the header has no caption area.
+ * - `none`: no caption buttons at all (tiling WMs).
+ */
+export type WindowChrome = 'overlay' | 'custom' | 'native' | 'none';
+
+export interface WindowState {
+  maximized: boolean;
+  focused: boolean;
+  fullscreen: boolean;
+}
+
+export interface TitleBarOverlayColors {
+  /** Background behind the caption buttons (use --bg-canvas). */
+  color: string;
+  /** Glyph color (use --text-2). */
+  symbolColor: string;
+  /** Header height in px (56 comfortable, 48 compact). */
+  height: number;
+}
+
+export type Density = 'comfortable' | 'compact';
+export type ReadingFont = 'serif' | 'sans';
+
+export interface NotificationPrefs {
+  needsPermission: boolean;
+  sessionFinished: boolean;
+  errors: boolean;
+  quietHours: { enabled: boolean; from: string; to: string };
+}
+
+/**
+ * App-level preferences kept by the shell (Electron: JSON file in userData; browser/mock:
+ * localStorage). Daemon-wide settings (default model, providers…) live in the daemon ConfigView.
+ */
+export interface AppSettings {
+  theme: ThemePreference;
+  density: Density;
+  readingFont: ReadingFont;
+  /** Interface size = webContents zoom factor, 0.9–1.25. */
+  zoom: number;
+  /** Reading size in px, 14–20 (`--prose-size`). */
+  proseSize: number;
+  /** Code size in px, 11–15 (`--code-size`). */
+  codeSize: number;
+  reduceMotion: boolean;
+  sidebarCollapsed: boolean;
+  inspectorOpen: boolean;
+  /** Settings › General › "Use system title bar" (takes effect after restart). */
+  useSystemTitleBar: boolean;
+  notifications: NotificationPrefs;
+  /** Session to reopen on launch. */
+  lastSessionId: SessionId | null;
+}
+
+export const DEFAULT_APP_SETTINGS: AppSettings = {
+  theme: 'dark',
+  density: 'comfortable',
+  readingFont: 'serif',
+  zoom: 1,
+  proseSize: 16,
+  codeSize: 12.5,
+  reduceMotion: false,
+  sidebarCollapsed: false,
+  inspectorOpen: true,
+  useSystemTitleBar: false,
+  notifications: {
+    needsPermission: true,
+    sessionFinished: true,
+    errors: true,
+    quietHours: { enabled: false, from: '23:00', to: '07:00' },
+  },
+  lastSessionId: null,
+};
+
+/** Commands the shell sends to the renderer (tray menu, notification click, single-instance argv). */
+export type AppCommand =
+  | { type: 'new_session' }
+  | { type: 'open_session'; session_id: SessionId }
+  | { type: 'open_settings' }
+  | { type: 'command_palette' }
+  | { type: 'next_needs_you' };
+
+export interface PickedFile {
+  name: string;
+  mime: string;
+  size: number;
+  /** Absolute path (Electron). Null in the browser. */
+  path: string | null;
+}
+
+export interface PickFilesOptions {
+  title?: string;
+  multiple?: boolean;
+  /** e.g. [{ name: 'Images', extensions: ['png', 'jpg'] }] */
+  filters?: Array<{ name: string; extensions: string[] }>;
+}
+
+export interface ClipboardImage {
+  name: string;
+  mime: 'image/png';
+  width: number;
+  height: number;
+  bytes: ArrayBuffer;
+}
+
+/**
+ * `readImage`: a local image file main agreed to read (see `CodadoPreloadApi.readImage`). `mime`
+ * comes from the file's magic bytes, not its extension; `path` is the real path that was read.
+ */
+export interface LocalImageFile {
+  mime: string;
+  bytes: ArrayBuffer;
+  path?: string;
+}
+
+export interface NotifyRequest {
+  title: string;
+  body: string;
+  sessionId: SessionId | null;
+  silent?: boolean;
+}
+
+/** Returned synchronously to the preload at startup (`ipcRenderer.sendSync(IPC.bootInfo)`). */
+export interface PreloadBootInfo {
+  platform: Exclude<Platform, 'browser'>;
+  appVersion: string;
+  windowChrome: WindowChrome;
+  windowControlsWidth: number;
+  settings: AppSettings;
+  /** OS account name (Home greeting, DESIGN.md §6.20), or null. */
+  userName?: string | null;
+}
+
+/**
+ * `window.codado`, exposed by electron/preload.ts through `contextBridge.exposeInMainWorld`.
+ * Every method validates its arguments in main; paths for `uploadPath` must have come from
+ * `pickFiles` or `getPathForFile` (main keeps an allowlist).
+ */
+/** Per-upload options of the preload API. */
+export interface UploadOptions {
+  /** A caller-chosen id (unique per window) that `cancelUpload` aborts. */
+  uploadId?: string;
+}
+
+/** What `restartDaemon` resolves with. */
+export interface RestartDaemonResult {
+  /** The daemon was stopped (or none was running); the app is reconnecting either way. */
+  ok: boolean;
+  /** One line for a toast: what the CLI said, or why the daemon could not be stopped. */
+  message: string;
+}
+
+/** `restartDaemon` of the browser and mock bridges, which cannot stop a daemon. */
+export const RESTART_NOT_AVAILABLE: RestartDaemonResult = Object.freeze({ ok: false, message: 'not available' });
+
+export interface CodadoPreloadApi {
+  readonly apiVersion: 1;
+  readonly platform: Exclude<Platform, 'browser'>;
+  readonly appVersion: string;
+  readonly windowChrome: WindowChrome;
+  /** Px the caption buttons occupy at the header's right edge (`overlay`: ~138, `custom`: 138, else 0). */
+  readonly windowControlsWidth: number;
+  /** Settings at preload time, so the first paint uses the right theme. */
+  readonly initialSettings: AppSettings;
+  /** OS account name for the Home greeting, or null. */
+  readonly userName?: string | null;
+
+  /**
+   * Ask main for a fresh daemon port. Resolves after main posted it; the port arrives as a window
+   * `message` event with `data === DAEMON_PORT_MESSAGE` and `ports[0]`. Calling again replaces the
+   * previous port (main closes the old one).
+   */
+  requestDaemonPort(): Promise<void>;
+
+  uploadAttachment(file: { name: string; mime: string; bytes: ArrayBuffer }, sessionId?: SessionId | null, options?: UploadOptions): Promise<AttachmentMeta>;
+  /** Upload a file by path (from pickFiles / a drop); sets AttachmentMeta.source_path. */
+  uploadPath(path: string, sessionId?: SessionId | null, options?: UploadOptions): Promise<AttachmentMeta>;
+  /**
+   * Abort the upload started with `options.uploadId`: main destroys its HTTP request and the
+   * upload rejects with "the upload was cancelled". Unknown or finished ids are ignored. (An
+   * AbortSignal cannot cross the context bridge, so the Electron bridge maps one to an id.)
+   */
+  cancelUpload(uploadId: string): void;
+  downloadAttachment(id: AttachmentId): Promise<ArrayBuffer>;
+
+  pickFolder(options?: { title?: string; defaultPath?: string }): Promise<string | null>;
+  pickFiles(options?: PickFilesOptions): Promise<PickedFile[]>;
+  /** `webUtils.getPathForFile` (and adds the path to the upload allowlist). '' when the file has no path. */
+  getPathForFile(file: File): string;
+  readClipboardImage(): Promise<ClipboardImage | null>;
+  /**
+   * A local image named by model markdown. Main refuses (null) unless `cwd` is the cwd of a session
+   * the daemon knows, and reads only a regular image file (magic bytes; ≤ 15 MB; at most a few
+   * reads at a time) whose real path (each symlink checked before it is followed; never a
+   * network, device or stream path) lies inside that cwd or the daemon's attachment store.
+   */
+  readImage(path: string, cwd?: string): Promise<LocalImageFile | null>;
+
+  notify(request: NotifyRequest): Promise<void>;
+  onNotificationClick(cb: (sessionId: SessionId | null) => void): () => void;
+  /** http(s) opens directly; other schemes are refused unless main confirmed with the user. */
+  openExternal(url: string): Promise<boolean>;
+  revealPath(path: string): Promise<void>;
+  openPath(path: string): Promise<void>;
+  /**
+   * The connection banner's Restart (a daemon unreachable for 30 s): main stops the daemon named
+   * in daemon.json (`codado stop --now`, which checks that the pid is a codado process) and
+   * reconnects, starting a fresh daemon. Concurrent calls share one restart. Never rejects.
+   */
+  restartDaemon(): Promise<RestartDaemonResult>;
+
+  window: {
+    minimize(): void;
+    maximizeToggle(): void;
+    close(): void;
+    isMaximized(): Promise<boolean>;
+    onStateChange(cb: (state: WindowState) => void): () => void;
+    setTitleBarOverlay(colors: TitleBarOverlayColors): void;
+    setZoom(factor: number): void;
+  };
+
+  getSettings(): Promise<AppSettings>;
+  setSettings(patch: Partial<AppSettings>): Promise<AppSettings>;
+  onSettingsChange(cb: (settings: AppSettings) => void): () => void;
+  /** Tray badge / taskbar overlay: needs-you count (amber) or running count. */
+  setBadge(counts: { needsYou: number; running: number }): void;
+  onAppCommand(cb: (cmd: AppCommand) => void): () => void;
+}

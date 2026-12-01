@@ -1,0 +1,56 @@
+# cargo-deny policy for the codado workspace (hardening finding LP-12).
+#
+# Run it through scripts/audit.ps1 (Windows) or scripts/audit.sh (Linux/macOS), which also runs
+# `cargo audit`; or directly:
+#
+#     cargo deny check advisories sources
+#
+# The check needs network access once in a while, to fetch the RustSec advisory database, so run
+# it on your own machine or in CI, whenever Cargo.lock changes and about once a week.
+#
+# Only advisories and sources are checked here. Licenses and duplicate versions are not.
+#
+# Every accepted advisory below carries a written reason: why it does not reach untrusted input
+# in codado, and what would make it matter. Revisit them when the dependency graph changes, and
+# drop an entry as soon as the crate is replaced or fixed. The last review of this list: 2026-10-18
+# (cargo audit, 1338 advisories loaded, 514 crates in Cargo.lock: three "unmaintained" notices,
+# no vulnerability).
+
+[graph]
+# Check the whole lock file, not only the default features of the host platform.
+all-features = true
+
+[advisories]
+version = 2
+# A yanked release can have been pulled for a security fix: refuse it.
+yanked = "deny"
+# Report unmaintained crates across the whole graph, direct or not. The entries below are the
+# ones accepted on purpose; a new one fails the check.
+unmaintained = "all"
+ignore = [
+    # bincode 1.3.3, unmaintained. Pulled in only by syntect (through codado-view, for syntax
+    # highlighting in the TUI and `codado run`). syntect uses it to load its syntax and theme
+    # dumps, and codado only feeds it the dumps compiled into the binary (syntect's own and
+    # two-face's), never a file or message from outside. Revisit when syntect moves to a
+    # maintained serializer, or if codado ever loads user-supplied syntax packs.
+    { id = "RUSTSEC-2025-0141", reason = "syntect decodes only the syntax and theme dumps embedded in the binary; no untrusted input reaches bincode" },
+    # yaml-rust 0.4.5, unmaintained. Pulled in only by syntect, which uses it to parse
+    # .sublime-syntax files when loading syntax definitions from a folder. codado uses the
+    # embedded definitions and has no folder loader, so no YAML from outside is parsed.
+    # Revisit with the bincode entry above (same dependency path).
+    { id = "RUSTSEC-2024-0320", reason = "syntect parses YAML only when loading syntax folders, which codado never does; embedded definitions only" },
+    # ttf-parser 0.25.1, unmaintained. Reached only through ab_glyph from codado-render, which
+    # is a dev-dependency (golden-image rendering for tests and benchmarks) and is not part of
+    # the `codado` binary (`cargo tree -p codado -i ttf-parser` finds nothing). It parses the
+    # one font file bundled in the repository. Revisit if codado-render ever ships or loads
+    # fonts from the user.
+    { id = "RUSTSEC-2026-0192", reason = "dev-only (codado-render golden images), parses a bundled font; not linked into the codado binary" },
+]
+
+[sources]
+# Everything comes from crates.io. A git or alternate-registry dependency would not be covered
+# by the advisory database, so adding one has to be a conscious change to this file.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

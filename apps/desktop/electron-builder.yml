@@ -1,0 +1,94 @@
+# electron-builder config. Lane "shell".
+# Windows: NSIS (built on this machine with `npm run dist`). Linux: AppImage + deb (CI, ubuntu-22.04).
+# The codado CLI (daemon) is bundled at resources/bin/codado[.exe]; electron/daemon.ts starts it with
+# `daemon --detach` when no daemon answers. Build it first: `cargo build --release -p codado`.
+appId: dev.codado.desktop
+productName: codado
+# Never `codado`: on Linux the deb links the executable into /usr/bin, where it would shadow the CLI.
+executableName: codado-desktop
+copyright: Copyright © 2026 codado
+artifactName: ${productName}-${version}-${os}-${arch}.${ext}
+directories:
+  output: release
+  buildResources: build
+# Use the Electron that npm installed for this platform (no second download).
+electronDist: node_modules/electron/dist
+# main.cjs and preload.cjs are self-contained bundles (ws included) and the renderer is bundled by
+# Vite: no node_modules in the package.
+files:
+  - out/main.cjs
+  - out/preload.cjs
+  - dist/**/*
+  - "!dist/**/*.map"
+  - package.json
+  - "!node_modules/**/*"
+npmRebuild: false
+nodeGypRebuild: false
+buildDependenciesFromSource: false
+asar: true
+# Electron fuses (flipped in the packaged binary): no ELECTRON_RUN_AS_NODE, no NODE_OPTIONS, no
+# `--inspect` / `--inspect-brk` on the command line, the app must come from the signed asar, and
+# file:// pages get no extra privileges (the app is served from app://). Playwright and the CI
+# packaged-app step drive the packaged build through Chromium's --remote-debugging-port, which
+# these fuses do not touch. Not set: enableCookieEncryption (the app keeps no cookies, and it is
+# a one-way switch once a profile has them).
+electronFuses:
+  runAsNode: false
+  enableNodeOptionsEnvironmentVariable: false
+  enableNodeCliInspectArguments: false
+  enableEmbeddedAsarIntegrityValidation: true
+  onlyLoadAppFromAsar: true
+  grantFileProtocolExtraPrivileges: false
+compression: normal
+publish: null
+# Electron uses desktopName as the Linux app_id / WM_CLASS; the .desktop file and StartupWMClass
+# follow it (linux.syncDesktopName), so docks group the window with its launcher.
+extraMetadata:
+  desktopName: codado-desktop.desktop
+
+win:
+  icon: build/icon.ico
+  target:
+    - target: nsis
+      arch: [x64]
+  extraResources:
+    - from: ../../target/release/codado.exe
+      to: bin/codado.exe
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowElevation: true
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: codado
+  installerIcon: build/icon.ico
+  uninstallerIcon: build/icon.ico
+  uninstallDisplayName: codado
+  # Sessions, settings and the daemon's data are not the installer's to delete.
+  deleteAppDataOnUninstall: false
+  runAfterFinish: true
+
+linux:
+  icon: build/icons
+  category: Development
+  synopsis: Fast coding-agent harness (desktop client)
+  description: The desktop client of the codado daemon. Sessions keep running in the daemon when the window closes.
+  maintainer: codado <noreply@codado.invalid>
+  vendor: codado
+  syncDesktopName: true
+  target:
+    - AppImage
+    - deb
+  extraResources:
+    - from: ../../target/release/codado
+      to: bin/codado
+  desktop:
+    entry:
+      Name: codado
+      Comment: Fast coding-agent harness
+      Keywords: ai;agent;coding;terminal;
+
+deb:
+  priority: optional

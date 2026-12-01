@@ -1,0 +1,505 @@
+//! Running a shell script as a killable process tree, with stdout/stderr read concurrently and
+//! cleaned (ANSI stripped, UTF-8 decoded, CR-normalized) per stream.
+//!
+//! Windows: the child is spawned suspended, put in a Job Object with KILL_ON_JOB_CLOSE, then
+//! resumed, so no grandchild can start outside the job. Unix: the child leads a new process
+//! group that is signalled as a whole.
+
+use crate::text::{CleanChunk, StreamCleaner};
+use std::path::{Path, PathBuf};
+use std::process::{ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::{Child, Command};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+/// After the shell exits, how long to keep reading pipes still held open by processes it left
+/// running in the background before they are killed.
+const EXIT_GRACE: Duration = Duration::from_millis(1000);
+/// After a kill, how long to wait for the remaining buffered output.
+const DRAIN_AFTER_KILL: Duration = Duration::from_millis(2000);
+
+/// A script file in the private scratch directory (see [`crate::privdir`]), deleted on drop.
+pub(crate) struct TempScript {
+    pub path: PathBuf,
+}
+
+impl TempScript {
+    /// Writes the script as a new file only the current user can read: the directory is verified
+    /// private first, and the file is created exclusively (never through an existing file or link).
+    pub(crate) fn create(id: &str, ext: &str, contents: &[u8]) -> std::io::Result<Self> {
+        let dir = crate::privdir::scratch_dir()?;
+        let path = dir.join(format!("{id}.{ext}"));
+        crate::privdir::create_private_file(&path, contents)?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for TempScript {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Whole-tree handle for a spawned child.
+pub(crate) struct ProcessTree {
+    pid: u32,
+    /// Set once the tree is known to be empty (avoids signalling a recycled process group).
+    finished: AtomicBool,
+    #[cfg(windows)]
+    job: Option<win::JobHandle>,
+}
+
+impl ProcessTree {
+    /// Takes control of a child spawned by [`spawn`]. On Windows this also resumes it.
+    fn attach(child: &Child) -> Result<Self, String> {
+        let pid = child.id().unwrap_or(0);
+        #[cfg(windows)]
+        {
+            let job = win::attach_and_resume(child)?;
+            Ok(Self { pid, finished: AtomicBool::new(false), job })
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Self { pid, finished: AtomicBool::new(false) })
+        }
+    }
+
+    pub(crate) fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Kills every process in the tree. Idempotent.
+    pub(crate) fn kill(&self) {
+        if self.finished.load(Ordering::Acquire) {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            match &self.job {
+                Some(job) => job.terminate(),
+                None => win::taskkill_tree(self.pid),
+            }
+        }
+        #[cfg(unix)]
+        {
+            if self.pid > 0 {
+                // SAFETY: plain syscall; a negative/zero pgid is never passed.
+                unsafe {
+                    libc::killpg(self.pid as libc::pid_t, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    /// Whether any process of the tree is still alive (best effort; false when unknown).
+    pub(crate) fn has_live_processes(&self) -> bool {
+        if self.finished.load(Ordering::Acquire) {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            // The console host Windows attaches to console programs lingers briefly after its
+            // clients exit; it is not something the command started.
+            self.job.as_ref().is_some_and(|j| {
+                j.active_processes() > 0 && j.process_names().iter().any(|n| !n.is_empty() && n != "conhost.exe")
+            })
+        }
+        #[cfg(unix)]
+        {
+            // SAFETY: signal 0 only checks for existence.
+            self.pid > 0 && unsafe { libc::killpg(self.pid as libc::pid_t, 0) } == 0
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            false
+        }
+    }
+
+    pub(crate) fn mark_finished(&self) {
+        self.finished.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        // With a job object, closing its handle would also do this (KILL_ON_JOB_CLOSE).
+        self.kill();
+    }
+}
+
+/// A spawned, running script.
+pub(crate) struct Running {
+    pub child: Child,
+    pub tree: ProcessTree,
+    pub rx: mpsc::Receiver<CleanChunk>,
+    pub _script: TempScript,
+    rx_open: bool,
+    status: Option<ExitStatus>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ended {
+    Exited,
+    TimedOut,
+    Cancelled,
+    /// Let go while still running (`pump_detachable`): nothing was killed, the caller keeps it.
+    Detached,
+}
+
+#[derive(Debug)]
+pub(crate) struct PumpResult {
+    pub ended: Ended,
+    pub status: Option<ExitStatus>,
+    /// Processes the command left running had to be killed when it finished.
+    pub killed_leftovers: bool,
+}
+
+pub(crate) struct SpawnRequest<'a> {
+    pub program: &'a Path,
+    pub args: &'a [std::ffi::OsString],
+    /// Appended verbatim (Windows only; used for cmd.exe quoting).
+    pub raw_args: Option<&'a str>,
+    pub workdir: &'a Path,
+    pub env_set: &'a [(String, String)],
+    pub env_remove: &'a [std::ffi::OsString],
+    pub script: TempScript,
+}
+
+pub(crate) fn spawn(req: SpawnRequest<'_>) -> Result<Running, String> {
+    let mut cmd = Command::new(req.program);
+    cmd.args(req.args);
+    #[cfg(windows)]
+    if let Some(raw) = req.raw_args {
+        cmd.raw_arg(raw);
+    }
+    #[cfg(not(windows))]
+    let _ = req.raw_args;
+    cmd.current_dir(req.workdir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for name in req.env_remove {
+        cmd.env_remove(name);
+    }
+    for (k, v) in req.env_set {
+        cmd.env(k, v);
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+        cmd.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
+    }
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd.spawn().map_err(|e| {
+        format!("Error: could not start {}: {e}", req.program.display())
+    })?;
+    let tree = match ProcessTree::attach(&child) {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = child.start_kill();
+            return Err(e);
+        }
+    };
+    let (tx, rx) = mpsc::channel(64);
+    if let Some(out) = child.stdout.take() {
+        tokio::spawn(read_stream(out, tx.clone()));
+    }
+    if let Some(err) = child.stderr.take() {
+        tokio::spawn(read_stream(err, tx));
+    }
+    Ok(Running { child, tree, rx, _script: req.script, rx_open: true, status: None })
+}
+
+async fn read_stream<R: AsyncRead + Unpin>(mut r: R, tx: mpsc::Sender<CleanChunk>) {
+    let mut cleaner = StreamCleaner::default();
+    let mut buf = vec![0u8; 32 * 1024];
+    loop {
+        match r.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let chunk = cleaner.push(&buf[..n]);
+                if !chunk.is_empty() && tx.send(chunk).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+    let last = cleaner.finish();
+    if !last.is_empty() {
+        let _ = tx.send(last).await;
+    }
+}
+
+impl Running {
+    /// Drives the process to completion, feeding output chunks to `on_chunk` in arrival order.
+    /// The whole tree is killed on timeout or cancellation, and anything still running when
+    /// the shell itself exits is killed too (after a short grace period for output).
+    pub(crate) async fn pump(
+        &mut self,
+        timeout: Option<Duration>,
+        cancel: &CancellationToken,
+        on_chunk: impl FnMut(CleanChunk),
+    ) -> PumpResult {
+        self.pump_detachable(timeout, cancel, &CancellationToken::new(), Duration::ZERO, on_chunk).await
+    }
+
+    /// [`Running::pump`], and when `detach` fires the process gets `detach_grace` more to finish;
+    /// still running then, it is let go of (`Ended::Detached`): nothing is killed, and the caller
+    /// can hand it to a background job. One whose shell already exited (its leftovers have their
+    /// short grace) finishes as usual.
+    pub(crate) async fn pump_detachable(
+        &mut self,
+        timeout: Option<Duration>,
+        cancel: &CancellationToken,
+        detach: &CancellationToken,
+        detach_grace: Duration,
+        mut on_chunk: impl FnMut(CleanChunk),
+    ) -> PumpResult {
+        let deadline = timeout.map(|t| tokio::time::Instant::now() + t);
+        let mut grace: Option<tokio::time::Instant> = None;
+        let mut detach_at: Option<tokio::time::Instant> = None;
+        let mut killed_leftovers = false;
+        let ended = loop {
+            if self.status.is_some() && !self.rx_open {
+                break Ended::Exited;
+            }
+            let timeout_fut = async {
+                match deadline {
+                    Some(d) => tokio::time::sleep_until(d).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            let grace_fut = async {
+                match grace {
+                    Some(g) => tokio::time::sleep_until(g).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            let detach_fut = async {
+                match detach_at {
+                    Some(d) => tokio::time::sleep_until(d).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break Ended::Cancelled,
+                _ = timeout_fut => break Ended::TimedOut,
+                _ = detach.cancelled(), if detach_at.is_none() => {
+                    detach_at = Some(tokio::time::Instant::now() + detach_grace);
+                }
+                _ = detach_fut, if self.status.is_none() => break Ended::Detached,
+                chunk = self.rx.recv(), if self.rx_open => match chunk {
+                    Some(c) => on_chunk(c),
+                    None => self.rx_open = false,
+                },
+                st = self.child.wait(), if self.status.is_none() => {
+                    match st {
+                        Ok(s) => self.status = Some(s),
+                        Err(_) => break Ended::Exited,
+                    }
+                    if self.rx_open {
+                        grace = Some(tokio::time::Instant::now() + EXIT_GRACE);
+                    }
+                }
+                _ = grace_fut => {
+                    killed_leftovers = true;
+                    break Ended::Exited;
+                }
+            }
+        };
+        if ended == Ended::Detached {
+            return PumpResult { ended, status: None, killed_leftovers: false };
+        }
+        if ended == Ended::Exited && !killed_leftovers && self.tree.has_live_processes() {
+            killed_leftovers = true;
+        }
+        self.tree.kill();
+        self.drain(&mut on_chunk).await;
+        if self.status.is_none() {
+            if let Ok(Ok(s)) = tokio::time::timeout(Duration::from_secs(5), self.child.wait()).await {
+                self.status = Some(s);
+            } else {
+                let _ = self.child.start_kill();
+            }
+        }
+        if !self.tree.has_live_processes() {
+            self.tree.mark_finished();
+        }
+        PumpResult { ended, status: self.status, killed_leftovers }
+    }
+
+    async fn drain(&mut self, on_chunk: &mut impl FnMut(CleanChunk)) {
+        let until = tokio::time::Instant::now() + DRAIN_AFTER_KILL;
+        while self.rx_open {
+            match tokio::time::timeout_at(until, self.rx.recv()).await {
+                Ok(Some(c)) => on_chunk(c),
+                Ok(None) | Err(_) => self.rx_open = false,
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+        TerminateJobObject,
+    };
+
+    #[link(name = "ntdll", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn NtResumeProcess(process: HANDLE) -> i32;
+    }
+
+    pub(super) struct JobHandle(HANDLE);
+
+    // SAFETY: a job handle is a kernel object handle, usable from any thread.
+    unsafe impl Send for JobHandle {}
+    unsafe impl Sync for JobHandle {}
+
+    impl JobHandle {
+        pub(super) fn terminate(&self) {
+            // SAFETY: valid handle owned by self.
+            unsafe {
+                TerminateJobObject(self.0, 1);
+            }
+        }
+
+        /// Image names (file name only, lower-case) of the processes currently in the job; empty
+        /// for a process that could not be opened (it usually just exited).
+        pub(super) fn process_names(&self) -> Vec<String> {
+            use windows_sys::Win32::System::JobObjects::JobObjectBasicProcessIdList;
+            use windows_sys::Win32::System::Threading::{
+                OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+            };
+            const MAX: usize = 1024;
+            // u64 storage keeps the usize id array (at byte offset 8) aligned.
+            let mut buf = vec![0u64; 1 + MAX];
+            // SAFETY: the buffer is large enough for the header plus MAX ids, as declared.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.0,
+                    JobObjectBasicProcessIdList,
+                    buf.as_mut_ptr() as *mut c_void,
+                    (buf.len() * 8) as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Vec::new();
+            }
+            let in_list = (buf[0] >> 32) as usize;
+            let ids: Vec<usize> = buf[1..=in_list.min(MAX)].iter().map(|&v| v as usize).collect();
+            ids.into_iter()
+                .map(|pid| {
+                    // SAFETY: handle is checked and closed; the name buffer size is passed in/out.
+                    unsafe {
+                        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32);
+                        if h.is_null() {
+                            return String::new();
+                        }
+                        let mut name = [0u16; 1024];
+                        let mut len = name.len() as u32;
+                        let got = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, name.as_mut_ptr(), &mut len);
+                        CloseHandle(h);
+                        if got == 0 {
+                            return String::new();
+                        }
+                        let full = String::from_utf16_lossy(&name[..len as usize]);
+                        full.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase()
+                    }
+                })
+                .collect()
+        }
+
+        pub(super) fn active_processes(&self) -> u32 {
+            // SAFETY: zeroed POD out-parameter of the documented size.
+            unsafe {
+                let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = std::mem::zeroed();
+                let ok = QueryInformationJobObject(
+                    self.0,
+                    JobObjectBasicAccountingInformation,
+                    &mut info as *mut _ as *mut c_void,
+                    std::mem::size_of_val(&info) as u32,
+                    std::ptr::null_mut(),
+                );
+                if ok == 0 { 0 } else { info.ActiveProcesses }
+            }
+        }
+    }
+
+    impl Drop for JobHandle {
+        fn drop(&mut self) {
+            // SAFETY: closing our own handle once; KILL_ON_JOB_CLOSE ends the tree.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    /// Puts the suspended child in a kill-on-close job and resumes it. The child is always
+    /// resumed (or the caller kills it) so it can never hang suspended.
+    pub(super) fn attach_and_resume(child: &tokio::process::Child) -> Result<Option<JobHandle>, String> {
+        let Some(raw) = child.raw_handle() else {
+            return Err("Error: the shell exited before it could be started".to_owned());
+        };
+        let process = raw as HANDLE;
+        let mut job_out = None;
+        // SAFETY: Win32 calls with valid arguments; the job handle is owned by JobHandle.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if !job.is_null() {
+                let handle = JobHandle(job);
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags =
+                    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+                let set = SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const c_void,
+                    std::mem::size_of_val(&info) as u32,
+                );
+                if set != 0 && AssignProcessToJobObject(job, process) != 0 {
+                    job_out = Some(handle);
+                } else {
+                    tracing::warn!("could not assign shell to a job object; falling back to taskkill /T");
+                }
+            } else {
+                tracing::warn!("CreateJobObjectW failed; falling back to taskkill /T");
+            }
+            let status = NtResumeProcess(process);
+            if status < 0 {
+                return Err(format!("Error: could not resume the shell process (NTSTATUS {status:#x})"));
+            }
+        }
+        Ok(job_out)
+    }
+
+    pub(super) fn taskkill_tree(pid: u32) {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        if pid == 0 {
+            return;
+        }
+        let mut cmd = std::process::Command::new("taskkill");
+        cmd.args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        crate::childenv::scrub_std(&mut cmd, &codado_core::config::ShellConfig::default());
+        let _ = cmd.spawn();
+    }
+}

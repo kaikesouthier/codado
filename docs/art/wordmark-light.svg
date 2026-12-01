@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 320" role="img" aria-label="codado">
+  <title>codado</title>
+  <!-- For light backgrounds (wordmark-dark.svg for dark ones). -->
+  <g transform="translate(32 32) scale(0.5)">
+    <rect width="512" height="512" rx="112" fill="#4F62CF"/>
+    <path d="M309.6 225.7A100 100 0 1 0 309.6 354.3" fill="none" stroke="#FFFFFF" stroke-width="68"/>
+    <rect x="345" y="88" width="68" height="336" fill="#F2E3BF"/>
+  </g>
+  <text x="336" y="216" fill="#1F1D1A" font-family="Archivo, 'Inter', 'Inter Variable', 'Segoe UI', 'Noto Sans', system-ui, sans-serif" font-size="164" font-weight="800" letter-spacing="-5">codado</text>
+</svg>

@@ -1,0 +1,8 @@
+# Link Windows builds with rust-lld, the LLVM linker that ships with the Rust toolchain
+# (<sysroot>\lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe). rustc finds it by itself and
+# still takes the Windows SDK and MSVC libraries from the Visual Studio install, so nothing else
+# needs installing. It links faster than MSVC's link.exe, which matters most for the debug test
+# binaries. Debug, test and release (thin LTO) builds link with it. Delete the two lines below to
+# go back to link.exe (changing the linker rebuilds everything once).
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"

@@ -1,0 +1,45 @@
+name: Bug report
+description: Something in codado does not work as it should.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to see it
+      placeholder: |
+        1. Start a session with ...
+        2. Ask ...
+        3. ...
+  - type: input
+    id: version
+    attributes:
+      label: codado version
+      description: "`codado version`, or Settings › About in the desktop app."
+      placeholder: codado 0.2.0 (...)
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS
+      placeholder: Windows 11, Ubuntu 24.04, ...
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Provider and model
+      placeholder: deepseek/deepseek-flash, a custom OpenAI-compatible provider, ...
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: The daemon log around the time it happened (remove anything private, API keys included).
+      render: text

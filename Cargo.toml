@@ -1,0 +1,118 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.89"
+
+[workspace.dependencies]
+# internal
+codado-core = { path = "crates/codado-core" }
+codado-provider = { path = "crates/codado-provider" }
+codado-tools = { path = "crates/codado-tools" }
+codado-store = { path = "crates/codado-store" }
+codado-daemon = { path = "crates/codado-daemon" }
+codado-client = { path = "crates/codado-client" }
+codado-view = { path = "crates/codado-view" }
+codado-tui = { path = "crates/codado-tui" }
+
+# async runtime / plumbing
+tokio = { version = "1.53.3", features = ["full"] }
+tokio-util = { version = "0.7.20", features = ["io", "codec", "rt"] }
+tokio-stream = { version = "0.1.19", features = ["sync"] }
+futures = "0.3.34"
+futures-util = { version = "0.3.34", features = ["sink"] }
+async-trait = "0.1"
+bytes = "1.12.1"
+
+# daemon HTTP + WebSocket
+axum = { version = "0.8.9", features = ["ws", "macros"] }
+tower-http = { version = "0.6.11", features = ["limit", "timeout"] }
+tokio-tungstenite = "0.29.0"
+# the daemon's own accept loop (header-read timeout, connection cap); both are already in the
+# lock file through axum
+hyper = { version = "1.12.0", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["tokio", "service"] }
+
+# HTTP client (provider SSE, webfetch, attachment upload)
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "json", "stream", "system-proxy"] }
+
+# serde
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["raw_value"] }
+toml = "1.1.8"
+# config.toml rewrites that keep the user's comments, key order and formatting
+toml_edit = "0.25.15"
+
+# storage
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+sha2 = "0.11.1"
+hex = "0.4.3"
+
+# errors / logging / cli
+thiserror = "2.0.21"
+anyhow = "1.0.104"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing-appender = "0.2.5"
+clap = { version = "4.6.7", features = ["derive", "env"] }
+
+# ids / randomness
+ulid = "1"
+rand = "0.10.3"
+
+# code search / fs
+ignore = "0.4.33"
+grep-searcher = "0.1.17"
+grep-regex = "0.1.14"
+grep-matcher = "0.1.9"
+globset = "0.4.20"
+similar = { version = "3.2.0", features = ["inline"] }
+strip-ansi-escapes = "0.2.1"
+html2text = "0.17.4"
+mime_guess = "2.0.5"
+url = "2.5.8"
+
+# attachments / images / rendering
+base64 = "0.23.1"
+imagesize = "0.15.0"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+arboard = { version = "3.7.0", default-features = false, features = ["image-data"] }
+ab_glyph = "0.2.32"
+fontdue = "0.9.4"
+
+# TUI
+ratatui = "0.30.2"
+crossterm = { version = "0.29.0", features = ["event-stream"] }
+ratatui-image = { version = "11.1.0", default-features = false, features = ["crossterm"] }
+pulldown-cmark = { version = "0.13.4", default-features = false, features = ["simd"] }
+syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
+unicode-width = "0.2.2"
+unicode-segmentation = "1.13.3"
+
+# windows
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security", "Win32_System_Console"] }
+
+# testing
+tempfile = "3.27.0"
+insta = "1.49.0"
+
+[profile.dev]
+debug = "line-tables-only"
+# The incremental cache grew past 30 GB during parallel agent builds; re-enable if disk allows.
+incremental = false
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 1
+
+[profile.release]
+debug = "line-tables-only"
+lto = "thin"
+codegen-units = 16
+
+[profile.bench]
+inherits = "release"

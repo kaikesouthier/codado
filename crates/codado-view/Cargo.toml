@@ -1,0 +1,21 @@
+[package]
+name = "codado-view"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+codado-core = { workspace = true }
+ratatui = { workspace = true }
+pulldown-cmark = { workspace = true }
+# regex-onig wins over the workspace's regex-fancy when both are enabled (syntect cfg) and is
+# 4-5x faster; two-face adds the syntaxes syntect lacks (TypeScript, TOML, PowerShell, ...).
+syntect = { workspace = true, features = ["regex-onig"] }
+two-face = { version = "0.5.2", default-features = false, features = ["syntect-onig"] }
+unicode-width = { workspace = true }
+unicode-segmentation = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+insta = { workspace = true }

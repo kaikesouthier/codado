@@ -1,0 +1,118 @@
+import { useEffect, useRef } from 'react';
+import { useAppSettings, useServerEvents, useSessionCounts, useSessions } from '@/lib/api';
+import type { AppSettings } from '@/lib/bridge';
+import { getBridge } from '@/lib/bridge';
+import { formatCost } from '@/lib/format';
+import type { Session, SessionId } from '@/lib/protocol/types';
+import { jumpToNextNeedsYou, newSessionInCurrentProject } from './GlobalShortcuts';
+import { openPalette, openSession, openSettings } from './route';
+import { isOnScreen } from './Toasts';
+import { watchNotification } from '../watch/watchModel';
+
+function minutes(hhmm: string): number {
+  const [h, m] = hhmm.split(':').map(Number);
+  return (h ?? 0) * 60 + (m ?? 0);
+}
+
+/** Quiet hours window, wrapping midnight ("23:00" → "07:00"). */
+export function inQuietHours(q: AppSettings['notifications']['quietHours'], at = new Date()): boolean {
+  if (!q.enabled) return false;
+  const now = at.getHours() * 60 + at.getMinutes();
+  const from = minutes(q.from);
+  const to = minutes(q.to);
+  return from <= to ? now >= from && now < to : now >= from || now < to;
+}
+
+function windowAway(): boolean {
+  return typeof document !== 'undefined' && (document.hidden || !document.hasFocus());
+}
+
+/**
+ * OS notifications + tray badge (DESIGN.md §6.22): when the window is unfocused or the session is
+ * not on screen — needs permission (also during quiet hours), finished, errors, a watch that ended
+ * (done / needs you) — per Settings ›
+ * Notifications; `setBadge` with needs-you / running counts; notification clicks and tray / argv
+ * commands open the right place.
+ */
+export function NotificationBridge() {
+  const settings = useAppSettings();
+  const counts = useSessionCounts();
+  const sessions = useSessions();
+  const byId = useRef(new Map<SessionId, Session>());
+  const prev = useRef(new Map<SessionId, Session['status']>());
+  byId.current = new Map(sessions.map((s) => [s.id, s]));
+  const lastNotice = useRef(new Map<SessionId, number>());
+  const prefs = useRef(settings.notifications);
+  prefs.current = settings.notifications;
+
+  useEffect(() => {
+    getBridge().setBadge({ needsYou: counts.needsYou, running: counts.running });
+  }, [counts.needsYou, counts.running]);
+
+  useEffect(() => {
+    const bridge = getBridge();
+    const offClick = bridge.onNotificationClick((sid) => {
+      if (sid) openSession(sid);
+    });
+    const offCmd = bridge.onAppCommand((cmd) => {
+      switch (cmd.type) {
+        case 'new_session':
+          return newSessionInCurrentProject();
+        case 'open_session':
+          return openSession(cmd.session_id);
+        case 'open_settings':
+          return openSettings();
+        case 'command_palette':
+          return openPalette('all');
+        case 'next_needs_you':
+          return void jumpToNextNeedsYou();
+      }
+    });
+    return () => {
+      offClick();
+      offCmd();
+    };
+  }, []);
+
+  useServerEvents((ev) => {
+    const p = prefs.current;
+    const notify = (sid: SessionId, title: string, body: string) => void getBridge().notify(title, body, sid).catch(() => {});
+    const relevant = (sid: SessionId) => windowAway() || !isOnScreen(sid);
+    if (ev.type === 'permission_requested') {
+      if (!p.needsPermission || !relevant(ev.session_id)) return;
+      const s = byId.current.get(ev.session_id);
+      notify(ev.session_id, `${s?.title || 'A session'} needs you`, ev.request.title);
+      return;
+    }
+    if (ev.type === 'session_status') {
+      const was = prev.current.get(ev.session_id) ?? byId.current.get(ev.session_id)?.status;
+      prev.current.set(ev.session_id, ev.status);
+      if (!relevant(ev.session_id) || inQuietHours(p.quietHours)) return;
+      const s = byId.current.get(ev.session_id);
+      if (ev.status === 'error' && p.errors) notify(ev.session_id, `${s?.title || 'A session'} stopped with an error`, 'Open it to see what happened.');
+      else if (ev.status === 'idle' && was === 'running' && p.sessionFinished) notify(ev.session_id, `${s?.title || 'A session'} finished`, s ? `Session cost ${formatCost(s.usage.cost_usd)}` : 'Done');
+      return;
+    }
+    if (ev.type === 'watch_status') {
+      // A watch ended: done, or it needs you (also a limit). Needs-you follows the permission
+      // preference (it is the same kind of interruption, and also notifies in quiet hours); done
+      // follows "session finished".
+      if (!ev.notify || !ev.watch || !relevant(ev.session_id)) return;
+      const n = watchNotification(ev.watch, byId.current.get(ev.session_id)?.title || 'A session');
+      if (!n) return;
+      const done = ev.watch.state === 'done';
+      if (done ? !p.sessionFinished || inQuietHours(p.quietHours) : !p.needsPermission) return;
+      notify(ev.session_id, n.title, n.body);
+      return;
+    }
+    if (ev.type === 'notice' && ev.session_id && ev.level !== 'info' && p.errors && relevant(ev.session_id) && !inQuietHours(p.quietHours)) {
+      // Retries and rate limits repeat: one notification per session per 5 minutes.
+      const last = lastNotice.current.get(ev.session_id) ?? 0;
+      if (Date.now() - last < 5 * 60_000) return;
+      lastNotice.current.set(ev.session_id, Date.now());
+      const s = byId.current.get(ev.session_id);
+      notify(ev.session_id, s?.title || 'codado', ev.message);
+    }
+  });
+  return null;
+}

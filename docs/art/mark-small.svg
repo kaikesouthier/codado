@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="codado">
+  <title>codado</title>
+  <!-- The codado mark at 16 to 24 px: heavier strokes and a slightly wider gap between c and stem. -->
+  <rect width="512" height="512" rx="112" fill="#4F62CF"/>
+  <path d="M283.9 228.1A96 96 0 1 0 283.9 363.9" fill="none" stroke="#FFFFFF" stroke-width="84"/>
+  <rect x="346" y="78" width="84" height="356" fill="#F2E3BF"/>
+</svg>

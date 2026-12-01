@@ -1,0 +1,924 @@
+//! Permission policy: which tool calls run, which ask the user, which are refused.
+//!
+//! Every decision is made on what the tool will actually do, never on the model's spelling of it:
+//! the daemon first lets the tool normalize its arguments (`Tool::normalize`), then asks it for
+//! the locations it will touch (`Tool::target_paths`, resolved with the same `ToolCtx::resolve`
+//! the tool uses to open files) and its network destination (`Tool::network_target`), follows
+//! symlinks, and only then compares. A call whose targets cannot be determined asks (fail closed).
+//! No decision depends on tags inside model-visible text.
+//!
+//! Outside `auto` mode:
+//! * Windows network (UNC) and device paths ask (refused in `read_only`), before any file-system call;
+//! * writes and edits of protected files (git configuration and hooks, CI and editor configuration,
+//!   shell start-up files, agent instruction files, credentials, codado's own state) always ask,
+//!   and only an exact-path rule can allow them;
+//! * reads of secret-named files and of protected locations (credential stores, codado's data and
+//!   configuration directories) ask; with `permissions.ask_outside_reads` so does every read
+//!   outside the session directory;
+//! * tools that send data over the network (`webfetch`, `web_search`: anything with a
+//!   `Tool::network_target`) ask once per host per session, always ask for requests that can carry
+//!   data, and in `read_only` mode follow `permissions.network` (ask, deny or allow).
+//!
+//! In every mode, `auto` and `read_only` included, `ask_user` asks: its "permission request" is the
+//! question itself, and the user's answer comes back as the approval's note. It never runs without
+//! the user having seen it, and read-only mode does not refuse it (it changes nothing).
+//!
+//! In every mode, `auto` included, a shell command that reaches codado's own data or settings (its
+//! database, blobs, configuration, keys) asks, allow-once only, and no rule allows it (see
+//! [`shell_reaches_codado`]): the daemon owns them, and a model editing its database behind it
+//! (to delete sessions in bulk, say) corrupts what every session sees. Read-only mode refuses it
+//! like any shell command.
+
+use codado_core::PermissionMode;
+use codado_core::config::{NetworkPolicy, PermissionsConfig};
+use codado_tools::{NetworkTarget, ToolKind, ToolPolicy, comparable, is_network_path, is_within, real_path, resolve_path_as};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+/// An `allow_always` grant, persisted in `Session.meta.permission_rules`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PermissionRule {
+    pub tool: String,
+    /// Path (write/edit/read family), command (shell: a read-only prefix or the exact command),
+    /// host (webfetch) or the tool's own pattern; `*` = any call of a tool that is not
+    /// `shell`, `webfetch` or about a protected path.
+    pub pattern: String,
+    /// When the rule was remembered (absent in rules stored by older daemons).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub created_at: i64,
+}
+
+fn is_zero(n: &i64) -> bool {
+    *n == 0
+}
+
+impl PermissionRule {
+    pub fn new(tool: impl Into<String>, pattern: impl Into<String>) -> Self {
+        Self { tool: tool.into(), pattern: pattern.into(), created_at: 0 }
+    }
+
+    /// Whether two rules grant the same thing (whenever they were remembered).
+    pub fn same_grant(&self, other: &PermissionRule) -> bool {
+        self.tool == other.tool && self.pattern == other.pattern
+    }
+
+    /// A stable id derived from what the rule grants (`rule_` + 16 hex digits), so rules stored
+    /// before ids existed have one too, and the same grant always has the same id.
+    pub fn id(&self) -> String {
+        // FNV-1a, 64 bits.
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in self.tool.bytes().chain([0u8]).chain(self.pattern.bytes()) {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        format!("rule_{h:016x}")
+    }
+
+    /// The rule as `list_allow_rules` reports it.
+    pub fn wire(&self) -> codado_core::protocol::AllowRule {
+        codado_core::protocol::AllowRule {
+            id: self.id(),
+            tool: self.tool.clone(),
+            pattern: self.pattern.clone(),
+            created_at: self.created_at,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    Allow,
+    /// Ask the user; the note (if any) explains why this call needs attention.
+    Ask(Option<String>),
+    /// Ask, but offer only "allow once": the call must be looked at every time.
+    AskOnce(Option<String>),
+    Deny(String),
+}
+
+pub(crate) struct Check<'a> {
+    pub mode: PermissionMode,
+    pub tool: &'a str,
+    pub kind: ToolKind,
+    /// The call's arguments after `Tool::normalize`.
+    pub input: &'a Value,
+    /// What `allow_always` would remember for this call (from the tool).
+    pub pattern: Option<&'a str>,
+    pub cwd: &'a Path,
+    pub rules: &'a [PermissionRule],
+    /// What the tool says it touches (`Tool::target_paths`, resolved but not through symlinks);
+    /// `None` when it cannot tell, which asks.
+    pub targets: Option<&'a [PathBuf]>,
+    /// What the tool sends over the network, for tools that do (`Tool::network_target`).
+    pub network: Option<&'a NetworkTarget>,
+    /// Protected locations (credential stores, codado's own directories).
+    pub policy: &'a ToolPolicy,
+    pub settings: &'a PermissionsConfig,
+}
+
+fn is_edit_tool(tool: &str) -> bool {
+    matches!(tool, "write" | "edit")
+}
+
+/// The canonical tool name for rules and checks: `write` and `edit` share rules, and the aliases
+/// the daemon accepts for a tool (`search` for `web_search`...) count as that tool.
+fn family(tool: &str) -> &str {
+    match crate::turn::canonical_tool_name(tool) {
+        "write" | "edit" => "edit",
+        other => other,
+    }
+}
+
+/// The tool whose calls are questions for the user (see the module documentation).
+const ASK_USER: &str = "ask_user";
+
+/// The targets after following symlinks and junctions. Network paths are never looked up.
+pub(crate) fn real_targets(lexical: &[PathBuf]) -> Vec<PathBuf> {
+    lexical.iter().map(|p| real_path(p)).collect()
+}
+
+pub(crate) fn evaluate(c: &Check<'_>) -> Verdict {
+    // The question is the prompt: always shown, in every mode, never remembered. No note, so the
+    // request detail stays the tool's own (the JSON clients read the choices from).
+    if family(c.tool) == ASK_USER {
+        return Verdict::AskOnce(None);
+    }
+    if family(c.tool) == "shell"
+        && c.mode != PermissionMode::ReadOnly
+        && let Some(why) = shell_reaches_codado(c)
+    {
+        return Verdict::AskOnce(Some(why));
+    }
+    if c.mode == PermissionMode::Auto {
+        return Verdict::Allow;
+    }
+    let read_only_mode = c.mode == PermissionMode::ReadOnly;
+    let deny_read_only = || {
+        Verdict::Deny(format!(
+            "Error: the session is in read-only mode, so `{}` is not allowed. Do not retry; describe the change you would make instead, or ask the user to switch the permission mode.",
+            c.tool
+        ))
+    };
+    if c.kind == ToolKind::Mutating && read_only_mode {
+        return deny_read_only();
+    }
+    // Targets that cannot be determined: look at the call before running it.
+    let Some(lexical) = c.targets else {
+        return Verdict::AskOnce(Some(
+            "codado could not tell which files this call touches, so it needs your approval.".to_owned(),
+        ));
+    };
+    // Network and device paths first, on the lexical form: nothing may touch the file system (and
+    // so contact the remote machine) before the user has decided.
+    if let Some(p) = lexical.iter().find(|p| is_network_path(p)) {
+        let why = format!(
+            "{} is a network or device path: opening it contacts another machine (with your Windows credentials) or a device.",
+            p.display()
+        );
+        return if read_only_mode {
+            Verdict::Deny(format!("Error: {why} Network paths are not available in read-only mode."))
+        } else {
+            Verdict::AskOnce(Some(why))
+        };
+    }
+    let paths = real_targets(lexical);
+    match c.kind {
+        ToolKind::Mutating => evaluate_mutating(c, &paths),
+        ToolKind::ReadOnly => evaluate_read_only(c, &paths),
+    }
+}
+
+/// A command's text as the guard reads it: lower case, `/` separators, without the quoting and
+/// variable syntax that only spell a path differently (`%LOCALAPPDATA%\\codado`,
+/// `$env:LOCALAPPDATA/codado`, `"${XDG_DATA_HOME}"/codado` all become `localappdata/codado`...).
+fn guard_text(s: &str) -> String {
+    let mut t: String = s
+        .to_lowercase()
+        .replace("env:", "")
+        .chars()
+        .map(|ch| if ch == '\\' { '/' } else { ch })
+        .filter(|ch| !matches!(ch, '%' | '$' | '"' | '\'' | '`' | '{' | '}'))
+        .collect();
+    while t.contains("//") {
+        t = t.replace("//", "/");
+    }
+    t
+}
+
+/// Whether `text` names the directory `needle` (a whole path segment), not counting the shell
+/// tool's own saved outputs below it (`<data>/outputs`, which the model is pointed at).
+fn names_dir(text: &str, needle: &str) -> bool {
+    let mut from = 0;
+    while let Some(i) = text[from..].find(needle) {
+        let end = from + i + needle.len();
+        let rest = &text[end..];
+        let whole = rest.chars().next().is_none_or(|ch| !(ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.')));
+        let token = &rest[..rest.find(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | ')' | '>' | '<')).unwrap_or(rest.len())];
+        let outputs = token.starts_with("/outputs") && !token.contains("..");
+        if whole && !outputs {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+/// Usual spellings of codado's directories, whatever the machine: Windows (`%LOCALAPPDATA%`,
+/// `%APPDATA%`), Linux (XDG) and macOS-style homes.
+const CODADO_DIR_SPELLINGS: &[&str] = &[
+    "appdata/local/codado",
+    "appdata/roaming/codado",
+    "localappdata/codado",
+    "appdata/codado",
+    ".local/share/codado",
+    ".config/codado",
+    "xdg_data_home/codado",
+    "xdg_config_home/codado",
+    "application support/codado",
+];
+
+/// Why a shell call reaches codado's own data or settings, if it does: its working directory is in
+/// them, or its text names them (the protected locations of [`ToolPolicy`] in Windows and MSYS
+/// spelling, the usual spellings of codado's directories, or the database file).
+fn shell_reaches_codado(c: &Check<'_>) -> Option<String> {
+    let protected = &c.policy.protected;
+    let workdir_inside = c.targets.into_iter().flatten().any(|t| protected.iter().any(|p| is_within(t, p)));
+    let text = guard_text(c.input.get("command").and_then(Value::as_str).unwrap_or_default());
+    let mut named = workdir_inside || text.contains("codado.db");
+    if !named {
+        let mut needles: Vec<String> = CODADO_DIR_SPELLINGS.iter().map(|s| (*s).to_owned()).collect();
+        for p in protected {
+            let spelled = guard_text(&p.to_string_lossy());
+            // `c:/users/...` is `/c/users/...` in Git Bash and MSYS.
+            if let Some((drive, rest)) = spelled.split_once(":/")
+                && drive.len() == 1
+            {
+                needles.push(format!("/{drive}/{rest}"));
+            }
+            needles.push(spelled);
+        }
+        named = needles.iter().any(|n| !n.is_empty() && names_dir(&text, n));
+    }
+    named.then(|| CODADO_DATA_NOTE.to_owned())
+}
+
+/// The note of the prompt [`shell_reaches_codado`] asks with (for the user). Recognized exactly by
+/// [`is_codado_data_guard`].
+pub(crate) const CODADO_DATA_NOTE: &str = "This command reaches codado's own data or settings (its database, sessions, \
+     configuration or keys). codado manages them itself: sessions are tidied with its tools (agent_manage, agent_delete), \
+     and changing those files from a shell can corrupt every session. Allow it only if you meant it.";
+
+/// What the model is told when the user denies that prompt: why, and what to use instead (a model
+/// cleaning up sessions went to the database because it did not trust the tool to do it).
+pub(crate) const CODADO_DATA_DENIED_HINT: &str = "That command reached codado's own data (its database, sessions, \
+     settings or keys), which you must not read or change from a shell. Sessions are tidied with codado's tools: \
+     agent_delete { all: \"finished\" } deletes every finished agent of yours in one call (never this session, never a \
+     running agent), agent_manage { all: \"finished\", action: \"archive\" } puts them away instead, and agent_read \
+     lists them.";
+
+/// Whether `verdict` is the prompt of the codado-data shell guard.
+pub(crate) fn is_codado_data_guard(verdict: &Verdict) -> bool {
+    matches!(verdict, Verdict::AskOnce(Some(note)) if note == CODADO_DATA_NOTE)
+}
+
+fn evaluate_mutating(c: &Check<'_>, paths: &[PathBuf]) -> Verdict {
+    let edit = is_edit_tool(c.tool);
+    if edit && let Some((p, why)) = paths.iter().find_map(|p| c.policy.write_protection(p).map(|w| (p, w))) {
+        // Only a rule naming exactly this path can allow it; the prompt offers allow-once only.
+        if exact_rules_allow(c, paths) {
+            return Verdict::Allow;
+        }
+        return Verdict::AskOnce(Some(format!("{} {why}.", p.display())));
+    }
+    if rules_allow(c, paths) {
+        return Verdict::Allow;
+    }
+    let outside: Vec<&PathBuf> = if edit { paths.iter().filter(|p| !is_within(p, c.cwd)).collect() } else { Vec::new() };
+    if c.mode == PermissionMode::AcceptEdits && edit && !paths.is_empty() && outside.is_empty() {
+        return Verdict::Allow;
+    }
+    let note = outside.first().map(|p| format!("{} is outside the session directory {}.", p.display(), c.cwd.display()));
+    Verdict::Ask(note)
+}
+
+fn evaluate_read_only(c: &Check<'_>, paths: &[PathBuf]) -> Verdict {
+    if let Some(net) = c.network {
+        return evaluate_network(c, net);
+    }
+    // Credentials and protected locations: only a rule naming exactly that path can allow them.
+    if let Some((p, why)) = paths.iter().find_map(|p| c.policy.read_sensitivity(p).map(|w| (p, w))) {
+        if exact_rules_allow(c, paths) {
+            return Verdict::Allow;
+        }
+        return Verdict::Ask(Some(format!("{} {why}.", p.display())));
+    }
+    if c.settings.ask_outside_reads
+        && let Some(p) = paths.iter().find(|p| !is_within(p, c.cwd))
+        && !rules_allow(c, paths)
+    {
+        return Verdict::Ask(Some(format!("{} is outside the session directory {}.", p.display(), c.cwd.display())));
+    }
+    Verdict::Allow
+}
+
+fn evaluate_network(c: &Check<'_>, net: &NetworkTarget) -> Verdict {
+    let tool = family(c.tool);
+    if let Some(why) = &net.blocked {
+        let hint = if why.contains("turned off") {
+            ""
+        } else {
+            " If it is meant to be reachable, the user can list it under [webfetch] allow_private_hosts in config.toml."
+        };
+        return Verdict::Deny(format!("Error: {tool} will not reach {}: {why} Do not retry this address.{hint}", net.url));
+    }
+    if let Some(why) = &net.always_ask {
+        return Verdict::AskOnce(Some(why.clone()));
+    }
+    // A host approved for one network tool is approved for that tool only. A call that may contact
+    // several hosts needs all of them approved (a rule may cover several: one prompt approved them
+    // together). Hosts never contain spaces, so a rule cannot pass for another by its spelling.
+    let approved = |host: &str| {
+        c.rules.iter().any(|r| family(&r.tool) == tool && r.pattern.split_whitespace().any(|p| p.eq_ignore_ascii_case(host)))
+    };
+    if net.host.split_whitespace().all(approved) {
+        return Verdict::Allow;
+    }
+    if c.mode == PermissionMode::ReadOnly {
+        match c.settings.network {
+            NetworkPolicy::Deny => {
+                return Verdict::Deny(format!(
+                    "Error: the session is in read-only mode and network access is turned off for it ([permissions] network = \"deny\"), so {tool} is not allowed. Do not retry; ask the user to switch the permission mode."
+                ));
+            }
+            NetworkPolicy::Allow => return Verdict::Allow,
+            NetworkPolicy::Ask => {}
+        }
+    }
+    let hosts: Vec<&str> = net.host.split_whitespace().filter(|h| !approved(h)).collect();
+    Verdict::Ask(Some(format!("First request to {} in this session.", hosts.join(", "))))
+}
+
+/// Whether a remembered rule covers this call.
+fn rules_allow(c: &Check<'_>, paths: &[PathBuf]) -> bool {
+    let fam = family(c.tool);
+    let rules: Vec<&PermissionRule> = c.rules.iter().filter(|r| family(&r.tool) == fam).collect();
+    if rules.is_empty() {
+        return false;
+    }
+    if c.tool == "shell" {
+        // One matcher decides, and the call may not run somewhere outside the session directory
+        // or on a network path (a rule was approved for the command, not for where it runs).
+        let Some(command) = c.input.get("command").and_then(Value::as_str) else { return false };
+        if paths.iter().any(|p| !is_within(p, c.cwd)) {
+            return false;
+        }
+        return rules.iter().any(|r| codado_tools::shell_pattern_matches(&r.pattern, command));
+    }
+    if c.network.is_some() {
+        return false;
+    }
+    if rules.iter().any(|r| r.pattern == "*") {
+        return true;
+    }
+    if !paths.is_empty() {
+        return paths.iter().all(|p| rules.iter().any(|r| path_matches(&r.pattern, p, c.cwd)));
+    }
+    c.pattern.is_some_and(|p| rules.iter().any(|r| r.pattern == p))
+}
+
+/// Whether every target is named exactly (no `*`, no directory prefix) by a remembered rule of
+/// the tool's family. This is the only way to allow a protected path.
+fn exact_rules_allow(c: &Check<'_>, paths: &[PathBuf]) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    let fam = family(c.tool);
+    paths.iter().all(|p| {
+        c.rules.iter().filter(|r| family(&r.tool) == fam).any(|r| {
+            !r.pattern.contains(['*', '?']) && !r.pattern.ends_with(['/', '\\']) && comparable(&resolve_rule_path(&r.pattern, c.cwd)) == comparable(p)
+        })
+    })
+}
+
+fn resolve_rule_path(pattern: &str, cwd: &Path) -> PathBuf {
+    real_path(&resolve_path_as(cwd, pattern, false))
+}
+
+/// A path rule matches the exact path, or everything below it when it ends in a separator or `**`.
+fn path_matches(pattern: &str, path: &Path, cwd: &Path) -> bool {
+    let (base, recursive) = match pattern.strip_suffix("**").or_else(|| pattern.strip_suffix("*")) {
+        Some(b) => (b, true),
+        None => match pattern.strip_suffix(['/', '\\']) {
+            Some(b) => (b, true),
+            None => (pattern, false),
+        },
+    };
+    let base = base.trim_end_matches(['/', '\\']);
+    let rule = comparable(&resolve_rule_path(if base.is_empty() { "/" } else { base }, cwd));
+    let target = comparable(path);
+    if recursive { target.len() >= rule.len() && target[..rule.len()] == rule[..] } else { target == rule }
+}
+
+/// What `allow_always` stores for a request: paths are made absolute so the rule survives
+/// relative spellings; other patterns are kept as the tool reported them.
+pub(crate) fn rule_for(tool: &str, pattern: &str, cwd: &Path) -> PermissionRule {
+    let pattern = if is_edit_tool(tool) && pattern != "*" {
+        resolve_rule_path(pattern, cwd).to_string_lossy().into_owned()
+    } else {
+        pattern.trim().to_owned()
+    };
+    PermissionRule::new(family(tool), pattern)
+}
+
+/// Reads the persisted rules from `Session.meta.permission_rules` (ignoring malformed entries and
+/// shell rules that look like wildcards, which no version of codado creates on purpose).
+pub(crate) fn rules_from_meta(meta: &Value) -> Vec<PermissionRule> {
+    meta.get("permission_rules")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|r| serde_json::from_value::<PermissionRule>(r.clone()).ok())
+                .filter(|r| r.tool != "shell" || (r.pattern != "*" && !r.pattern.contains(['*', '?', '[', ']'])))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codado_tools::testing::test_ctx;
+    use codado_tools::ToolRegistry;
+    use serde_json::json;
+
+    struct Fx {
+        dir: tempfile::TempDir,
+        tools: ToolRegistry,
+    }
+
+    impl Fx {
+        fn new() -> Self {
+            Self { dir: tempfile::tempdir().unwrap(), tools: ToolRegistry::builtin() }
+        }
+        fn cwd(&self) -> PathBuf {
+            real_path(self.dir.path())
+        }
+        fn eval_with(
+            &self,
+            mode: PermissionMode,
+            tool: &str,
+            kind: ToolKind,
+            input: Value,
+            rules: &[PermissionRule],
+            settings: &PermissionsConfig,
+        ) -> Verdict {
+            let cwd = self.cwd();
+            let ctx = test_ctx(&cwd);
+            let (input, targets, network, pattern) = match self.tools.get(tool) {
+                Some(t) => {
+                    let input = t.normalize(input.clone()).unwrap_or(input);
+                    let info = t.permission(&input, &ctx);
+                    (input.clone(), t.target_paths(&input, &ctx), t.network_target(&input, &ctx), info.pattern)
+                }
+                None => {
+                    let targets = codado_tools::access::generic_target_paths(&input, &ctx);
+                    (input, targets, None, None)
+                }
+            };
+            evaluate(&Check {
+                mode,
+                tool,
+                kind,
+                input: &input,
+                pattern: pattern.as_deref(),
+                cwd: &cwd,
+                rules,
+                targets: targets.as_deref(),
+                network: network.as_ref(),
+                policy: &ctx.policy,
+                settings,
+            })
+        }
+        fn eval(&self, mode: PermissionMode, tool: &str, kind: ToolKind, input: Value, rules: &[PermissionRule]) -> Verdict {
+            self.eval_with(mode, tool, kind, input, rules, &PermissionsConfig::default())
+        }
+    }
+
+    use PermissionMode::{AcceptEdits, AskWrites, Auto, ReadOnly as Plan};
+    use ToolKind::{Mutating, ReadOnly};
+
+    fn asks(v: &Verdict) -> bool {
+        matches!(v, Verdict::Ask(_) | Verdict::AskOnce(_))
+    }
+
+    #[test]
+    fn a_shell_command_that_reaches_codados_own_data_asks_in_every_mode() {
+        let fx = Fx::new();
+        let data = fx.cwd().join("CodadoData");
+        std::fs::create_dir_all(data.join("outputs")).unwrap();
+        let mut policy_ctx = test_ctx(&fx.cwd());
+        policy_ctx.policy = std::sync::Arc::new(ToolPolicy::new([data.clone()], Default::default()));
+        let cwd = fx.cwd();
+        let eval = |mode, input: Value, rules: &[PermissionRule]| {
+            let t = fx.tools.get("shell").unwrap();
+            let targets = t.target_paths(&input, &policy_ctx);
+            evaluate(&Check {
+                mode,
+                tool: "shell",
+                kind: Mutating,
+                input: &input,
+                pattern: None,
+                cwd: &cwd,
+                rules,
+                targets: targets.as_deref(),
+                network: None,
+                policy: &policy_ctx.policy,
+                settings: &PermissionsConfig::default(),
+            })
+        };
+        let data_s = data.to_string_lossy().into_owned();
+        let msys = {
+            let fwd = data_s.replace('\\', "/");
+            match fwd.split_once(":/") {
+                Some((d, rest)) if d.len() == 1 => format!("/{}/{rest}", d.to_lowercase()),
+                _ => fwd,
+            }
+        };
+        let reaching = [
+            format!("sqlite3 \"{data_s}\\codado.db\" \"delete from sessions\""),
+            format!("for d in \"{msys}\"; do ls $d; done"),
+            "python -c \"import os; print(os.path.expandvars(r'%LOCALAPPDATA%\\codado\\codado.db'))\"".to_owned(),
+            "Get-ChildItem $env:LOCALAPPDATA\\codado".to_owned(),
+            "ls /c/Users/someone/AppData/Local/codado/blobs".to_owned(),
+            "cat ~/.config/codado/config.toml".to_owned(),
+            "rm codado.db-wal".to_owned(),
+        ];
+        for cmd in &reaching {
+            for mode in [Auto, AskWrites, AcceptEdits] {
+                let v = eval(mode, json!({"command": cmd}), &[]);
+                assert!(matches!(&v, Verdict::AskOnce(Some(n)) if n.contains("codado's own data")), "{mode:?} {cmd}: {v:?}");
+            }
+            assert!(matches!(eval(Plan, json!({"command": cmd}), &[]), Verdict::Deny(_)), "{cmd}");
+        }
+        // A rule that allows the command does not allow this.
+        let allow_all = [rule_for("shell", "*", &cwd)];
+        assert!(matches!(eval(AskWrites, json!({"command": "sqlite3 codado.db .tables"}), &allow_all), Verdict::AskOnce(_)));
+        // Working in the data directory counts too.
+        assert!(matches!(eval(Auto, json!({"command": "ls", "workdir": data_s}), &[]), Verdict::AskOnce(_)));
+        // Not codado's data: its source tree, other apps, and the shell tool's own saved outputs.
+        for cmd in [
+            "cargo test -p codado-store".to_owned(),
+            "ls E:\\codado\\crates\\codado-daemon".to_owned(),
+            "cat /c/Users/someone/AppData/Local/codado-other/x".to_owned(),
+            "cat ~/.config/nextest.toml".to_owned(),
+            format!("tail -n 50 \"{data_s}\\outputs\\ses_1\\job.txt\""),
+        ] {
+            assert_eq!(eval(Auto, json!({"command": &cmd}), &[]), Verdict::Allow, "{cmd}");
+        }
+        // Climbing out of the outputs folder is not the outputs folder.
+        assert!(matches!(eval(Auto, json!({"command": format!("cat {data_s}/outputs/../daemon.json")}), &[]), Verdict::AskOnce(_)));
+    }
+
+    #[test]
+    fn modes_matrix() {
+        let fx = Fx::new();
+        let write = json!({"path": "src/main.rs", "content": "x"});
+        let shell = json!({"command": "cargo test"});
+        let read = json!({"path": "src/main.rs"});
+        assert_eq!(fx.eval(Auto, "shell", Mutating, shell.clone(), &[]), Verdict::Allow);
+        assert_eq!(fx.eval(AskWrites, "read", ReadOnly, read.clone(), &[]), Verdict::Allow);
+        assert_eq!(fx.eval(AskWrites, "write", Mutating, write.clone(), &[]), Verdict::Ask(None));
+        assert_eq!(fx.eval(AskWrites, "shell", Mutating, shell.clone(), &[]), Verdict::Ask(None));
+        assert_eq!(fx.eval(AcceptEdits, "write", Mutating, write.clone(), &[]), Verdict::Allow);
+        let edit = json!({"path": "src/main.rs", "old_string": "a", "new_string": "b"});
+        assert_eq!(fx.eval(AcceptEdits, "edit", Mutating, edit, &[]), Verdict::Allow);
+        assert_eq!(fx.eval(AcceptEdits, "shell", Mutating, shell.clone(), &[]), Verdict::Ask(None));
+        assert_eq!(fx.eval(AcceptEdits, "job_kill", Mutating, json!({"job_id": "j"}), &[]), Verdict::Ask(None));
+        assert!(matches!(fx.eval(Plan, "write", Mutating, write, &[]), Verdict::Deny(m) if m.contains("read-only")));
+        assert!(matches!(fx.eval(Plan, "shell", Mutating, shell, &[]), Verdict::Deny(_)));
+        assert_eq!(fx.eval(Plan, "grep", ReadOnly, json!({"pattern": "x"}), &[]), Verdict::Allow);
+    }
+
+    #[test]
+    fn writes_outside_cwd_ask_even_in_accept_edits() {
+        let fx = Fx::new();
+        let outside = fx.cwd().parent().unwrap().join("elsewhere.txt");
+        let input = json!({"path": outside.to_string_lossy(), "content": "x"});
+        match fx.eval(AcceptEdits, "write", Mutating, input.clone(), &[]) {
+            Verdict::Ask(Some(note)) => assert!(note.contains("outside the session directory"), "{note}"),
+            other => panic!("{other:?}"),
+        }
+        let sneaky = json!({"path": "sub/../../escape.txt", "old_string": "a", "new_string": "b"});
+        assert!(matches!(fx.eval(AcceptEdits, "edit", Mutating, sneaky, &[]), Verdict::Ask(Some(_))));
+        assert_eq!(fx.eval(Auto, "write", Mutating, input, &[]), Verdict::Allow);
+    }
+
+    #[test]
+    fn every_spelling_of_a_path_is_judged_where_the_tool_will_act() {
+        let fx = Fx::new();
+        let outside = fx.cwd().parent().unwrap().join("elsewhere.txt");
+        let abs = outside.to_string_lossy().into_owned();
+        for spelled in [format!("\"{abs}\""), format!("'{abs}'"), format!("  {abs}  "), format!("`{abs}`")] {
+            let v = fx.eval(AcceptEdits, "write", Mutating, json!({"path": spelled, "content": "x"}), &[]);
+            assert!(asks(&v), "{spelled}: {v:?}");
+        }
+        for key in ["file_path", "filePath", "Path", "FILE", "filename"] {
+            let mut input = json!({"content": "x"});
+            input[key] = Value::String(abs.clone());
+            let v = fx.eval(AcceptEdits, "write", Mutating, input, &[]);
+            assert!(asks(&v), "{key}: {v:?}");
+        }
+        if let Some(home) = codado_tools::access::home_dir() {
+            let v = fx.eval(AcceptEdits, "write", Mutating, json!({"path": "~/codado_probe.txt", "content": "x"}), &[]);
+            assert!(asks(&v), "{v:?}");
+            let _ = home;
+        }
+        // An in-workspace write in accept_edits is still approved.
+        assert_eq!(fx.eval(AcceptEdits, "write", Mutating, json!({"path": "notes/plain.txt", "content": "x"}), &[]), Verdict::Allow);
+    }
+
+    #[test]
+    fn calls_with_unreadable_arguments_ask() {
+        let fx = Fx::new();
+        // The default recognizer cannot read a non-string path: fail closed.
+        let v = fx.eval(AskWrites, "custom_reader", ReadOnly, json!({"path": 42}), &[]);
+        assert!(asks(&v), "{v:?}");
+        let v = fx.eval(Plan, "custom_reader", ReadOnly, json!({"path": {"a": 1}}), &[]);
+        assert!(asks(&v), "{v:?}");
+        assert_eq!(fx.eval(AskWrites, "custom_reader", ReadOnly, json!({"text": "hi"}), &[]), Verdict::Allow);
+    }
+
+    #[test]
+    fn secret_reads_ask_outside_auto() {
+        let fx = Fx::new();
+        for p in [".env", "config/.env.local", "prod.env", ".aws/credentials", "certs/server.KEY", "id_ed25519", ".git/config", ".docker/config.json"] {
+            assert!(matches!(fx.eval(AskWrites, "read", ReadOnly, json!({"path": p}), &[]), Verdict::Ask(Some(_))), "{p}");
+            assert!(matches!(fx.eval(Plan, "read", ReadOnly, json!({"file_path": p}), &[]), Verdict::Ask(Some(_))), "{p}");
+            assert!(matches!(fx.eval(Plan, "read", ReadOnly, json!({"filename": p}), &[]), Verdict::Ask(Some(_))), "{p}");
+            assert_eq!(fx.eval(Auto, "read", ReadOnly, json!({"path": p}), &[]), Verdict::Allow);
+        }
+        for p in [".env.example", "src/env.rs", "credentials", "README.md", "id_ed25519.pub"] {
+            assert_eq!(fx.eval(AskWrites, "read", ReadOnly, json!({"path": p}), &[]), Verdict::Allow, "{p}");
+        }
+        assert!(matches!(fx.eval(AskWrites, "grep", ReadOnly, json!({"pattern": "KEY", "directory": ".env"}), &[]), Verdict::Ask(_)));
+    }
+
+    #[test]
+    fn protected_writes_always_ask_and_only_an_exact_rule_allows_them() {
+        let fx = Fx::new();
+        let cwd = fx.cwd();
+        for p in [".git/config", ".git/hooks/pre-commit", "vendor/x/.git/config", ".env", ".vscode/tasks.json", ".github/workflows/ci.yml", "AGENTS.md", ".bashrc"] {
+            let input = json!({"path": p, "content": "x"});
+            let v = fx.eval(AcceptEdits, "write", Mutating, input.clone(), &[]);
+            assert!(matches!(v, Verdict::AskOnce(Some(_))), "{p}: {v:?}");
+            // A wildcard or directory rule does not cover it ...
+            let broad = vec![
+                PermissionRule::new("edit", "*"),
+                PermissionRule::new("edit", format!("{}/**", cwd.display())),
+            ];
+            let v = fx.eval(AcceptEdits, "write", Mutating, input.clone(), &broad);
+            assert!(matches!(v, Verdict::AskOnce(_)), "{p}: {v:?}");
+            // ... an exact-path rule does.
+            let exact = vec![rule_for("edit", &cwd.join(p).to_string_lossy(), &cwd)];
+            assert_eq!(fx.eval(AskWrites, "write", Mutating, input, &exact), Verdict::Allow, "{p}");
+        }
+        // Names that merely resemble protected ones stay ordinary.
+        for p in ["src/lib.rs", "src/git/config.rs", ".gitignore", "README.md", "docs/github.md"] {
+            assert_eq!(fx.eval(AcceptEdits, "write", Mutating, json!({"path": p, "content": "x"}), &[]), Verdict::Allow, "{p}");
+        }
+    }
+
+    #[test]
+    fn protected_locations_ask_for_reads() {
+        let fx = Fx::new();
+        let data = fx.cwd().join("data-dir");
+        std::fs::create_dir_all(&data).unwrap();
+        let mut policy_ctx = test_ctx(&fx.cwd());
+        policy_ctx.policy = std::sync::Arc::new(ToolPolicy::new([data.clone()], Default::default()));
+        let cwd = fx.cwd();
+        let eval = |mode, input: Value| {
+            let t = fx.tools.get("read").unwrap();
+            let targets = t.target_paths(&input, &policy_ctx);
+            evaluate(&Check {
+                mode,
+                tool: "read",
+                kind: ReadOnly,
+                input: &input,
+                pattern: None,
+                cwd: &cwd,
+                rules: &[],
+                targets: targets.as_deref(),
+                network: None,
+                policy: &policy_ctx.policy,
+                settings: &PermissionsConfig::default(),
+            })
+        };
+        for p in ["data-dir/blobs/ab/cd", "data-dir"] {
+            assert!(matches!(eval(AskWrites, json!({"path": p})), Verdict::Ask(Some(n)) if n.contains("protected location")), "{p}");
+        }
+        assert!(matches!(eval(AskWrites, json!({"path": "data-dir/daemon.json"})), Verdict::Ask(Some(_))));
+        assert_eq!(eval(AskWrites, json!({"path": "data-dir-other/x"})), Verdict::Allow);
+    }
+
+    #[test]
+    fn reads_outside_the_workspace_ask_only_on_request() {
+        let fx = Fx::new();
+        let outside = fx.cwd().parent().unwrap().join("notes.txt");
+        let input = json!({"path": outside.to_string_lossy()});
+        assert_eq!(fx.eval(AskWrites, "read", ReadOnly, input.clone(), &[]), Verdict::Allow);
+        let strict = PermissionsConfig { ask_outside_reads: true, ..PermissionsConfig::default() };
+        let v = fx.eval_with(AskWrites, "read", ReadOnly, input.clone(), &[], &strict);
+        assert!(matches!(v, Verdict::Ask(Some(ref n)) if n.contains("outside the session directory")), "{v:?}");
+        assert_eq!(fx.eval_with(AskWrites, "read", ReadOnly, json!({"path": "src/x.rs"}), &[], &strict), Verdict::Allow);
+        // A rule for the exact file lifts it.
+        let rules = vec![rule_for("read", &outside.to_string_lossy(), &fx.cwd())];
+        assert_eq!(fx.eval_with(AskWrites, "read", ReadOnly, input, &rules, &strict), Verdict::Allow);
+    }
+
+    #[test]
+    fn webfetch_asks_per_host_and_follows_the_network_setting() {
+        let fx = Fx::new();
+        let fetch = |url: &str| json!({ "url": url });
+        for mode in [AskWrites, AcceptEdits, Plan] {
+            let v = fx.eval(mode, "webfetch", ReadOnly, fetch("https://docs.rs/tokio"), &[]);
+            assert!(matches!(&v, Verdict::Ask(Some(n)) if n.contains("docs.rs")), "{mode:?}: {v:?}");
+        }
+        assert_eq!(fx.eval(Auto, "webfetch", ReadOnly, fetch("https://docs.rs/tokio"), &[]), Verdict::Allow);
+        // allow_always remembers the host (and a non-default port separately), not the whole web.
+        let rules = vec![rule_for("webfetch", "docs.rs", &fx.cwd())];
+        assert_eq!(fx.eval(AskWrites, "webfetch", ReadOnly, fetch("https://docs.rs/serde"), &rules), Verdict::Allow);
+        assert!(asks(&fx.eval(AskWrites, "webfetch", ReadOnly, fetch("https://example.com/"), &rules)));
+        assert!(asks(&fx.eval(AskWrites, "webfetch", ReadOnly, fetch("https://docs.rs:8443/x"), &rules)));
+        let star = vec![PermissionRule::new("webfetch", "*")];
+        assert!(asks(&fx.eval(AskWrites, "webfetch", ReadOnly, fetch("https://docs.rs/x"), &star)), "`*` never covers webfetch");
+        // URLs that can carry data ask every time, whatever was approved.
+        for url in ["https://docs.rs/x?q=secret", "https://docs.rs/x#frag", "https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example.com/"] {
+            let v = fx.eval(AskWrites, "webfetch", ReadOnly, fetch(url), &rules);
+            assert!(matches!(v, Verdict::AskOnce(Some(_))), "{url}: {v:?}");
+        }
+        // Credentials in a URL are refused outright.
+        assert!(matches!(fx.eval(AskWrites, "webfetch", ReadOnly, fetch("https://user:pw@docs.rs/"), &rules), Verdict::Deny(_)));
+        // Private and local addresses are refused outright (the tool refuses them anyway).
+        for url in ["http://127.0.0.1/", "http://localhost:3000/", "http://169.254.169.254/latest", "http://192.168.1.1/"] {
+            let v = fx.eval(AskWrites, "webfetch", ReadOnly, fetch(url), &[]);
+            assert!(matches!(&v, Verdict::Deny(m) if m.contains("allow_private_hosts")), "{url}: {v:?}");
+        }
+        // read_only follows permissions.network.
+        let setting = |network| PermissionsConfig { network, ..PermissionsConfig::default() };
+        let v = fx.eval_with(Plan, "webfetch", ReadOnly, fetch("https://docs.rs/x"), &[], &setting(NetworkPolicy::Deny));
+        assert!(matches!(&v, Verdict::Deny(m) if m.contains("network = \"deny\"")), "{v:?}");
+        assert_eq!(fx.eval_with(Plan, "webfetch", ReadOnly, fetch("https://docs.rs/x"), &[], &setting(NetworkPolicy::Allow)), Verdict::Allow);
+        assert!(asks(&fx.eval_with(Plan, "webfetch", ReadOnly, fetch("https://docs.rs/x?q=1"), &[], &setting(NetworkPolicy::Allow))));
+        assert!(asks(&fx.eval_with(Plan, "webfetch", ReadOnly, fetch("https://docs.rs/x"), &[], &setting(NetworkPolicy::Ask))));
+    }
+
+    #[test]
+    fn a_search_is_approved_when_every_host_it_may_reach_is() {
+        let fx = Fx::new();
+        let cwd = fx.cwd();
+        let policy = ToolPolicy::default();
+        let input = json!({});
+        let eval = |host: &str, rules: &[PermissionRule], tool: &str| {
+            let net = NetworkTarget { url: "https://a.example/".into(), host: host.into(), always_ask: None, blocked: None };
+            evaluate_network(
+                &Check {
+                    mode: AskWrites,
+                    tool,
+                    kind: ReadOnly,
+                    input: &input,
+                    pattern: None,
+                    cwd: &cwd,
+                    rules,
+                    targets: None,
+                    network: Some(&net),
+                    policy: &policy,
+                    settings: &PermissionsConfig::default(),
+                },
+                &net,
+            )
+        };
+        let both = "a.example b.example";
+        let v = eval(both, &[], "web_search");
+        assert!(matches!(&v, Verdict::Ask(Some(n)) if n.contains("a.example, b.example")), "{v:?}");
+        // One approved: the note names the one that is not.
+        let v = eval(both, &[rule_for("web_search", "a.example", &cwd)], "web_search");
+        assert!(matches!(&v, Verdict::Ask(Some(n)) if n.contains("b.example") && !n.contains("a.example")), "{v:?}");
+        // One prompt approved them together, or each on its own: either way all are covered.
+        assert_eq!(eval(both, &[rule_for("web_search", both, &cwd)], "web_search"), Verdict::Allow);
+        assert_eq!(eval(both, &[rule_for("web_search", "b.example", &cwd), rule_for("web_search", "a.example", &cwd)], "web_search"), Verdict::Allow);
+        // A rule for all covers a call to one, and a new host still asks.
+        assert_eq!(eval("b.example", &[rule_for("web_search", both, &cwd)], "web_search"), Verdict::Allow);
+        assert!(asks(&eval("a.example b.example c.example", &[rule_for("web_search", both, &cwd)], "web_search")));
+        // Approved for one network tool means that tool only, whatever the spelling.
+        assert!(asks(&eval(both, &[rule_for("webfetch", both, &cwd)], "web_search")));
+        assert!(asks(&eval("a.example", &[rule_for("web_search", both, &cwd)], "webfetch")));
+        assert!(asks(&eval("a.example", &[rule_for("web_search", "a.example,b.example", &cwd)], "web_search")));
+        assert!(asks(&eval("a.example", &[rule_for("web_search", "xa.example", &cwd)], "web_search")));
+        // `*` is no host.
+        assert!(asks(&eval("a.example", &[PermissionRule::new("web_search", "*")], "web_search")));
+    }
+
+    #[test]
+    fn allow_always_rules() {
+        let fx = Fx::new();
+        let cwd = fx.cwd();
+        let rule = rule_for("edit", "src/main.rs", &cwd);
+        assert_eq!(rule.tool, "edit");
+        assert!(Path::new(&rule.pattern).is_absolute());
+        let rules = vec![rule, rule_for("shell", "cargo test", &cwd)];
+        let w = |p: &str| json!({"path": p, "content": "x"});
+        assert_eq!(fx.eval(AskWrites, "write", Mutating, w("src/main.rs"), &rules), Verdict::Allow);
+        assert_eq!(fx.eval(AskWrites, "edit", Mutating, json!({"path": "./src/../src/main.rs", "old_string": "a", "new_string": "b"}), &rules), Verdict::Allow);
+        assert_eq!(fx.eval(AskWrites, "edit", Mutating, json!({"path": "src/lib.rs", "old_string": "a", "new_string": "b"}), &rules), Verdict::Ask(None));
+        assert_eq!(fx.eval(AskWrites, "shell", Mutating, json!({"command": "cargo test -p x"}), &rules), Verdict::Allow);
+        assert_eq!(fx.eval(AskWrites, "shell", Mutating, json!({"command": "cargo testing"}), &rules), Verdict::Ask(None));
+        assert_eq!(fx.eval(AskWrites, "shell", Mutating, json!({"command": "cargo test && rm -rf /"}), &rules), Verdict::Ask(None));
+        // Rules never override read-only mode.
+        assert!(matches!(fx.eval(Plan, "write", Mutating, w("src/main.rs"), &rules), Verdict::Deny(_)));
+        let dir_rule = vec![PermissionRule::new("edit", format!("{}/**", cwd.join("gen").display()))];
+        assert_eq!(fx.eval(AskWrites, "write", Mutating, w("gen/a/b.rs"), &dir_rule), Verdict::Allow);
+        assert_eq!(fx.eval(AskWrites, "write", Mutating, w("general.rs"), &dir_rule), Verdict::Ask(None));
+        let any = vec![PermissionRule::new("edit", "*")];
+        assert_eq!(fx.eval(AskWrites, "write", Mutating, w("anything.rs"), &any), Verdict::Allow);
+    }
+
+    #[test]
+    fn remembered_shell_rules_follow_one_matcher() {
+        let fx = Fx::new();
+        let cwd = fx.cwd();
+        let shell = |command: &str| json!({ "command": command });
+        // A prefix rule exists only for read-only commands; it never covers a chain.
+        let ls = vec![rule_for("shell", &codado_tools::shell_pattern("ls -la").unwrap(), &cwd)];
+        assert_eq!(fx.eval(AskWrites, "shell", Mutating, shell("ls src"), &ls), Verdict::Allow);
+        for cmd in ["ls; pwd", "ls && pwd", "ls | wc", "ls $(pwd)", "ls `pwd`", "ls > o.txt", "ls (Get-Date)", "ls\npwd", "lsblk"] {
+            assert_eq!(fx.eval(AskWrites, "shell", Mutating, shell(cmd), &ls), Verdict::Ask(None), "{cmd:?}");
+        }
+        // Everything else is remembered as exactly that command.
+        let exact = vec![rule_for("shell", &codado_tools::shell_pattern("git commit -m \"fix; more\"").unwrap(), &cwd)];
+        assert_eq!(fx.eval(AskWrites, "shell", Mutating, shell("git commit -m \"fix; more\""), &exact), Verdict::Allow);
+        for cmd in ["git commit -m x; rm -rf ~", "git commit -m other", "git commit"] {
+            assert_eq!(fx.eval(AskWrites, "shell", Mutating, shell(cmd), &exact), Verdict::Ask(None), "{cmd:?}");
+        }
+        // The `*` sentinel is never an allow-everything rule for shell commands.
+        let star = vec![PermissionRule::new("shell", "*")];
+        assert_eq!(fx.eval(AskWrites, "shell", Mutating, shell("pwd"), &star), Verdict::Ask(None));
+        // A rule approved for a command does not follow it to another directory.
+        let elsewhere = fx.cwd().parent().unwrap().to_string_lossy().into_owned();
+        let moved = json!({"command": "ls src", "workdir": elsewhere});
+        assert_eq!(fx.eval(AskWrites, "shell", Mutating, moved, &ls), Verdict::Ask(None));
+        // Wildcard-looking shell rules in stored metadata are dropped.
+        let meta = json!({"permission_rules": [
+            {"tool": "shell", "pattern": "*"}, {"tool": "shell", "pattern": "rm *"}, {"tool": "shell", "pattern": "ls"}, {"tool": "edit", "pattern": "*"}
+        ]});
+        let kept = rules_from_meta(&meta);
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().any(|r| r.tool == "shell" && r.pattern == "ls") && kept.iter().any(|r| r.tool == "edit"));
+    }
+
+    #[test]
+    fn rules_round_trip_through_meta() {
+        let rules = vec![PermissionRule::new("shell", "npm test")];
+        let meta = json!({"permission_rules": rules, "other": 1});
+        assert_eq!(rules_from_meta(&meta), rules);
+        assert!(rules_from_meta(&json!(null)).is_empty());
+        assert!(rules_from_meta(&json!({"permission_rules": [{"bad": 1}]})).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn network_paths_ask_before_anything_touches_them() {
+        let fx = Fx::new();
+        let unc = r"\\127.0.0.1\codado-share\notes.txt";
+        for (tool, kind, input) in [
+            ("read", ReadOnly, json!({"path": unc})),
+            ("list", ReadOnly, json!({"path": r"\\127.0.0.1\codado-share"})),
+            ("grep", ReadOnly, json!({"pattern": "x", "path": r"\\127.0.0.1\codado-share"})),
+            ("glob", ReadOnly, json!({"pattern": "*.txt", "path": r"\\127.0.0.1\codado-share"})),
+            ("glob", ReadOnly, json!({"pattern": "//127.0.0.1/codado-share/**/*.txt"})),
+            ("write", Mutating, json!({"path": unc, "content": "x"})),
+            ("shell", Mutating, json!({"command": "ls", "workdir": r"\\127.0.0.1\codado-share"})),
+        ] {
+            let v = fx.eval(AcceptEdits, tool, kind, input.clone(), &[]);
+            assert!(matches!(v, Verdict::AskOnce(Some(_))), "{tool} {input}: {v:?}");
+        }
+        let v = fx.eval(Plan, "read", ReadOnly, json!({"path": unc}), &[]);
+        assert!(matches!(v, Verdict::Deny(_)), "{v:?}");
+        // A remembered shell prefix cannot cover a network working directory.
+        let ls = vec![rule_for("shell", "ls", &fx.cwd())];
+        let v = fx.eval(AskWrites, "shell", Mutating, json!({"command": "ls", "cwd": r"\\127.0.0.1\codado-share"}), &ls);
+        assert!(asks(&v), "{v:?}");
+    }
+
+    #[test]
+    fn path_helpers() {
+        let base = if cfg!(windows) { PathBuf::from(r"C:\work\proj") } else { PathBuf::from("/work/proj") };
+        assert!(is_within(&resolve_path_as(&base, "src/x.rs", false), &base));
+        assert!(!is_within(&resolve_path_as(&base, "../proj2/x.rs", false), &base));
+        assert_eq!(resolve_path_as(&base, "a/./b/../c.txt", false), base.join("a").join("c.txt"));
+        if cfg!(windows) {
+            assert!(is_within(Path::new(r"c:\WORK\Proj\src"), Path::new(r"C:\work\proj")));
+            let spaced = resolve_path_as(Path::new(r"C:\Program Files\My App"), r"sub dir\f.txt", false);
+            assert_eq!(spaced, PathBuf::from(r"C:\Program Files\My App\sub dir\f.txt"));
+        }
+    }
+}

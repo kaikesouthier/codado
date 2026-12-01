@@ -1,0 +1,13 @@
+/target
+/target-*
+.env
+.env.*
+!.env.example
+*.db
+*.db-wal
+*.db-shm
+/bench/results/*.raw
+/snapshots/out
+.claude/settings.local.json
+
+node_modules/

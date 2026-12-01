@@ -1,0 +1,71 @@
+/**
+ * Sending from a composer (lane "ui"). The data lane's `sendComposer` waits for the composer's
+ * uploads, sends the text with the uploaded attachments and clears the chips only when the send
+ * succeeded; while the daemon is unreachable the message waits in the client's outbox and shows in
+ * the queued tab as "offline" (DESIGN.md §6.23).
+ */
+import { createSession, sendComposer } from '@/lib/api';
+import type { Delivery, Effort, ModelRef, PermissionMode, PermissionRequest, SessionId } from '@/lib/protocol/types';
+import { getUiValue, setUiValue } from '@/lib/uiState';
+import { openSession } from '../app/route';
+import { HOME_COMPOSER } from './target';
+
+export const draftKey = (composerKey: string) => `draft:${composerKey}`;
+
+/**
+ * The session's request that the composer and its keys act on: the oldest pending one (Enter in an
+ * empty composer goes to the oldest in-session card, permissionKeys `primaryTarget`). The composer
+ * and the hint row both read it, so the hints never show approval keys while Enter answers a
+ * question, or the reverse.
+ */
+export function activeRequest(perms: readonly PermissionRequest[]): PermissionRequest | null {
+  let best: PermissionRequest | null = null;
+  for (const r of perms) if (!best || r.created_at < best.created_at) best = r;
+  return best;
+}
+
+/**
+ * The question (`ask_user`) the composer answers: the session's active request when it is one,
+ * else null (an older approval comes first; its keys are the live ones until it is settled).
+ */
+export function pendingQuestion(perms: readonly PermissionRequest[]): PermissionRequest | null {
+  const r = activeRequest(perms);
+  return r?.tool === 'ask_user' ? r : null;
+}
+
+/** Send the draft of a session composer. Clears the text first (restored on failure). */
+export async function sendFromComposer(sessionId: SessionId, text: string, delivery: Delivery): Promise<void> {
+  setUiValue(draftKey(sessionId), '');
+  try {
+    await sendComposer(sessionId, text, { delivery });
+  } catch (e) {
+    const cur = getUiValue<string>(draftKey(sessionId), '');
+    setUiValue(draftKey(sessionId), cur ? `${text}\n\n${cur}` : text);
+    throw e;
+  }
+}
+
+export interface NewSessionRequest {
+  cwd: string;
+  model: ModelRef | null;
+  effort: Effort;
+  mode: PermissionMode;
+  text: string;
+}
+
+/** Home: create the session (it opens), then send the first message with the Home chips. */
+export async function startSession(req: NewSessionRequest): Promise<SessionId> {
+  const s = await createSession({ cwd: req.cwd, model: req.model ?? undefined, effort: req.effort, permissionMode: req.mode });
+  // Leave Home: `createSession` makes the session active, but a Home reached through "New session"
+  // (route 'home') would otherwise stay on screen while the turn runs out of sight.
+  openSession(s.id);
+  setUiValue(draftKey(HOME_COMPOSER), '');
+  try {
+    await sendComposer(s.id, req.text, { draftKey: HOME_COMPOSER });
+  } catch (e) {
+    // The session exists and is open: keep the text in its own composer so nothing is lost.
+    setUiValue(draftKey(s.id), req.text);
+    throw e;
+  }
+  return s.id;
+}

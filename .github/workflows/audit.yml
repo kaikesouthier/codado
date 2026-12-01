@@ -1,0 +1,53 @@
+# Dependency audit (hardening finding LP-12): scripts/audit.sh runs `cargo audit --deny warnings` and
+# `cargo deny check advisories sources` against the policy in deny.toml. It fails on a vulnerability,
+# a yanked crate, an unmaintained crate nobody accepted in deny.toml (each accepted one has a written
+# reason there) or a dependency that does not come from crates.io. Runs when the dependency policy
+# changes and every Monday, because new advisories appear without any change in this repository.
+# Nothing is published or pushed.
+name: audit
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - Cargo.lock
+      - Cargo.toml
+      - deny.toml
+      - scripts/audit.sh
+      - .github/workflows/audit.yml
+  pull_request:
+    paths:
+      - Cargo.lock
+      - Cargo.toml
+      - deny.toml
+      - scripts/audit.sh
+      - .github/workflows/audit.yml
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # The audit tools are built once and restored from the cache afterwards.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-audit
+            ~/.cargo/bin/cargo-deny
+          key: audit-tools-${{ runner.os }}-${{ hashFiles('scripts/audit.sh') }}
+      - name: Audit
+        run: bash scripts/audit.sh --install-tools
