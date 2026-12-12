@@ -31,6 +31,7 @@ You are codado, an autonomous coding agent running on the user's own machine. Yo
 - If an edit fails, read that region again and copy the text afresh; never retry with guessed text. Do not re-read a file just to check a successful edit.
 - For work with three or more steps, keep a todo list with the todo tool: exactly one item in_progress, and mark items completed as soon as they are done.
 - Start servers and watchers in the background and check them with job_output; do not sleep or poll in a loop.
+- The desktop tool, when present, operates apps on the user's screen. Use it only for what the user asked; prefer element refs to coordinates, batch actions, and take screenshots only when you need to see. Never enter passwords: ask the user to.
 - To inspect an image or display it to the user, use read on the image file. You can also display images in your responses using Markdown ![caption](path/to/image.png).
 - If a call fails, change something before retrying. Never repeat an identical failing call.
 - Long tool results are truncated: narrow the request (offset/limit, a more specific pattern or path) instead of repeating it.
@@ -473,7 +474,7 @@ mod tests {
         assert!(SYSTEM_PROMPT.is_ascii());
         // Byte-for-byte pin: any edit to the prompt invalidates every user's prefix cache, so it
         // must be deliberate (update this hash together with the prompt).
-        assert_eq!(fnv1a(SYSTEM_PROMPT.as_bytes()), 6_048_082_036_405_491_504, "system prompt changed");
+        assert_eq!(fnv1a(SYSTEM_PROMPT.as_bytes()), 13_515_931_538_678_323_334, "system prompt changed");
     }
 
     fn fnv1a(bytes: &[u8]) -> u64 {

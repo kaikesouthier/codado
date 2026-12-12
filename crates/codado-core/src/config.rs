@@ -25,6 +25,9 @@ pub struct Config {
     pub search: SearchConfig,
     /// Which workspaces the daemon may inspect with `git status` when a session starts.
     pub git: GitConfig,
+    /// The `desktop` tool (desktop control): whether sessions have it, and which apps it may not
+    /// touch. Only `enabled` can be changed by clients (`update_config`).
+    pub desktop: DesktopConfig,
 }
 
 impl Default for Config {
@@ -71,6 +74,7 @@ impl Default for Config {
             webfetch: WebfetchConfig::default(),
             search: SearchConfig::default(),
             git: GitConfig::default(),
+            desktop: DesktopConfig::default(),
         }
     }
 }
@@ -321,6 +325,21 @@ pub struct GitConfig {
     pub trusted_dirs: Vec<String>,
 }
 
+/// `[desktop]`: the desktop-control tool. Off unless `enabled`: sessions without it never see the
+/// tool (it costs prompt space, and it acts on the real desktop).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopConfig {
+    /// Give sessions the `desktop` tool (screenshots, mouse and keyboard on the user's desktop).
+    pub enabled: bool,
+    /// Apps (executable names, `notepad` or `notepad.exe`) the tool may never act on, beyond the
+    /// built-in ones (codado itself, credential prompts, password managers, and terminals).
+    pub deny_apps: Vec<String>,
+    /// Apps blocked by default (terminals) that the tool may act on after all. Cannot lift the
+    /// always-blocked ones.
+    pub allow_apps: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Limits {
@@ -435,6 +454,7 @@ pub struct ConfigView {
     pub webfetch: WebfetchConfig,
     pub search: SearchConfig,
     pub git: GitConfig,
+    pub desktop: DesktopConfig,
 }
 
 impl Default for ConfigView {
@@ -534,6 +554,7 @@ impl ConfigView {
             webfetch: config.webfetch.clone(),
             search: SearchConfig { searxng_url: strip_url_credentials(&config.search.searxng_url), ..config.search.clone() },
             git: config.git.clone(),
+            desktop: config.desktop.clone(),
         }
     }
 }

@@ -135,8 +135,17 @@ fn parse_model(kind: ProfileKind, m: &Value) -> Option<DiscoveredModel> {
     let flag = |v: Option<&Value>| v.and_then(Value::as_bool);
     let input_mods = arch.and_then(|a| a.get("input_modalities")).or_else(|| m.get("input_modalities"));
     let output_mods = arch.and_then(|a| a.get("output_modalities")).or_else(|| m.get("output_modalities"));
-    let params: Option<Vec<&str>> =
-        m.get("supported_parameters").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect());
+    // Modalities are names (`["text", "image"]`) or, in the model-spec lists some gateways serve
+    // (OpenScale, `schema_version` 2.x), objects with a `type` that carry that modality's limits,
+    // parameters and prices.
+    let text_in = modality(input_mods, "text");
+    let text_out = modality(output_mods, "text");
+    let spec_params = text_out.and_then(|t| t.get("supported_parameters")).and_then(Value::as_object);
+    let params: Option<Vec<&str>> = m
+        .get("supported_parameters")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .or_else(|| spec_params.map(|p| p.keys().map(String::as_str).collect()));
 
     let mut d = DiscoveredModel {
         id: id.to_owned(),
@@ -146,18 +155,21 @@ fn parse_model(kind: ProfileKind, m: &Value) -> Option<DiscoveredModel> {
             .or_else(|| positive(top.and_then(|t| t.get("context_length"))))
             .or_else(|| positive(m.get("max_context_length")))
             .or_else(|| positive(m.get("max_model_len")))
-            .or_else(|| positive(meta.and_then(|x| x.get("context_length")))),
+            .or_else(|| positive(meta.and_then(|x| x.get("context_length"))))
+            .or_else(|| positive(text_in.and_then(|t| t.pointer("/supported_inputs/max_context_length/value")))),
         max_output_tokens: positive(m.get("max_output_tokens"))
             .or_else(|| positive(top.and_then(|t| t.get("max_completion_tokens"))))
             .or_else(|| positive(m.get("max_completion_tokens")))
-            .or_else(|| positive(meta.and_then(|x| x.get("max_tokens")))),
+            .or_else(|| positive(meta.and_then(|x| x.get("max_tokens"))))
+            .or_else(|| positive(text_out.and_then(|t| t.pointer("/max_length/value")))),
         supports_images: input_mods
             .and_then(Value::as_array)
-            .map(|a| a.iter().any(|x| x == "image"))
+            .map(|a| a.iter().any(|x| modality_type(x) == Some("image")))
             .or_else(|| flag(caps.and_then(|c| c.get("vision"))))
             .or_else(|| flag(m.get("supports_image_in")))
             .or_else(|| (!tags.is_empty()).then(|| tags.contains(&"vision"))),
-        text_output: output_mods.and_then(Value::as_array).is_none_or(|a| a.iter().any(|x| x == "text")) && chat_model(id, m, caps),
+        text_output: output_mods.and_then(Value::as_array).is_none_or(|a| a.iter().any(|x| modality_type(x) == Some("text")))
+            && chat_model(id, m, caps),
         expiration_date: m.get("expiration_date").and_then(Value::as_str).map(str::to_owned),
         is_router: id.starts_with("openrouter/"),
         ..DiscoveredModel::default()
@@ -226,7 +238,60 @@ fn parse_model(kind: ProfileKind, m: &Value) -> Option<DiscoveredModel> {
             _ => {}
         }
     }
+
+    // Model-spec lists: `reasoning_effort` is an enum of the exact values the model takes. Only
+    // the values codado sends as they are (`request::effort_str`) become levels, so every level
+    // offered is one the model accepts (`medium` or `xhigh` alone would be sent as something else).
+    if d.effort_levels.is_none()
+        && let Some(values) = spec_params.and_then(|p| p.get("reasoning_effort")).and_then(|r| r.get("values")).and_then(Value::as_array)
+    {
+        let mut out: Vec<Effort> = values
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(|v| match v {
+                "none" => Some(Effort::Off),
+                "low" => Some(Effort::Low),
+                "high" => Some(Effort::High),
+                "max" => Some(Effort::Max),
+                _ => None,
+            })
+            .collect();
+        out.sort_by_key(|e| effort_rank(*e));
+        out.dedup();
+        if out.iter().any(|e| *e != Effort::Off) {
+            d.supports_reasoning = Some(true);
+            d.effort_levels = Some(out);
+        }
+    }
+    // Model-spec prices: per token, on the modality they apply to.
+    if d.pricing.is_none() && !d.is_router {
+        let price = |entry: Option<&Value>, ty: &str| {
+            entry
+                .and_then(|e| e.get("pricing"))
+                .and_then(Value::as_array)?
+                .iter()
+                .find(|p| p.get("type").and_then(Value::as_str) == Some(ty) && p.get("unit").and_then(Value::as_str).is_none_or(|u| u == "token"))
+                .and_then(|p| per_mtok(p.get("cost_usd")))
+        };
+        if let (Some(i), Some(o)) = (price(text_in, "prompt"), price(text_out, "completion"))
+            && i >= 0.0
+            && o >= 0.0
+        {
+            let hit = price(text_in, "cached_prompt").filter(|h| *h >= 0.0).unwrap_or(i);
+            d.pricing = Some(Pricing { input_per_mtok: i, cache_hit_per_mtok: hit, output_per_mtok: o });
+        }
+    }
     Some(d)
+}
+
+/// A modality entry's name: the string itself, or an object's `type`.
+fn modality_type(v: &Value) -> Option<&str> {
+    v.as_str().or_else(|| v.get("type").and_then(Value::as_str))
+}
+
+/// The object entry for modality `ty` in a model-spec modality list.
+fn modality<'a>(list: Option<&'a Value>, ty: &str) -> Option<&'a Value> {
+    list?.as_array()?.iter().find(|x| x.is_object() && modality_type(x) == Some(ty))
 }
 
 /// Whether a listed model can chat: not when the service says so (`type` embedding/image/audio/
@@ -734,7 +799,40 @@ mod tests {
 
     const OPENROUTER: &str = include_str!("../tests/fixtures/openrouter_models.json");
     const DEEPSEEK: &str = include_str!("../tests/fixtures/deepseek_models.json");
+    /// Three entries of OpenScale's `GET /v1/models` (2026-12-11), a model-spec list
+    /// (`schema_version` 2.4) whose modalities are objects carrying limits, parameters and prices.
+    const OPENSCALE: &str = include_str!("../tests/fixtures/openscale_models.json");
     const TODAY: &str = "2026-10-18";
+
+    #[test]
+    fn model_spec_lists_with_modality_objects_are_understood() {
+        let all = parse_models_response(ProfileKind::OpenaiCompat, OPENSCALE).unwrap();
+        let ds = all.iter().find(|d| d.id == "deepseek/deepseek-v4.1-flash").unwrap();
+        assert!(ds.text_output && usable(ds, TODAY), "a text model, so usable");
+        assert_eq!(ds.supports_images, Some(true));
+        assert_eq!(ds.context_window, Some(1_048_568));
+        assert_eq!(ds.max_output_tokens, Some(384_000));
+        assert_eq!(ds.supports_tools, Some(true));
+        assert_eq!(ds.supports_reasoning, Some(true));
+        assert_eq!(ds.effort_levels.as_deref(), Some(&[Effort::Off, Effort::Low, Effort::High, Effort::Max][..]));
+        let p = ds.pricing.expect("prices from the modality objects");
+        assert!(
+            (p.input_per_mtok - 0.06).abs() < 1e-9 && (p.cache_hit_per_mtok - 0.003).abs() < 1e-9 && (p.output_per_mtok - 0.24).abs() < 1e-9,
+            "{p:?}"
+        );
+        // Only the values sent as they are become levels: `medium` and `xhigh` are left out.
+        let qwen = all.iter().find(|d| d.id == "qwen/qwen3.8-27b").unwrap();
+        assert_eq!(qwen.effort_levels.as_deref(), Some(&[Effort::Off, Effort::Low][..]));
+        let text_only = all.iter().find(|d| d.id == "z-ai/glm-5.3-abliterated").unwrap();
+        assert_eq!(text_only.supports_images, Some(false));
+        assert!(text_only.text_output);
+        // What used to leave nothing ("no discovered model passed model_filter [] and curation").
+        for curate in [true, false] {
+            let opts = CatalogOptions { provider_id: "openscale", kind: ProfileKind::OpenaiCompat, filter: &[], curate, overrides: &[], today: TODAY };
+            let (models, _) = build_catalog(all.clone(), &opts);
+            assert!(models.iter().any(|m| m.source == "discovered" && m.id == "deepseek/deepseek-v4.1-flash"), "curate={curate}: {models:?}");
+        }
+    }
 
     fn or_opts<'a>(filter: &'a [String], curate: bool, overrides: &'a [ModelInfo]) -> CatalogOptions<'a> {
         CatalogOptions {

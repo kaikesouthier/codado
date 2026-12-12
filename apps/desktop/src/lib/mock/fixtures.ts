@@ -283,6 +283,7 @@ export function mockConfig(models: ModelInfo[]): ConfigView {
     webfetch: { enabled: true, allow_private_hosts: [], use_system_proxy: false },
     search: { mode: 'all', order: ['serper', 'deepseek', 'brave', 'tavily', 'exa', 'searxng'], disabled: ['duckduckgo'], max_results: 8, cache_minutes: 15, searxng_url: '' },
     git: { trusted_dirs: [] },
+    desktop: { enabled: false, deny_apps: [], allow_apps: [] },
   };
 }
 

@@ -1557,7 +1557,13 @@ impl Turn {
             Err(_) if cancel_seen => (ToolState::Aborted, ToolOutput::error(converter::ABORTED_RESULT)),
             Err(e) => (ToolState::Error, ToolOutput::error(format!("Error: the {} tool crashed: {e}", call.name))),
         };
+        // The user pressed the desktop tool's stop hotkey: the turn ends as if they had pressed Stop.
+        let stop_turn = call_name_is(&call.name, codado_tools::desktop::NAME) && output.metadata.get("stop_turn") == Some(&Value::Bool(true));
         self.finish_call(mi, index, state, output);
+        if stop_turn {
+            self.ctl.stop(StopReason::Abort);
+            return CallResult::Aborted;
+        }
         if state == ToolState::Aborted { CallResult::Aborted } else { CallResult::Done }
     }
 
@@ -1725,6 +1731,10 @@ pub(crate) fn decide(
 /// The registered tool a call names: the aliases models use for some tools (`search` for
 /// `web_search`...) resolve to that tool. Permission rules use the same names (see
 /// `permissions::family`).
+fn call_name_is(called: &str, tool: &str) -> bool {
+    canonical_tool_name(called) == tool
+}
+
 pub(crate) fn canonical_tool_name(name: &str) -> &str {
     match name {
         "search" | "websearch" | "google_search" => "web_search",
@@ -1735,6 +1745,7 @@ pub(crate) fn canonical_tool_name(name: &str) -> &str {
         "send_agent" | "message_agent" | "agent_message" => "agent_send",
         "wait_agent" | "wait_agents" | "agents_wait" => "agent_wait",
         "stop_agent" | "kill_agent" | "agent_kill" => "agent_stop",
+        "computer" | "computer_use" | "screen" => "desktop",
         other => other,
     }
 }

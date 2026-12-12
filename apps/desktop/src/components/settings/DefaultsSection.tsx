@@ -2,7 +2,7 @@ import { ChevronsUpDown } from 'lucide-react';
 import { updateConfig, useConfig, useFeature, useModel, useModels } from '@/lib/api';
 import { modelLabel, splitModelRef } from '@/lib/format';
 import { PERMISSION_MODES, type Effort, type PermissionMode } from '@/lib/protocol/types';
-import { Kbd, ProviderTile, RadioCard, Tag } from '../common';
+import { Kbd, ProviderTile, RadioCard, Switch, Tag } from '../common';
 import { openModelPicker } from '../app/route';
 import { EffortSegment } from '../composer/EffortSegment';
 import { MODE_MEANING, MODE_TITLE } from '../header/ModePill';
@@ -13,6 +13,7 @@ import { SetRow, SettingsCard, Unsupported, saveSetting } from './SettingsCard';
  * default model (opens the model picker; Enter sets the default) and reasoning effort (only the
  * model's levels). Card Permissions: the default permission mode as four radio cards, and a
  * footnote on "Always allow" rules (they belong to one session; the inspector lists them).
+ * Card Desktop control: the switch that gives sessions the `desktop` tool (off by default).
  * Changing a default never touches a running session.
  */
 export function DefaultsSection() {
@@ -20,6 +21,7 @@ export function DefaultsSection() {
     <>
       <ModelCard />
       <PermissionsCard />
+      <DesktopCard />
     </>
   );
 }
@@ -96,6 +98,31 @@ export function PermissionsCard() {
         </p>
       </SetRow>
       {!canWrite ? <Unsupported>This daemon can't change its configuration from the app yet; the default mode comes from config.toml.</Unsupported> : null}
+    </SettingsCard>
+  );
+}
+
+/**
+ * `[desktop] enabled`: sessions get the `desktop` tool (screenshots, mouse and keyboard). Which
+ * apps are off-limits stays in config.toml (`deny_apps`, `allow_apps`).
+ */
+export function DesktopCard() {
+  const config = useConfig();
+  const canWrite = useFeature('update_config') !== false && !!config;
+  return (
+    <SettingsCard id="defaults-desktop" title="Desktop control" description="Let models see and operate the apps on your screen.">
+      <SetRow
+        row="desktop-control"
+        label="Desktop control"
+        help="Screenshots, mouse and keyboard on this computer. Asks before each new app unless the session is in Auto, never runs read-only, and never touches terminals, password managers, sign-in prompts or codado. Ctrl+Alt+Esc stops it."
+      >
+        <Switch
+          label="Desktop control"
+          checked={config?.desktop?.enabled ?? false}
+          disabled={!canWrite}
+          onChange={(v) => void saveSetting('desktop control', () => updateConfig({ desktop: { enabled: v } }))}
+        />
+      </SetRow>
     </SettingsCard>
   );
 }

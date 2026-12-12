@@ -826,6 +826,8 @@ impl Actor {
                 // At once, not when it enters the history: a queued message is the user acting now.
                 if msg.origin == MessageOrigin::User {
                     g.session.last_user_at = Some(msg.created_at);
+                    // After a stop by the desktop tool's hotkey, the user writing is the go-ahead.
+                    codado_tools::desktop::resume();
                 }
                 let note = session::is_daemon_note(&msg.origin);
                 let user_steer = delivery == Delivery::Steer && msg.origin == MessageOrigin::User;

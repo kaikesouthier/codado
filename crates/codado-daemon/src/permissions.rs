@@ -282,6 +282,12 @@ pub(crate) fn is_codado_data_guard(verdict: &Verdict) -> bool {
 }
 
 fn evaluate_mutating(c: &Check<'_>, paths: &[PathBuf]) -> Verdict {
+    // `desktop` asks per app (`app:<name>`), or for the whole screen (`screen`), and remembers
+    // through the ordinary rules; a call that only lists the apps with windows (names only)
+    // needs no grant.
+    if family(c.tool) == codado_tools::desktop::NAME && codado_tools::desktop::only_lists_apps(c.input) {
+        return Verdict::Allow;
+    }
     let edit = is_edit_tool(c.tool);
     if edit && let Some((p, why)) = paths.iter().find_map(|p| c.policy.write_protection(p).map(|w| (p, w))) {
         // Only a rule naming exactly this path can allow it; the prompt offers allow-once only.
@@ -907,6 +913,35 @@ mod tests {
         let ls = vec![rule_for("shell", "ls", &fx.cwd())];
         let v = fx.eval(AskWrites, "shell", Mutating, json!({"command": "ls", "cwd": r"\\127.0.0.1\codado-share"}), &ls);
         assert!(asks(&v), "{v:?}");
+    }
+
+    #[test]
+    fn desktop_asks_per_app_in_the_ask_modes_and_never_runs_read_only() {
+        let fx = Fx::new();
+        let cwd = fx.cwd();
+        // App names no window on this machine is likely to carry, so `normalize` keeps them.
+        let app = |name: &str| json!({"app": name, "actions": [{"action": "click", "at": [10, 10]}]});
+        let a = "codadotestappone";
+        for mode in [AskWrites, AcceptEdits] {
+            let v = fx.eval(mode, "desktop", Mutating, app(a), &[]);
+            assert!(matches!(v, Verdict::Ask(_)), "{mode:?}: {v:?}");
+        }
+        let v = fx.eval(Plan, "desktop", Mutating, app(a), &[]);
+        assert!(matches!(v, Verdict::Deny(_)), "{v:?}");
+        assert!(matches!(fx.eval(Auto, "desktop", Mutating, app(a), &[]), Verdict::Allow));
+        // "Allow always" remembers the app, and only that app: not another, not the whole screen.
+        let granted = vec![rule_for("desktop", &format!("app:{a}"), &cwd)];
+        assert!(matches!(fx.eval(AskWrites, "desktop", Mutating, app(a), &granted), Verdict::Allow));
+        assert!(asks(&fx.eval(AskWrites, "desktop", Mutating, app("codadotestapptwo"), &granted)));
+        let screen = json!({"actions": [{"action": "click", "at": [10, 10]}]});
+        assert!(asks(&fx.eval(AskWrites, "desktop", Mutating, screen.clone(), &granted)));
+        let whole = vec![rule_for("desktop", "screen", &cwd)];
+        assert!(matches!(fx.eval(AskWrites, "desktop", Mutating, screen, &whole), Verdict::Allow));
+        assert!(asks(&fx.eval(AskWrites, "desktop", Mutating, app(a), &whole)), "a screen grant is not an app grant");
+        // Listing the apps (names only) needs no grant, except that read-only mode refuses the tool.
+        let list = json!({"actions": [{"action": "apps"}]});
+        assert!(matches!(fx.eval(AskWrites, "desktop", Mutating, list.clone(), &[]), Verdict::Allow));
+        assert!(matches!(fx.eval(Plan, "desktop", Mutating, list, &[]), Verdict::Deny(_)));
     }
 
     #[test]

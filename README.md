@@ -82,6 +82,21 @@ running. Open the app or the terminal again and it is all there, live.
       approve, protected files that always ask, and <b>Steer now</b> to cut in on a long command.
     </td>
   </tr>
+  <tr>
+    <td valign="top">
+      <img src="docs/art/icons/desktop.svg" width="28" alt=""><br>
+      <b>Hands on your desktop, when you want them.</b> Turn on desktop control and a vision model
+      can see and operate your apps: batches of clicks, keys and typing in one call, controls picked
+      from the accessibility tree instead of guessed pixels, one screenshot at the end. It asks per
+      app, never types into a password field, and stops the moment you touch the mouse.
+    </td>
+    <td valign="top">
+      <img src="docs/art/icons/models.svg" width="28" alt=""><br>
+      <b>Any model, any gateway.</b> DeepSeek, GLM and OpenRouter built in; OpenAI, Gemini, Groq,
+      Mistral and more a preset away; Ollama or any local server; and gateways that describe their
+      models in detail, with limits and prices read from their own lists.
+    </td>
+  </tr>
 </table>
 
 ## Search the whole web
@@ -309,7 +324,7 @@ providers `deepseek`, `glm` and `openrouter`, model `deepseek/deepseek-flash`, p
 |---|---|
 | `codado-core` | shared types: sessions, messages and parts, the protocol, the config schema |
 | `codado-provider` | the streaming client: SSE parsing, provider profiles, retries, model catalog, prices |
-| `codado-tools` | the 23 tools, path safety, output caps, background jobs, web search |
+| `codado-tools` | the 24 tools, path safety, output caps, background jobs, web search, desktop control |
 | `codado-store` | SQLite on a single writer thread, content-addressed blobs, full-text search |
 | `codado-daemon` | the session actors, agent loop, permissions, compaction, agents, WebSocket server |
 | `codado-client` | the WebSocket client the CLI and TUI use |
@@ -317,10 +332,11 @@ providers `deepseek`, `glm` and `openrouter`, model `deepseek/deepseek-flash`, p
 | `codado` | the `codado` binary: TUI, headless runs, daemon control |
 
 `apps/desktop` is the Electron app: the main process holds the daemon connection, the sandboxed
-page renders it. The 23 tools: files (`read`, `write`, `edit`, `file_outline`, `find_symbol`,
+page renders it. The 24 tools: files (`read`, `write`, `edit`, `file_outline`, `find_symbol`,
 `grep`, `glob`, `list`), execution (`shell`, `job_output`, `job_kill`, `git`), the web
-(`web_search`, `webfetch`), planning (`todo`, `ask_user`) and agents (`task`, `agent_read`,
-`agent_send`, `agent_wait`, `agent_stop`, `agent_manage`, `agent_delete`). More in
+(`web_search`, `webfetch`), planning (`todo`, `ask_user`), agents (`task`, `agent_read`,
+`agent_send`, `agent_wait`, `agent_stop`, `agent_manage`, `agent_delete`) and, when you turn it
+on, desktop control (`desktop`: screenshots, mouse and keyboard on your own apps). More in
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [AGENTS.md](AGENTS.md).
 
 ## Security model

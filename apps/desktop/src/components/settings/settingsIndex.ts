@@ -54,6 +54,7 @@ export const SETTINGS_ROWS: readonly SettingsRowEntry[] = [
   { section: 'defaults', row: 'default-model', label: 'Model', help: 'Used by New session and codado run', keywords: 'default model new session' },
   { section: 'defaults', row: 'default-effort', label: 'Reasoning effort', help: 'Only the levels this model has', keywords: 'thinking effort default' },
   { section: 'defaults', row: 'permission-mode', label: 'Permission mode', help: 'What new sessions may do without asking you first', keywords: 'permissions auto accept edits ask before writes read-only risky allow rules' },
+  { section: 'defaults', row: 'desktop-control', label: 'Desktop control', help: 'Let models see and operate the apps on your screen', keywords: 'computer use desktop screen screenshots mouse keyboard apps control automation' },
   { section: 'daemon', row: 'status', label: 'Status', help: 'Whether the daemon is connected, its process and address', keywords: 'daemon pid uptime port address connected' },
   { section: 'daemon', row: 'restart', label: 'Restart daemon', help: 'Restart it, or switch it to a newer codado that is installed', keywords: 'restart upgrade update hand-off handoff version newer' },
   { section: 'daemon', row: 'resume', label: 'Resume interrupted turns', help: 'After a restart or a crash, running turns continue on their own', keywords: 'resume on start interrupted crash continue' },

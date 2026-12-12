@@ -215,7 +215,12 @@ export function useServerEvents(cb: (ev: Event) => void): void {
 
 /** All sessions, most recently updated first. */
 export function useSessions(): readonly Session[] {
-  return useStoreValue(['sessions'], () => [...store.sessions.values()].map((e) => e.meta).filter((m) => !isHiddenSession(m)).sort((a, b) => b.updated_at - a.updated_at));
+  return useStoreValue(['sessions'], () => [...store.sessions.values()].map((e) => e.meta).filter((m) => listed(m)).sort((a, b) => b.updated_at - a.updated_at));
+}
+
+/** Whether a session appears in lists: not a hidden helper, and not one the user is deleting. */
+function listed(m: Session): boolean {
+  return !isHiddenSession(m) && !store.isDeleting(m.id);
 }
 
 export interface SessionRowModel {
@@ -294,7 +299,7 @@ function buildRows(now: number): SessionRowModel[] {
   const byId = new Map<SessionId, SessionRowModel>();
   const rows: SessionRowModel[] = [];
   for (const e of store.sessions.values()) {
-    if (isHiddenSession(e.meta)) continue;
+    if (!listed(e.meta)) continue;
     const sid = e.meta.id;
     const isUnread = unread.has(sid);
     const glyph = sessionGlyph(e, isUnread, now);
@@ -331,7 +336,7 @@ function buildRows(now: number): SessionRowModel[] {
  */
 function useRowsClock(): number {
   const anyRunning = useStoreValue(['sessions'], () => {
-    for (const e of store.sessions.values()) if (e.meta.status === 'running' && !isHiddenSession(e.meta)) return true;
+    for (const e of store.sessions.values()) if (e.meta.status === 'running' && listed(e.meta)) return true;
     return false;
   });
   return useNow(anyRunning ? 1_000 : 15_000);
@@ -701,7 +706,7 @@ export function usePendingPermissions(scope: SessionId | 'all'): readonly Permis
     () => {
       if (scope !== 'all') return store.sessions.get(scope)?.permissions ?? EMPTY_PERMS;
       const all: PermissionRequest[] = [];
-      for (const e of store.sessions.values()) all.push(...e.permissions);
+      for (const e of store.sessions.values()) if (!store.isDeleting(e.meta.id)) all.push(...e.permissions);
       return all.length ? all.sort((a, b) => a.created_at - b.created_at) : EMPTY_PERMS;
     },
     [scope],
@@ -1409,8 +1414,36 @@ export async function archiveSession(sid: SessionId, archived: boolean): Promise
   await client.call({ type: 'archive_session', session_id: sid, archived });
 }
 
+/**
+ * Delete a session and its agents. They leave every list at once; the daemon's `session_deleted`
+ * removes each for good (the agents' follow the parent's), and a failed delete brings them back.
+ */
 export async function deleteSession(sid: SessionId): Promise<void> {
-  await client.call({ type: 'delete_session', session_id: sid }, laneOptions(sid));
+  const ids = [sid, ...agentTreeOf(sid)];
+  store.markDeleting(ids, true);
+  try {
+    await client.call({ type: 'delete_session', session_id: sid }, laneOptions(sid));
+  } catch (e) {
+    store.markDeleting(ids, false);
+    throw e;
+  }
+}
+
+/** Every agent below `sid` (agents of agents included). */
+function agentTreeOf(sid: SessionId): SessionId[] {
+  const children = new Map<SessionId, SessionId[]>();
+  for (const e of store.sessions.values()) {
+    const parent = e.meta.parent_id;
+    if (parent && parent !== e.meta.id && isAgentSession(e.meta)) children.set(parent, [...(children.get(parent) ?? []), e.meta.id]);
+  }
+  const out: SessionId[] = [];
+  const todo = [...(children.get(sid) ?? [])];
+  for (let i = 0; i < todo.length && i < 10_000; i++) {
+    const id = todo[i]!;
+    out.push(id);
+    todo.push(...(children.get(id) ?? []));
+  }
+  return out;
 }
 
 /** Change model (and optionally effort) for the next turn. */
@@ -1767,7 +1800,7 @@ export function useFileSearch(query: string | null, where: FileSearchWhere): Fil
 }
 
 const localCorpus = {
-  sessions: () => [...store.sessions.values()].map((e) => e.meta).filter((m) => !isHiddenSession(m)),
+  sessions: () => [...store.sessions.values()].map((e) => e.meta).filter((m) => listed(m)),
   messages: (sid: SessionId) => getMessages(sid),
 };
 

@@ -482,6 +482,16 @@ export interface SearchConfig {
   searxng_url: string;
 }
 
+/** `[desktop]`: the `desktop` tool (screenshots, mouse and keyboard on the user's own screen). */
+export interface DesktopConfig {
+  /** Off by default; the only field clients may change. */
+  enabled: boolean;
+  /** Apps (executable names) never controlled, besides the built-in ones. */
+  deny_apps: string[];
+  /** Apps lifted from the default blocks (terminals); codado itself and credential prompts stay blocked. */
+  allow_apps: string[];
+}
+
 export interface GitConfig {
   /** Folders whose repositories the daemon may run `git status` in (`WorkspaceInfo.dirty_known`). */
   trusted_dirs: string[];
@@ -523,12 +533,13 @@ export interface ConfigView {
   webfetch?: WebfetchConfig;
   search?: SearchConfig;
   git?: GitConfig;
+  desktop?: DesktopConfig;
 }
 
 /**
  * JSON merge-patch accepted by `update_config`. Field allowlist (anything else → `forbidden_field`):
  * `ui.*`, `default_model`, `default_effort`, `permission_mode`, `resume_on_start`,
- * `providers.<id>.{model_filter, curate_models, discover_models}`, `search.*`.
+ * `providers.<id>.{model_filter, curate_models, discover_models}`, `search.*`, `desktop.enabled`.
  */
 export interface ConfigPatch {
   /** `null` (on any field) resets it to its default (merge-patch). Must name a configured provider. */
@@ -539,6 +550,7 @@ export interface ConfigPatch {
   ui?: { [K in keyof UiConfig]?: UiConfig[K] | null } | null;
   providers?: Record<string, { model_filter?: string[] | null; curate_models?: boolean | null; discover_models?: boolean | null }>;
   search?: { [K in keyof SearchConfig]?: SearchConfig[K] | null };
+  desktop?: { enabled?: boolean | null };
 }
 
 // ---------------------------------------------------------------------------------------------

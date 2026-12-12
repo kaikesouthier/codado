@@ -21,10 +21,17 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
-/// Messages, with their parts and search entries, deleted per round. Measured with 10 000
-/// messages: a round of 100 keeps another session's write waiting well under 200 ms, search's
-/// `secure-delete` being the costly part; `secure_delete` zeroes what each round frees.
-pub(crate) const ROUND_MESSAGES: i64 = 100;
+/// Messages, with their parts and search entries, deleted by the first round. Search's
+/// `secure-delete` is the costly part, and `secure_delete` zeroes what each round frees, so a round
+/// costs what its messages weigh: 100 small ones take well under 200 ms, but 100 of an agent's
+/// (tool output of tens of kilobytes) held the writer, and every running session's writes, for over
+/// half a second. The size adapts to [`ROUND_TARGET`] from here: see [`PurgeQueue::took`].
+pub(crate) const ROUND_MESSAGES: i64 = 25;
+/// How long a round should hold the writer: running sessions' writes wait for it.
+const ROUND_TARGET: Duration = Duration::from_millis(40);
+/// The bounds of the adapted round size.
+const ROUND_MIN: i64 = 5;
+const ROUND_MAX: i64 = 400;
 /// What one round adds to the WAL, roughly, for the background checkpointer's accounting.
 pub(crate) const ROUND_WAL_ESTIMATE: u64 = 1 << 20;
 /// Under constant load a round still runs once the previous one is this old.
@@ -46,6 +53,8 @@ pub(crate) struct PurgeQueue {
     waiters: Vec<oneshot::Sender<WriteResult>>,
     last_round: Option<Instant>,
     retry_at: Option<Instant>,
+    /// Messages per round, adapted to how long rounds take (None: [`ROUND_MESSAGES`]).
+    limit: Option<i64>,
 }
 
 /// What one round did.
@@ -85,6 +94,19 @@ impl PurgeQueue {
     /// Whether a round may run now: there is work, and no failed round asked to wait.
     pub(crate) fn ready(&self, now: Instant) -> bool {
         self.has_work() && self.retry_at.is_none_or(|at| now >= at)
+    }
+
+    /// Messages the next round deletes.
+    pub(crate) fn limit(&self) -> i64 {
+        self.limit.unwrap_or(ROUND_MESSAGES)
+    }
+
+    /// A round that deleted messages took `elapsed`: the next one is sized so it takes about
+    /// [`ROUND_TARGET`] at the same cost per message, growing at most twofold per round.
+    pub(crate) fn took(&mut self, elapsed: Duration) {
+        let n = self.limit();
+        let fit = (n as f64 * ROUND_TARGET.as_secs_f64() / elapsed.as_secs_f64().max(1e-4)) as i64;
+        self.limit = Some(fit.min(n.saturating_mul(2)).clamp(ROUND_MIN, ROUND_MAX));
     }
 
     /// Whether a round is overdue while callers' writes keep the writer busy.
@@ -190,6 +212,28 @@ pub(crate) fn round(conn: &Connection, queue: &mut PurgeQueue, blobs_dir: &Path,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rounds_are_sized_to_take_about_the_target() {
+        let mut q = PurgeQueue::default();
+        assert_eq!(q.limit(), ROUND_MESSAGES);
+        // A round four times too long: the next one deletes a quarter as many messages.
+        q.took(ROUND_TARGET * 4);
+        assert_eq!(q.limit(), ROUND_MESSAGES / 4);
+        // Very heavy messages: never below the minimum.
+        q.took(Duration::from_secs(10));
+        assert_eq!(q.limit(), ROUND_MIN);
+        // Quick rounds grow at most twofold each, up to the maximum.
+        q.took(Duration::from_micros(1));
+        assert_eq!(q.limit(), ROUND_MIN * 2);
+        for _ in 0..20 {
+            q.took(Duration::from_micros(1));
+        }
+        assert_eq!(q.limit(), ROUND_MAX);
+        // A round on target keeps its size.
+        q.took(ROUND_TARGET);
+        assert_eq!(q.limit(), ROUND_MAX);
+    }
 
     fn db() -> Connection {
         let mut conn = Connection::open_in_memory().unwrap();

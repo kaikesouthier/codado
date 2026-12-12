@@ -13,6 +13,7 @@ import { useElementWidth, useStickOnCommit, useTranscript } from '../context';
 import { CopyButton } from '../CopyButton';
 import { AgentLinks } from './AgentLinks';
 import { stripAnsi } from './ansi';
+import { DesktopShots } from './DesktopShots';
 import { DiffView, type DiffLayout } from './DiffView';
 import { Diffstat } from './Diffstat';
 import { TerminalOutput } from './TerminalOutput';
@@ -58,6 +59,8 @@ function defaultOpen(part: ToolCallPart, latest: boolean, turnOpen: boolean): bo
     if (exit != null && exit !== 0) return true;
     return part.state === 'completed' && latest && turnOpen;
   }
+  // The latest desktop call of a running turn shows what it saw.
+  if (part.name === 'desktop') return part.state === 'completed' && latest && turnOpen;
   if (part.name === 'edit' || part.name === 'write') {
     const s = diffStatOf(part);
     // Tiny edits (≤ 2 lines) stay one line; the reference shows +2 collapsed, +13 −4 open.
@@ -257,7 +260,7 @@ export const ToolCard = memo(function ToolCard({ part, uiKey, cwd, latest = fals
             <>
               {stat && (stat.added || stat.removed) ? <Diffstat added={stat.added} removed={stat.removed} /> : null}
               {md.created ? <Tag tone="outline">new file</Tag> : null}
-              {agentTool && toolMeta(part) ? <span className="tnum">{toolMeta(part)}</span> : null}
+              {(agentTool || part.name === 'desktop') && toolMeta(part) ? <span className="tnum">{toolMeta(part)}</span> : null}
               {dur != null && (dur >= 1000 || isShell) ? <span className="tnum">{formatDuration(dur)}</span> : null}
               {exit != null ? <span className={cx('tx-exit', exit === 0 ? 'is-ok' : 'is-bad')}>exit {exit}</span> : null}
               {part.state === 'error' && exit == null ? <span className="text-danger">failed</span> : null}
@@ -310,6 +313,11 @@ export const ToolCard = memo(function ToolCard({ part, uiKey, cwd, latest = fals
               error={part.state === 'error'}
               footer={live ? null : <TaskFooter part={part} />}
             />
+          ) : part.name === 'desktop' ? (
+            <>
+              <DesktopShots part={part} />
+              <CardTextOutput text={part.output?.content ?? ''} live={live} error={part.state === 'error'} />
+            </>
           ) : sent ? (
             <CardTextOutput text={sent} live={false} error={false} footer={part.output?.content ? <AgentSendFooter text={part.output.content} error={part.state === 'error'} /> : null} />
           ) : (

@@ -119,10 +119,14 @@ impl ToolProfile {
 /// The tool sets a session can have.
 pub(crate) struct Profiles {
     /// Every tool: top-level sessions, and `general` agents that may start agents of their own.
+    /// Without `desktop`, which is opt-in (`[desktop] enabled`): see `full_desktop`.
     pub full: Arc<ToolProfile>,
     /// Every tool but `task`: `general` agents at `limits.max_agent_depth` — they manage and message
     /// teammates in their group but cannot spawn new ones.
     pub leaf: Arc<ToolProfile>,
+    /// `full` and `leaf` with the `desktop` tool, while the user has it turned on.
+    pub full_desktop: Arc<ToolProfile>,
+    pub leaf_desktop: Arc<ToolProfile>,
     /// Read-only tools only (and `ask_user`), no agent tools: `explore` agents.
     pub explore: Arc<ToolProfile>,
     /// A few read-only tools and its own system prompt: prompt helpers.
@@ -138,10 +142,17 @@ const SPAWN_TOOL: &str = "task";
 
 impl Profiles {
     pub fn new(tools: &ToolRegistry) -> Self {
+        // `desktop` is in the sets only while the user has it turned on (`for_session`).
+        let with_desktop = tools;
+        let mut without = tools.clone();
+        without.remove(codado_tools::desktop::NAME);
+        let tools = &without;
         // A message-only agent (at max depth) keeps the agent tools except `task`: it can read,
         // message, wait on and stop teammates in its group, just not spawn new ones.
         let mut leaf = tools.clone();
         leaf.remove(SPAWN_TOOL);
+        let mut leaf_desktop = with_desktop.clone();
+        leaf_desktop.remove(SPAWN_TOOL);
         // `explore` agents stay isolated: no agent tools at all, and no mutating tools.
         let mut explore = tools.clone();
         for name in AGENT_TOOL_NAMES {
@@ -164,14 +175,17 @@ impl Profiles {
         Self {
             full: ToolProfile::new(tools.clone()),
             leaf: ToolProfile::new(leaf),
+            full_desktop: ToolProfile::new(with_desktop.clone()),
+            leaf_desktop: ToolProfile::new(leaf_desktop),
             explore: ToolProfile::new(explore),
             helper: ToolProfile::build(helper, crate::prompt_helper::SYSTEM, Some(crate::prompt_helper::MAX_STEPS), true),
         }
     }
 
     /// The profile of `session`. A `meta.agent` this build cannot read gets the most restrictive
-    /// one: whatever wrote it meant the session to be an agent.
-    pub fn for_session(&self, session: &Session, max_depth: u32) -> Arc<ToolProfile> {
+    /// one: whatever wrote it meant the session to be an agent. `desktop`: the user turned the
+    /// `desktop` tool on (`explore` agents and prompt helpers never get it).
+    pub fn for_session(&self, session: &Session, max_depth: u32, desktop: bool) -> Arc<ToolProfile> {
         if crate::prompt_helper::is_helper(session) {
             return self.helper.clone();
         }
@@ -182,7 +196,12 @@ impl Profiles {
                 _ => return self.explore.clone(),
             },
         };
-        if depth < max_depth { self.full.clone() } else { self.leaf.clone() }
+        match (depth < max_depth, desktop) {
+            (true, false) => self.full.clone(),
+            (false, false) => self.leaf.clone(),
+            (true, true) => self.full_desktop.clone(),
+            (false, true) => self.leaf_desktop.clone(),
+        }
     }
 }
 
@@ -646,12 +665,15 @@ pub(crate) fn cap_agent_modes(hub: Arc<HubInner>, parent: SessionId, mode: Permi
     })
 }
 
-/// Deletes the agents of a deleted session (and theirs, through their own deletes).
+/// Deletes the agents of a deleted session (and theirs, through their own deletes), all at once:
+/// each stops its own turn (or, not loaded, goes without being loaded), so the last one is gone
+/// about as soon as the slowest, not after all of them in turn.
 pub(crate) fn delete_agents(hub: Arc<HubInner>, agents: Vec<SessionId>) -> ActorTask {
     Box::pin(async move {
         let api = SessionHub::new(hub);
-        for agent in agents {
-            if let Err(e) = api.delete_session(&agent).await {
+        let results = futures::future::join_all(agents.iter().map(|a| api.delete_session(a))).await;
+        for (agent, result) in agents.iter().zip(results) {
+            if let Err(e) = result {
                 tracing::warn!(session = %agent, "cannot delete the agent of a deleted session: {e}");
             }
         }
@@ -1713,11 +1735,11 @@ mod tests {
     #[test]
     fn profiles_follow_the_agent_kind_and_depth() {
         let p = Profiles::new(&ToolRegistry::builtin());
-        let names = |s: &Session, depth: u32| p.for_session(s, depth).tools.names();
+        let names = |s: &Session, depth: u32| p.for_session(s, depth, false).tools.names();
         let top = session(json!({}));
         let full = names(&top, 1);
         assert!(full.contains(&"task".to_owned()) && full.contains(&"agent_wait".to_owned()) && full.contains(&"write".to_owned()));
-        assert!(p.for_session(&top, 1).agents);
+        assert!(p.for_session(&top, 1, false).agents);
         assert!(!names(&top, 0).contains(&"task".to_owned()), "max_agent_depth 0: no agents at all");
 
         let general = session(json!({"agent": {"kind": "general", "depth": 1}}));
@@ -1742,7 +1764,19 @@ mod tests {
         assert_eq!(names(&session(json!({"agent": {"kind": "boss"}})), 5), ro);
         assert_eq!(names(&session(json!({"agent": 7})), 5), ro);
         // Specs are computed once per profile.
-        assert!(Arc::ptr_eq(&p.for_session(&explore, 1).specs, &p.explore.specs));
+        assert!(Arc::ptr_eq(&p.for_session(&explore, 1, false).specs, &p.explore.specs));
+
+        // `desktop` only while the user has it on, last (the other tools keep their places), and
+        // never for `explore` agents.
+        let desk = "desktop".to_owned();
+        assert!(!full.contains(&desk) && !leaf.contains(&desk));
+        let on = p.for_session(&top, 1, true).tools.names();
+        assert_eq!(on.last(), Some(&desk));
+        assert_eq!(on[..on.len() - 1], full[..]);
+        let leaf_on = p.for_session(&general, 1, true).tools.names();
+        assert!(leaf_on.contains(&desk) && !leaf_on.contains(&"task".to_owned()));
+        assert!(!p.for_session(&explore, 1, true).tools.names().contains(&desk));
+        assert!(p.for_session(&top, 1, true).specs[..full.len()] == p.for_session(&top, 1, false).specs[..], "turning desktop on keeps the cached prefix");
     }
 
     #[test]

@@ -159,6 +159,7 @@ fn build_policy(config: &Config, data_dir: &Path, config_dir: &Path) -> ToolPoli
         .with_saved_outputs(data_dir.join(OUTPUTS_DIR))
         .with_git(config.git.clone())
         .with_search(codado_tools::SearchRuntime::new(config.search.clone()))
+        .with_desktop(codado_tools::DesktopSettings::new(config.desktop.clone()))
 }
 
 /// `<data dir>/outputs/<session id>/<job id>.log`: saved shell output (see `build_policy`).
@@ -244,6 +245,7 @@ impl HubInner {
     }
 
     pub(crate) fn set_config(&self, config: Config) {
+        self.policy.desktop.set(config.desktop.clone());
         *self.config.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(config);
         self.refresh_search();
     }
@@ -315,7 +317,8 @@ impl HubInner {
 
     /// The tool set of `session` (see `agents::Profiles::for_session`).
     pub(crate) fn profile_for(&self, session: &Session) -> Arc<crate::agents::ToolProfile> {
-        self.profiles.for_session(session, self.config().limits.max_agent_depth)
+        let config = self.config();
+        self.profiles.for_session(session, config.limits.max_agent_depth, config.desktop.enabled)
     }
 
     /// Runs `f` on the session's live state through its actor (loading the session if needed),
@@ -429,9 +432,54 @@ impl HubInner {
             return Err(HubError::Internal(format!("cannot delete session: {e}")));
         }
         self.remove_actor(shared);
-        lock(&self.file_times).remove(&id);
-        let agents = self.agents.remove(&id);
-        self.jobs.kill_session_jobs(&id).await;
+        self.after_delete(&id, |ev| shared.lock().emit(ev)).await;
+        Ok(())
+    }
+
+    /// Claims the delete of a session that has no actor, so it can go without being loaded (see
+    /// [`Self::delete_unloaded`]): false when it has an actor, which deletes it instead. Decided
+    /// under the actors lock, where [`Self::spawn_actor`] checks `deleted` before registering: no
+    /// actor can start for the session after a claim.
+    pub(crate) fn claim_unloaded_delete(&self, id: &SessionId) -> bool {
+        let actors = lock(&self.actors);
+        if actors.contains_key(id) {
+            return false;
+        }
+        lock(&self.deleted).insert(id.clone())
+    }
+
+    /// Deletes a session claimed by [`Self::claim_unloaded_delete`]. Starting its actor would load
+    /// the whole transcript first (seconds for a long one, and again for every idle agent below
+    /// it) only to drop it: nothing of it is running, so nothing needs stopping.
+    pub(crate) async fn delete_unloaded(self: &Arc<Self>, id: &SessionId) -> HubResult<()> {
+        let release = |e: HubError| {
+            lock(&self.deleted).remove(id);
+            Err(e)
+        };
+        match self.store.get_session(id).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return release(HubError::SessionNotFound(id.clone())),
+            Err(e) => return release(HubError::Internal(format!("cannot load session {id}: {e}"))),
+        }
+        if let Err(e) = self.store.delete_session(id).await {
+            return release(HubError::Internal(format!("cannot delete session: {e}")));
+        }
+        self.after_delete(id, |ev| {
+            self.bus.emit(ev);
+        })
+        .await;
+        Ok(())
+    }
+
+    /// What follows a session's rows: its jobs stop, clients hear it is gone (`emit`), its saved
+    /// output goes, and its agents are deleted after it.
+    async fn after_delete(self: &Arc<Self>, id: &SessionId, emit: impl FnOnce(Event)) {
+        lock(&self.file_times).remove(id);
+        let agents = self.agents.remove(id);
+        self.jobs.kill_session_jobs(id).await;
+        let _ = self.session_count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+        // Gone from every listing now; removing its saved output is the session's own business.
+        emit(Event::SessionDeleted { session_id: id.clone() });
         // The store owns the database and the blobs; this directory is the one other place a
         // session's data lives (saved shell output). Jobs are stopped first so nothing writes
         // into it while it is removed.
@@ -441,12 +489,9 @@ impl HubInner {
             Ok(Err(e)) => tracing::warn!(session = %id, "cannot remove the saved shell output of a deleted session: {e}"),
             Err(e) => tracing::warn!(session = %id, "removing the saved shell output of a deleted session failed: {e}"),
         }
-        let _ = self.session_count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
-        shared.lock().emit(Event::SessionDeleted { session_id: id });
         if !agents.is_empty() {
             self.tasks.spawn(crate::agents::delete_agents(self.clone(), agents));
         }
-        Ok(())
     }
 
     /// Loads a session and starts its actor (unless another caller just did).
@@ -750,8 +795,18 @@ impl SessionHub {
         self.dispatch_delete(id).await?.wait().await
     }
 
-    /// `delete_session` up to the point where the session has the command (see `Reply`).
+    /// `delete_session` up to the point where the session has the command (see `Reply`). A session
+    /// that is not loaded is deleted without loading it; it is marked deleted before this returns,
+    /// so commands handed over after it find it gone.
     pub(crate) async fn dispatch_delete(&self, id: &SessionId) -> HubResult<Reply<()>> {
+        if self.inner.claim_unloaded_delete(id) {
+            let (tx, rx) = oneshot::channel();
+            let (inner, id) = (self.inner.clone(), id.clone());
+            self.inner.tasks.spawn(async move {
+                let _ = tx.send(inner.delete_unloaded(&id).await);
+            });
+            return Ok(Reply(rx));
+        }
         self.inner.enqueue(id, ActorCmd::Delete).await
     }
 

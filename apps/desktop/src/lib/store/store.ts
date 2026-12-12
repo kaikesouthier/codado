@@ -251,6 +251,8 @@ export class AppStore {
   settings: AppSettings = DEFAULT_APP_SETTINGS;
   /** Messages sent from this window not yet reflected by the daemon, per session. */
   readonly localQueued = new Map<SessionId, readonly LocalQueued[]>();
+  /** Sessions the user deleted whose `session_deleted` has not arrived yet: listed nowhere. */
+  private readonly deleting = new Set<SessionId>();
   /** True once the daemon sent any `session_activity` (then derived activity stays off). */
   daemonReportsActivity = false;
   /**
@@ -305,6 +307,23 @@ export class AppStore {
   tap(cb: (ev: Event) => void): () => void {
     this.eventTaps.add(cb);
     return () => this.eventTaps.delete(cb);
+  }
+
+  /** Whether the user deleted `sid` and the daemon has not confirmed it yet (see `markDeleting`). */
+  isDeleting(sid: SessionId): boolean {
+    return this.deleting.has(sid);
+  }
+
+  /**
+   * Hides `ids` from every list at once while their delete runs (`on`), or shows them again when
+   * it failed. They keep receiving events meanwhile, so a failed delete shows them as they are.
+   */
+  markDeleting(ids: Iterable<SessionId>, on: boolean): void {
+    for (const id of ids) {
+      if (on) this.deleting.add(id);
+      else this.deleting.delete(id);
+    }
+    this.notify(['sessions', 'perm']);
   }
 
   notify(keys: Iterable<StoreKey>): void {
@@ -1117,6 +1136,7 @@ export class AppStore {
     if (!e) return;
     this.sessions.delete(sid);
     this.internals.delete(sid);
+    this.deleting.delete(sid);
     // Forgotten after the notify that announces the removal (which re-creates them).
     for (const id of e.msgs.keys()) this.pendingPrune.push(`m:${id}`);
     this.pendingPrune.push(`s:${sid}`, `o:${sid}`, `f:${sid}`, `q:${sid}`);

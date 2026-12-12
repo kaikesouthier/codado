@@ -43,6 +43,9 @@ impl ToolRegistry {
         for tool in crate::agents::agent_tools() {
             r.register(tool);
         }
+        // Last, so turning it on or off (the daemon leaves it out unless `[desktop] enabled`)
+        // keeps every other tool's place in the request.
+        r.register(Arc::new(crate::desktop::DesktopTool));
         r
     }
 
@@ -107,7 +110,8 @@ mod tests {
                 "agent_wait",
                 "agent_stop",
                 "agent_manage",
-                "agent_delete"
+                "agent_delete",
+                "desktop"
             ]
         );
         for spec in r.specs() {
@@ -126,10 +130,10 @@ mod tests {
         let mut r = ToolRegistry::builtin();
         r.register(Arc::new(crate::read::ReadTool));
         assert_eq!(r.names()[0], "read");
-        assert_eq!(r.names().len(), 23);
+        assert_eq!(r.names().len(), 24);
         assert!(r.remove("webfetch"));
         assert!(!r.remove("webfetch"));
-        assert_eq!(r.names().len(), 22);
+        assert_eq!(r.names().len(), 23);
         assert!(ToolRegistry::empty().specs().is_empty());
     }
 

@@ -11,15 +11,15 @@ Codado is a high-performance autonomous coding harness designed for local-first 
 - **Desktop Client (`apps/desktop`)**: Primary UI built with Electron, React, Vite, and TypeScript. Supports live reasoning/thinking streaming, interactive tool cards, diff previews, image rendering, permission controls, and multi-session tabs.
 - **CLI / TUI (`crates/codado`, `crates/codado-tui`)**: Terminal UI and headless command-line client (`codado run`, `codado daemon`, `codado upgrade`).
 - **Core (`crates/codado-core`)**: Shared types, session/turn models, protocol events/commands, configuration schemas.
-- **Tools (`crates/codado-tools`)**: 23 built-in tools covering filesystem, shell, search, inspection, agents, and user interaction.
+- **Tools (`crates/codado-tools`)**: 24 built-in tools covering filesystem, shell, search, inspection, agents, user interaction, and (opt-in) desktop control.
 - **Provider (`crates/codado-provider`)**: Streaming client with support for DeepSeek, GLM, OpenRouter, and any OpenAI-compatible provider.
 - **Store (`crates/codado-store`)**: SQLite database (`codado.db`) with append-only logs and content-addressed blob storage.
 
 ---
 
-## 2. Available Built-in Tools (23 Tools)
+## 2. Available Built-in Tools (24 Tools)
 
-Codado provides 23 first-class tools available during agent turns:
+Codado provides 24 first-class tools available during agent turns:
 
 ### File System & Code Exploration
 1. **`read`**:
@@ -100,6 +100,7 @@ Codado provides 23 first-class tools available during agent turns:
 21. **`agent_stop`**: `{ agent_id }`. Stops the agent's running turn; its transcript stays readable.
 22. **`agent_manage`**: `{ agent_id | agent_ids | all: "finished", action: "clear" | "compact" | "archive" | "unarchive" }`. Tidies the caller's own agents (its subtree) for reuse, one, several or every finished one per call (`compact` at most 20): `clear` takes its whole conversation out of its context (the user can restore it) so the next `agent_send` starts it fresh; `compact` summarizes it; `archive` / `unarchive` take it (and its agents) out of the user's session list and back. `clear` and `compact` are refused while it runs. Never asks.
 23. **`agent_delete`**: `{ agent_id | agent_ids | all: "finished" }`. Deletes the caller's own agents and every agent below them for good: one, several (up to 1000), or every finished one (running ones, and ones with a running agent below, stay; a named running one is stopped first). Only the top of each branch is deleted, which takes the rest along. Asks in the ask modes (one prompt for the batch), allowed in `Auto`, refused in read-only mode.
+24. **`desktop`**: `{ app?, actions: [...], screenshot?, coords? }`. Sees and operates apps on the user's screen (Windows, and Linux on X11, where element refs come from AT-SPI when the accessibility bus is there; Wayland is refused with the reason): several actions per call (`screenshot`, `zoom`, `elements` with `[eN]` refs from UI Automation or AT-SPI, `click`, `drag`, `scroll`, `type`, `key`, `set_value`, `invoke`, `wait_for`, `activate`, `windows`, `apps`), a settle wait after each action instead of sleeps, a report of what changed, and one screenshot at the end unless `screenshot: false`. With `app`, screenshots show only that app's windows (other apps greyed out), scaled to at most 1568 px / 1.15 MP; coordinates are pixels of the latest image. Opt-in (`[desktop] enabled`, Settings › Session defaults); the daemon leaves it out of sessions otherwise, and `explore` agents never get it. `Mutating`: refused in read-only mode, asks per app in the ask modes (`app:<name>`; the whole screen is the separate `screen` grant; a call that only lists apps needs none), allowed in `Auto`. Never acts on codado itself, credential or UAC prompts, password managers, elevated apps, or (unless `[desktop] allow_apps` lifts it) terminals; never types into password fields; refuses system shortcuts while operating one app. A "codado is controlling" indicator frames the app while a call runs; the user moving the mouse or typing stops the call, and Ctrl+Alt+Esc ends the turn and pauses the tool until the user writes again. Design: [docs/DESKTOP_CONTROL_PLAN.md](docs/DESKTOP_CONTROL_PLAN.md).
 
 ---
 

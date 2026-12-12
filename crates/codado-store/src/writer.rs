@@ -376,18 +376,19 @@ fn run(
             batch.push(index_search());
             bytes += search::ROUND_WAL_ESTIMATE as usize;
         }
+        process_batch(&conn, &mut batch, env, stats, closing, &mut wal, &mut search, &mut purge);
+        if let Some(c) = &checkpointer {
+            // Payload plus at least one page of B-tree overhead per commit.
+            c.committed(bytes as u64 + 4096);
+        }
         // Purging yields to writes the same way: under constant load a round still runs between
-        // two batches once the last one is old enough, as a transaction of its own.
+        // two batches once the last one is old enough, as a transaction of its own, after the
+        // batch that was already waiting (a delete among them answers first).
         if purge.starved(Instant::now()) {
             purge_round(&conn, env, closing, &mut wal, &mut purge);
             if let Some(c) = &checkpointer {
                 c.committed(purge::ROUND_WAL_ESTIMATE);
             }
-        }
-        process_batch(&conn, &mut batch, env, stats, closing, &mut wal, &mut search, &mut purge);
-        if let Some(c) = &checkpointer {
-            // Payload plus at least one page of B-tree overhead per commit.
-            c.committed(bytes as u64 + 4096);
         }
     }
     // Parts written since the last round keep their mark in `search_pending` and are indexed
@@ -424,12 +425,15 @@ fn next_wakeup(wal: &WalTruncation, search: &SearchQueue, purge: &PurgeQueue) ->
 /// rows' earlier page images do not linger there.
 fn purge_round(conn: &Connection, env: &Env, closing: &AtomicBool, wal: &mut WalTruncation, purge: &mut PurgeQueue) {
     let now = Instant::now();
+    let limit = purge.limit();
     let result = begin(conn, closing).and_then(|()| {
-        let round = purge::round(conn, purge, &env.blobs_dir, purge::ROUND_MESSAGES)
-            .wctx(|| "purge the rows of a deleted session".to_owned())?;
+        let round = purge::round(conn, purge, &env.blobs_dir, limit).wctx(|| "purge the rows of a deleted session".to_owned())?;
         commit(conn, closing)?;
         Ok(round)
     });
+    if matches!(result, Ok(purge::Round::More | purge::Round::Done { .. })) {
+        purge.took(now.elapsed());
+    }
     match result {
         Ok(purge::Round::More | purge::Round::Idle) => {}
         Ok(purge::Round::Live) => purge.pop_front(),

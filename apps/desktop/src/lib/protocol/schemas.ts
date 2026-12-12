@@ -306,6 +306,7 @@ export const SearchConfigSchema: z.ZodType<T.SearchConfig> = z.object({
   searxng_url: str(),
 });
 export const GitConfigSchema: z.ZodType<T.GitConfig> = z.object({ trusted_dirs: arr(z.string()) });
+export const DesktopConfigSchema: z.ZodType<T.DesktopConfig> = z.object({ enabled: bool(false), deny_apps: arr(z.string()), allow_apps: arr(z.string()) });
 
 export const ConfigViewSchema: z.ZodType<T.ConfigView> = z.object({
   default_model: z.string().default('deepseek/deepseek-flash'),
@@ -320,6 +321,7 @@ export const ConfigViewSchema: z.ZodType<T.ConfigView> = z.object({
   webfetch: WebfetchConfigSchema.default(() => WebfetchConfigSchema.parse({})),
   search: SearchConfigSchema.default(() => SearchConfigSchema.parse({})),
   git: GitConfigSchema.default(() => GitConfigSchema.parse({})),
+  desktop: DesktopConfigSchema.default(() => DesktopConfigSchema.parse({})),
 });
 
 // ---------------------------------------------------------------------------------------------

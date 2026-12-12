@@ -4,6 +4,7 @@
  */
 import { relativeToCwd } from './format';
 import type {
+  AttachmentMeta,
   EditMetadata,
   GlobMetadata,
   GrepMetadata,
@@ -33,7 +34,7 @@ export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
  * The agent tools (`task`, `agent_read`, `agent_wait`, …) are outlined cards too, though some only
  * read: their header links to the agent and shows its live status.
  */
-export const MUTATING_TOOLS: ReadonlySet<string> = new Set(['edit', 'write', 'shell', 'job_kill', 'task', 'ask_user', 'agent_send', 'agent_stop', 'agent_manage', 'agent_delete']);
+export const MUTATING_TOOLS: ReadonlySet<string> = new Set(['edit', 'write', 'shell', 'job_kill', 'task', 'ask_user', 'agent_send', 'agent_stop', 'agent_manage', 'agent_delete', 'desktop']);
 
 export function isReadOnlyTool(name: string): boolean {
   return READ_ONLY_TOOLS.has(name);
@@ -67,6 +68,7 @@ const VERBS: Record<string, { live: string; done: string; streaming?: string }> 
   agent_stop: { live: 'Stopping', done: 'Stopped', streaming: 'Stop' },
   agent_manage: { live: 'Tidying', done: 'Tidied', streaming: 'Tidy' },
   agent_delete: { live: 'Deleting', done: 'Deleted', streaming: 'Delete' },
+  desktop: { live: 'Controlling', done: 'Controlled', streaming: 'Control' },
 };
 
 /** Verb for the tool header: present tense while running, past tense when done. */
@@ -104,6 +106,7 @@ export function toolDisplayName(name: string): string {
     agent_stop: 'Agent',
     agent_manage: 'Agent',
     agent_delete: 'Agent',
+    desktop: 'Desktop',
   };
   return map[name] ?? name;
 }
@@ -133,7 +136,7 @@ export function toolTarget(part: ToolCallPart, cwd?: string): string {
     if (q) return q.split('\n')[0]!;
     return part.title ? part.title.replace(/^Ask:\s*"([\s\S]*)"$/, '$1') : '';
   }
-  if (part.title) return part.name === 'task' || part.name.startsWith('agent_') ? part.title : cwd ? relativeToCwd(part.title, cwd) : part.title;
+  if (part.title) return part.name === 'task' || part.name === 'desktop' || part.name.startsWith('agent_') ? part.title : cwd ? relativeToCwd(part.title, cwd) : part.title;
   const input = parseToolInput(part);
   if (!input) return '';
   const path = str(input.path) ?? str(input.file_path);
@@ -160,6 +163,9 @@ export function toolTarget(part: ToolCallPart, cwd?: string): string {
     case 'job_output':
     case 'job_kill':
       return str(input.job_id) ?? '';
+    // The daemon titles it "notepad: click e2, type"; while streaming, the app (or the screen).
+    case 'desktop':
+      return str(input.app) ?? 'screen';
     case 'task':
       return str(input.description) ?? str(input.title) ?? str(input.summary) ?? str(input.prompt)?.split('\n')[0] ?? '';
     // The agent's name replaces the id in the card (ToolCard looks it up); these are the fallbacks.
@@ -208,6 +214,12 @@ export function symbolCounts(part: ToolCallPart): { definitions: number; referen
     definitions: md.kind === 'reference' ? 0 : count(md.definitions_count, md.definitions),
     references: md.kind === 'definition' ? 0 : count(md.references_count, md.references),
   };
+}
+
+/** The screenshots (and zooms) a `desktop` call returned, in order. */
+export function desktopShots(part: ToolCallPart): AttachmentMeta[] {
+  if (part.name !== 'desktop' || !part.output) return [];
+  return part.output.attachments.filter((a) => a.kind.type === 'image');
 }
 
 export interface DiffStat {
@@ -310,6 +322,16 @@ export function toolMeta(part: ToolCallPart): string {
     case 'git': {
       const md = metadataOf<{ action?: string }>(part);
       return typeof md.action === 'string' ? md.action : '';
+    }
+    case 'desktop': {
+      // "3 actions · 1 screenshot", or how it stopped (the user took over or pressed the hotkey).
+      const md = metadataOf<{ actions?: unknown[]; screenshots?: number; stopped?: string }>(part);
+      if (md.stopped === 'hotkey') return 'stopped by hotkey';
+      if (md.stopped === 'takeover') return 'you took over';
+      const bits: string[] = [];
+      if (Array.isArray(md.actions) && md.actions.length) bits.push(plural(md.actions.length, 'action', 'actions'));
+      if (typeof md.screenshots === 'number' && md.screenshots > 0) bits.push(plural(md.screenshots, 'screenshot', 'screenshots'));
+      return bits.join(' · ');
     }
     case 'ask_user': {
       const md = metadataOf<{ answer?: unknown }>(part);

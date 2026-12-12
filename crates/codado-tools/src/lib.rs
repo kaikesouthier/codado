@@ -13,6 +13,7 @@ pub mod walk;
 mod agents;
 mod args;
 mod ask_user;
+pub mod desktop;
 mod edit;
 mod file_outline;
 mod find_symbol;
@@ -39,6 +40,7 @@ pub use access::{ToolPolicy, WalkFilter, comparable, is_network_path, is_secret_
 pub use agents::{AGENT_TOOL_NAMES, AgentDeleteTool, AgentManageTool, AgentReadTool, AgentSendTool, AgentStopTool, AgentWaitTool};
 pub use args::parse_tool_arguments;
 pub use ask_user::AskUserTool;
+pub use desktop::{DesktopSettings, DesktopTool};
 pub use ctx::{
     AGENTS_UNAVAILABLE, AgentManageAction, AgentManageRequest, AgentTargets, AgentReadRequest, AgentSendRequest, AgentWaitRequest, FileStatus, FileTimes, OutputSink, SubagentKind,
     SubagentRequest, SubagentRunner, ToolCtx, WaitUntil, resolve_path_as,

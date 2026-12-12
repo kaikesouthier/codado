@@ -82,7 +82,7 @@ const DEEPSEEK_ADDRESS: &str = "https://api.deepseek.com";
 /// Fields of `update_config` a provider entry may change.
 const PROVIDER_FIELDS: &[&str] = &["model_filter", "curate_models", "discover_models"];
 /// Top-level fields `update_config` may change (`ui` with everything below it).
-const TOP_FIELDS: &[&str] = &["ui", "default_model", "default_effort", "permission_mode", "resume_on_start", "providers", "search"];
+const TOP_FIELDS: &[&str] = &["ui", "default_model", "default_effort", "permission_mode", "resume_on_start", "providers", "search", "desktop"];
 /// Fields of `[search]` `update_config` may change (all of them; they are checked one by one).
 const SEARCH_FIELDS: &[&str] = &["mode", "order", "disabled", "max_results", "cache_minutes", "searxng_url"];
 /// The most `[search] max_results` and `cache_minutes` may be.
@@ -309,6 +309,20 @@ pub(crate) fn check_patch(patch: &Value, providers: &BTreeMap<String, ProviderCo
                 return Err(HubError::Invalid("`ui` must be an object".into()));
             }
             "search" => check_search_patch(value)?,
+            // Only the switch: which apps are off-limits is for config.toml, by hand.
+            "desktop" => {
+                let Value::Object(fields) = value else {
+                    return Err(forbidden("desktop"));
+                };
+                for (field, v) in fields {
+                    if field != "enabled" {
+                        return Err(forbidden(&format!("desktop.{field}")));
+                    }
+                    if !(v.is_boolean() || v.is_null()) {
+                        return Err(HubError::Invalid("`desktop.enabled` is true or false".into()));
+                    }
+                }
+            }
             "providers" => {
                 let Value::Object(entries) = value else {
                     return Err(forbidden("providers"));
@@ -1188,7 +1202,14 @@ impl HubInner {
         self.set_config(next);
         self.rebuild_providers();
         self.publish_provider_status(id);
-        self.spawn_model_refresh(vec![id.to_owned()]);
+        if test.ok {
+            // The test just reached it: the answer waits for its models, so the provider serves
+            // requests as soon as the caller hears it was added.
+            self.refresh_models_of(vec![id.to_owned()]).await;
+        } else {
+            // Added despite a failed test (`force`): a dead endpoint must not hold the answer.
+            self.spawn_model_refresh(vec![id.to_owned()]);
+        }
         self.announce_config();
         Ok(AddProviderResult { provider: id.to_owned(), added: true, test })
     }
@@ -1664,23 +1685,27 @@ impl HubInner {
             return;
         }
         let hub = self.clone();
-        tokio::spawn(async move {
-            let providers = hub.providers();
-            for id in ids {
-                let Some(p) = providers.get(&id) else { continue };
-                let discover = hub.config().providers.get(&id).is_none_or(|c| c.discover_models);
-                if !discover {
-                    continue;
-                }
-                match tokio::time::timeout(TEST_TIMEOUT, p.refresh_models()).await {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(e)) => tracing::debug!(provider = %id, "model refresh after a settings change failed: {}", redact_error(&e, None)),
-                    Err(_) => tracing::debug!(provider = %id, "model refresh after a settings change timed out"),
-                }
-                hub.publish_provider_status(&id);
+        tokio::spawn(async move { hub.refresh_models_of(ids).await });
+    }
+
+    /// Discovers the models of `ids` again (each bounded by `TEST_TIMEOUT`), then stores and
+    /// announces the merged list.
+    pub(crate) async fn refresh_models_of(self: &std::sync::Arc<Self>, ids: Vec<String>) {
+        let providers = self.providers();
+        for id in ids {
+            let Some(p) = providers.get(&id) else { continue };
+            let discover = self.config().providers.get(&id).is_none_or(|c| c.discover_models);
+            if !discover {
+                continue;
             }
-            crate::catalog::persist_and_announce(&hub).await;
-        });
+            match tokio::time::timeout(TEST_TIMEOUT, p.refresh_models()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => tracing::debug!(provider = %id, "model refresh after a settings change failed: {}", redact_error(&e, None)),
+                Err(_) => tracing::debug!(provider = %id, "model refresh after a settings change timed out"),
+            }
+            self.publish_provider_status(&id);
+        }
+        crate::catalog::persist_and_announce(self).await;
     }
 }
 
@@ -2004,6 +2029,24 @@ mod tests {
         // Resetting a field to its default with null.
         let reset = patched_config(&next, &json!({"permission_mode": null})).unwrap();
         assert_eq!(reset.permission_mode, Config::default().permission_mode);
+    }
+
+    #[test]
+    fn clients_turn_desktop_control_on_and_off_but_never_change_its_app_lists() {
+        let none = BTreeMap::new();
+        assert!(check_patch(&json!({"desktop": {"enabled": true}}), &none).is_ok());
+        assert!(check_patch(&json!({"desktop": {"enabled": null}}), &none).is_ok(), "null turns it back off");
+        assert!(matches!(check_patch(&json!({"desktop": {"enabled": "yes"}}), &none), Err(HubError::Invalid(_))));
+        for field in ["allow_apps", "deny_apps"] {
+            let e = check_patch(&json!({"desktop": {field: ["windowsterminal"]}}), &none).unwrap_err();
+            assert!(matches!(e, HubError::ForbiddenField(_)), "{field}: {e:?}");
+        }
+        assert!(check_patch(&json!({"desktop": true}), &none).is_err());
+        let on = patched_config(&Config::default(), &json!({"desktop": {"enabled": true}})).unwrap();
+        assert!(on.desktop.enabled && on.desktop.allow_apps.is_empty());
+        let text = "[desktop]\nallow_apps = [\"wt\"]\n";
+        let out = patched_file(text, &json!({"desktop": {"enabled": true}}), &config_load::parse_config(text).unwrap()).unwrap();
+        assert_eq!(out, "[desktop]\nallow_apps = [\"wt\"]\nenabled = true\n");
     }
 
     #[test]

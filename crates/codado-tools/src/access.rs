@@ -44,11 +44,20 @@ pub struct ToolPolicy {
     /// `web_search`: the user's settings and keys, shared by every session (the daemon updates it
     /// when they change), plus which engines are resting and recent answers.
     pub search: crate::SearchRuntime,
+    /// `[desktop]` settings for the `desktop` tool, shared by every session (the daemon updates
+    /// them when the user turns the tool on or off). Off unless the daemon sets them.
+    pub desktop: crate::DesktopSettings,
 }
 
 impl ToolPolicy {
     pub fn new(protected: impl IntoIterator<Item = PathBuf>, webfetch: WebfetchConfig) -> Self {
-        Self { protected: protected.into_iter().collect(), webfetch, saved_outputs: None, git: GitConfig::default(), search: crate::SearchRuntime::default() }
+        Self { protected: protected.into_iter().collect(), webfetch, saved_outputs: None, git: GitConfig::default(), search: crate::SearchRuntime::default(), desktop: crate::DesktopSettings::default() }
+    }
+
+    /// The same policy with the desktop settings set (see [`ToolPolicy::desktop`]).
+    pub fn with_desktop(mut self, desktop: crate::DesktopSettings) -> Self {
+        self.desktop = desktop;
+        self
     }
 
     /// The same policy with the search runtime set (see [`ToolPolicy::search`]).

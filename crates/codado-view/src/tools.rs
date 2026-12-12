@@ -37,6 +37,7 @@ enum Kind {
     WebFetch,
     Job,
     Task,
+    Desktop,
     Other,
 }
 
@@ -54,6 +55,7 @@ impl Kind {
             "webfetch" | "web_fetch" | "fetch" => Self::WebFetch,
             "job_output" | "job_kill" => Self::Job,
             "task" | "subagent" => Self::Task,
+            "desktop" | "computer" | "computer_use" => Self::Desktop,
             _ => Self::Other,
         }
     }
@@ -149,6 +151,8 @@ fn derive_title(kind: Kind, fields: &[Field], cwd: &str) -> String {
             .or_else(|| get("prompt"))
             .map(str::to_owned),
         Kind::Todo => None,
+        // The daemon titles a call "notepad: click e2, type"; while it streams, the app.
+        Kind::Desktop => Some(get("app").unwrap_or("screen").to_owned()),
         Kind::Other => ["path", "file_path", "command", "pattern", "url", "query", "name", "description"]
             .iter()
             .find_map(|k| get(k))
@@ -321,6 +325,23 @@ fn stats(tc: &ToolCallPart, kind: Kind, theme: &Theme) -> Vec<Stat> {
                 out.push(Stat::new(fmt::duration_ms(d), theme.dim));
             }
         }
+        Kind::Desktop => {
+            match meta.and_then(|m| meta_str(m, &["stopped"])) {
+                Some("hotkey") => out.push(Stat::new("stopped by hotkey", theme.warning)),
+                Some("takeover") => out.push(Stat::new("you took over", theme.warning)),
+                _ => {
+                    if let Some(n) = meta.and_then(|m| meta_u64(m, &["actions"])).filter(|n| *n > 0) {
+                        out.push(Stat::new(fmt::plural(n, "action", "actions"), theme.dim));
+                    }
+                    if let Some(n) = meta.and_then(|m| meta_u64(m, &["screenshots"])).filter(|n| *n > 0) {
+                        out.push(Stat::new(fmt::plural(n, "screenshot", "screenshots"), theme.dim));
+                    }
+                }
+            }
+            if let Some(d) = duration(tc, meta).filter(|d| *d >= 1000) {
+                out.push(Stat::new(fmt::duration_ms(d), theme.dim));
+            }
+        }
         Kind::WebFetch | Kind::Job | Kind::Other => {
             if let Some(d) = duration(tc, meta).filter(|d| *d >= 1000) {
                 out.push(Stat::new(fmt::duration_ms(d), theme.dim));
@@ -481,7 +502,7 @@ fn completed_body(tc: &ToolCallPart, kind: Kind, ctx: &ToolCtx<'_>, width: usize
             }
         }
         Kind::Todo => {}
-        Kind::Task | Kind::Other => {
+        Kind::Task | Kind::Desktop | Kind::Other => {
             let rows = if expanded { EXPANDED_ROWS } else { OTHER_ROWS };
             head_rows(&o.content, rows, !expanded, width, theme.tool_output, theme, lines);
         }
@@ -820,5 +841,6 @@ mod tests {
         assert_eq!(Kind::of("Read"), Kind::Read);
         assert_eq!(Kind::of("bash"), Kind::Shell);
         assert_eq!(Kind::of("mcp__x__y"), Kind::Other);
+        assert_eq!(Kind::of("desktop"), Kind::Desktop);
     }
 }

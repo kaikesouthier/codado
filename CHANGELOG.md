@@ -5,6 +5,43 @@ and versions follow [Semantic Versioning](https://semver.org/) (see [docs/VERSIO
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-12
+
+### Added
+
+- **Desktop control, for vision models (opt-in).** A new `desktop` tool lets a model see and
+  operate your apps. One call runs a batch of actions (screenshots, zoom, click, drag, scroll,
+  typing, keys, waits) and returns one screenshot at the end, with references to the controls on
+  screen from the accessibility tree, so the model clicks a button rather than guessing pixels, and
+  a report of what changed after each step. It is off until you turn it on in Settings › Session
+  defaults. In the ask modes it asks once per app; it never runs read-only, and it always refuses
+  codado itself, sign-in prompts, password managers, apps running as administrator and password
+  fields. An orange frame shows while it acts, moving the mouse or typing stops it, and Ctrl+Alt+Esc
+  ends the turn. Windows and Linux (X11; Wayland is refused with a reason).
+
+### Security
+
+- **Dependency updates.** `serde_json` 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650,
+  RUSTSEC-2026-0659), and patch releases in place of the yanked `serde` 1.0.229, `pin-project-lite`
+  0.2.17 and `owned_ttf_parser` 0.25.1. The dependency audit (`scripts/audit.ps1`) passes.
+
+### Fixed
+
+- **Providers that describe their models in detail can be added.** Some gateways (OpenScale and
+  others serving model-spec lists) give each model's modalities as objects carrying its limits,
+  parameters and prices, not as plain names. codado read none of their models as chat models and
+  refused the provider ("no discovered model passed model_filter [] and curation"). It now reads
+  the context window, output limit, vision, tool and reasoning support, effort levels and prices
+  from them, and the error, when nothing fits, says what was wrong.
+- **A provider's models are there as soon as it is added.** Adding one answered before its models
+  were discovered, so for a moment the model picker could lack them; it now waits for them when the
+  connection test succeeded.
+- **Deleting a chat is immediate.** It leaves the sidebar the moment you confirm, with its agents,
+  and comes back with an error if the delete fails. In the daemon, a chat that is not open is
+  deleted without loading its whole transcript first, a chat's agents are deleted together instead
+  of one after another, and the cleanup that follows a delete no longer holds up running sessions'
+  writes for up to half a second at a time.
+
 ## [0.4.1] - 2026-12-01
 
 ### Fixed

@@ -83,6 +83,7 @@ const WHAT: Record<string, string> = {
   job_kill: 'stop a background job',
   web_search: 'search the web',
   git: 'run a git command',
+  desktop: 'operate apps on your screen',
 };
 
 function insideCwd(path: string, cwd: string | undefined): boolean {

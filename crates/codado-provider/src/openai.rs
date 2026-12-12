@@ -326,6 +326,7 @@ impl Provider for OpenAiCompatProvider {
         if discovered.is_empty() {
             return Err(ProviderError::Decode("the provider returned an empty model list".into()));
         }
+        let listed = discovered.len();
         // A new-api gateway lists no prices; its pricing page has them. Without prices nothing
         // of what its models cost is counted.
         if self.profile.kind == ProfileKind::OpenaiCompat
@@ -358,10 +359,12 @@ impl Provider for OpenAiCompatProvider {
             models = discovery::build_catalog(discovered, &CatalogOptions { curate: false, ..options }).0;
         }
         if !models.iter().any(|m| m.source == "discovered") {
-            return Err(ProviderError::Decode(format!(
-                "no discovered model passed model_filter {:?} and curation",
-                self.config.model_filter
-            )));
+            let filter = &self.config.model_filter;
+            return Err(ProviderError::Decode(if filter.is_empty() {
+                format!("none of the {listed} models it lists looks like a chat model (text in, text out)")
+            } else {
+                format!("none of the {listed} models it lists matches model_filter {filter:?}")
+            }));
         }
         self.store_catalog(models.clone(), caps, Some(index), true);
         Ok(models)

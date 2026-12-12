@@ -62,7 +62,7 @@ bindPaneReaders(
 // session navigation
 
 function sortedSessionIds(): SessionId[] {
-  return [...store.sessions.values()].filter((e) => !isHiddenSession(e.meta)).sort((a, b) => b.meta.updated_at - a.meta.updated_at).map((e) => e.meta.id);
+  return [...store.sessions.values()].filter((e) => !isHiddenSession(e.meta) && !store.isDeleting(e.meta.id)).sort((a, b) => b.meta.updated_at - a.meta.updated_at).map((e) => e.meta.id);
 }
 
 function glyphOf(sid: SessionId, now = Date.now()) {
@@ -74,7 +74,7 @@ function glyphOf(sid: SessionId, now = Date.now()) {
 export function needsYouIds(): SessionId[] {
   const now = Date.now();
   return [...store.sessions.values()]
-    .filter((e) => sessionGlyph(e, store.ui.unread.has(e.meta.id), now) === 'needs_you')
+    .filter((e) => !store.isDeleting(e.meta.id) && sessionGlyph(e, store.ui.unread.has(e.meta.id), now) === 'needs_you')
     .sort((a, b) => (a.permissions[0]?.created_at ?? a.meta.updated_at) - (b.permissions[0]?.created_at ?? b.meta.updated_at))
     .map((e) => e.meta.id);
 }
@@ -188,7 +188,7 @@ export function permissionTarget(sid: SessionId | null): PermissionRequest | nul
   }
   let oldest: PermissionRequest | null = null;
   for (const e of store.sessions.values()) {
-    if (e.meta.id === sid) continue;
+    if (e.meta.id === sid || store.isDeleting(e.meta.id)) continue;
     for (const r of e.permissions) if (!oldest || r.created_at < oldest.created_at) oldest = r;
   }
   return oldest;
