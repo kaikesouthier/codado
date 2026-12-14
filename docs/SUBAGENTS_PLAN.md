@@ -171,7 +171,7 @@ Without `agent_id`: one line per agent of this session (id, description, kind, s
 tool, tokens, cost, age). With it: status, current activity, cost, and the agent's messages after
 `since` rendered compactly (assistant text, one line per tool call with its result state, user
 messages), newest last, plus `next` (the cursor to pass next time). When the agent has finished,
-its final report is included in full (capped at 8 000 characters). Reading a finished agent's
+its final report is included (its first 8 000 characters). Reading a finished agent's
 report marks it reported (no duplicate report message, see below). A message still being written
 is shown again by the next read (`next` stops before it). metadata: `{ agent_id, status, next,
 finished }`.
@@ -269,8 +269,18 @@ seq is after `reported_seq`, the daemon reports to the parent exactly once:
 - if the parent's turn is in an `agent_wait` that covers the agent, the wait returns with the
   report (and marks it reported);
 - otherwise the report is queued in the parent as a message from `subagent:<agent id>` (daemon
-  note, data from another agent): status, cost, the agent's final text (capped at 4 000 chars),
+  note, data from another agent): status, cost, the agent's final text (its first 4 000 chars),
   and "use agent_read <id> for the full transcript".
+
+**Nothing is lost to a cap.** A report longer than a note shows is saved whole where it is claimed,
+before anyone receives it: `<data>/outputs/<parent>/agent-<id>-report-<seq>.md`, the parent's
+saved-output folder, which `read` opens in every permission mode (reading saved output is exempt
+from the data-folder protection; writing is not) and which is removed with the parent. The note,
+`agent_read` and `agent_wait` name that file first, then show the start, so a view that is
+shortened again for the context still says where the rest is. `agent_read` does the same for the
+messages it shortens (`agent-<id>-messages-<first>-<last>-<chars>.md`, in the reader's folder). An
+`explore` agent and a read-only lead cannot write a file, so this is how long findings reach the
+lead in full.
 
 **Wake:** a queued report starts a parent turn when the parent is idle, the agent was
 `spawned_by: "model"`, and the parent's wake budget allows it: `limits.agent_wakes` (default 6)

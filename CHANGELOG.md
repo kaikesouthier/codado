@@ -5,6 +5,17 @@ and versions follow [Semantic Versioning](https://semver.org/) (see [docs/VERSIO
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-14
+
+### Fixed
+
+- **A lead gets all of an agent's report, however long.** Reports reached the lead cut to 4,000
+  characters in the note and 8,000 in `agent_read`, whose own text promised the full transcript,
+  and an `explore` agent (read-only) had no way to save the rest. A report longer than the note is
+  now saved whole in the lead's saved-output folder when it arrives; the note, `agent_read` and
+  `agent_wait` name the file first, and the lead reads all of it with `read`, in any permission
+  mode. Messages `agent_read` shortens are saved the same way.
+
 ## [0.5.0] - 2026-12-12
 
 ### Added

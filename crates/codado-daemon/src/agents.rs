@@ -48,6 +48,10 @@ const NOTE_REPORT_CHARS: usize = 4_000;
 const FULL_REPORT_CHARS: usize = 8_000;
 /// Characters of one message's text in an `agent_read` transcript.
 const READ_TEXT_CHARS: usize = 1_500;
+// A report or a transcript longer than these is never lost: its whole text is saved in the
+// parent's saved-output folder and the shortened view names the file (see [`keep_whole`]). An
+// `explore` agent cannot write a file itself, so this is the only way its findings reach its
+// parent in full.
 /// How long `task { wait: true }` waits for its agent (the longest `agent_wait`).
 const TASK_WAIT: Duration = Duration::from_secs(1_800);
 /// Agents listed by name in a batch answer; the rest are counted.
@@ -388,6 +392,10 @@ pub(crate) struct Report {
     pub cost_usd: f64,
     /// Its final message's text.
     pub text: Option<String>,
+    /// The `seq` of that message: one report per agent and seq.
+    pub seq: u64,
+    /// Where the whole text is saved when it is longer than a note shows ([`keep_whole`]).
+    pub saved: Option<std::path::PathBuf>,
 }
 
 impl Report {
@@ -414,14 +422,44 @@ impl Report {
 
     /// The report as a note in the parent's queue (`subagent:<id>`, data from another agent).
     pub fn note(&self) -> String {
-        let text = self.text.as_deref().map_or_else(|| "(It ended without a final message.)".to_owned(), |t| capped(t, NOTE_REPORT_CHARS));
-        format!("{}.\n\n{text}\n\nUse agent_read {} for the full transcript.", self.head(), self.agent)
+        format!("{}.\n\n{}\n\nUse agent_read {} for the full transcript.", self.head(), self.body(NOTE_REPORT_CHARS), self.agent)
     }
 
     /// The report in an `agent_read` or `agent_wait` result.
     fn full(&self) -> String {
-        let text = self.text.as_deref().map_or_else(|| "(It ended without a final message.)".to_owned(), |t| capped(t, FULL_REPORT_CHARS));
-        format!("{}.\nReport:\n{text}", self.head())
+        format!("{}.\nReport:\n{}", self.head(), self.body(FULL_REPORT_CHARS))
+    }
+
+    /// The final text, at most `max` characters of it. A longer one names the file that holds all
+    /// of it first, so that a view shortened again (a tool output that must fit the context) still
+    /// shows where the rest is.
+    fn body(&self, max: usize) -> String {
+        let Some(text) = self.text.as_deref() else { return "(It ended without a final message.)".to_owned() };
+        let total = text.chars().count();
+        if total <= max {
+            return text.to_owned();
+        }
+        let Some(path) = &self.saved else { return capped(text, max) };
+        let cut = text.char_indices().nth(max).map_or(text.len(), |(i, _)| i);
+        format!(
+            "[The report has {total} characters. All of it is saved at {path}: read it there with `read` (offset and limit for \
+             long stretches). The first {max} follow.]\n{}\n[... {} more characters in {path}]",
+            &text[..cut],
+            total - max,
+            path = path.display()
+        )
+    }
+
+    /// The file that holds the whole report when a note shows only part of it: the parent's
+    /// saved-output folder, which `read` opens in every permission mode (it lies outside the
+    /// protected data, like a shell command's saved output) and which goes with the parent.
+    fn whole_file(&self, outputs: &std::path::Path, parent: &SessionId) -> Option<std::path::PathBuf> {
+        let text = self.text.as_deref()?;
+        if text.chars().count() <= NOTE_REPORT_CHARS {
+            return None;
+        }
+        let dir = codado_tools::privdir::session_outputs_dir(outputs, parent.as_str())?;
+        Some(dir.join(format!("agent-{}-report-{}.md", self.agent, self.seq)))
     }
 
     /// The parent may start a turn for it: the parent's model started the agent and did not stop
@@ -474,7 +512,47 @@ fn last_outcome(g: &Guard<'_>) -> (Outcome, Option<String>) {
 fn report_of(g: &Guard<'_>, meta: AgentMeta) -> Report {
     let (outcome, text) = last_outcome(g);
     let u = g.session.usage;
-    Report { agent: g.session.id.clone(), meta, outcome, tokens: u.input_tokens + u.output_tokens, cost_usd: u.cost_usd, text }
+    let seq = g.messages.last().map_or(0, |m| m.seq);
+    Report { agent: g.session.id.clone(), meta, outcome, tokens: u.input_tokens + u.output_tokens, cost_usd: u.cost_usd, text, seq, saved: None }
+}
+
+/// Saves `text` to `path` (owner-only, in the parent's saved-output folder) unless it is there
+/// already: the same report or view saved before has the same name and content.
+async fn save_whole_text(outputs: std::path::PathBuf, session: SessionId, path: std::path::PathBuf, text: String) -> bool {
+    let label = session.clone();
+    let saved = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        codado_tools::privdir::ensure_session_outputs_dir(&outputs, session.as_str())?;
+        match codado_tools::privdir::create_private_file(&path, text.as_bytes()) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            other => other,
+        }
+    })
+    .await;
+    match saved {
+        Ok(Ok(())) => true,
+        Ok(Err(e)) => {
+            tracing::warn!(session = %label, "cannot save the whole text of an agent's report: {e}");
+            false
+        }
+        Err(e) => {
+            tracing::warn!(session = %label, "saving the whole text of an agent's report failed: {e}");
+            false
+        }
+    }
+}
+
+/// Saves the whole text of a report longer than a note shows, in `parent`'s saved-output folder,
+/// and records where ([`Report::saved`]): every note and read of it then names the file. Run where
+/// a report is claimed, before it is handed to anyone.
+pub(crate) async fn keep_whole(hub: &HubInner, parent: &SessionId, report: &mut Report) {
+    if report.saved.is_some() {
+        return;
+    }
+    let outputs = hub.data_dir.join(crate::hub::OUTPUTS_DIR);
+    let (Some(path), Some(text)) = (report.whole_file(&outputs, parent), report.text.clone()) else { return };
+    if save_whole_text(outputs, parent.clone(), path.clone(), text).await {
+        report.saved = Some(path);
+    }
 }
 
 /// Takes the agent's report if one is due: its turn has ended and its last message is newer than
@@ -506,7 +584,10 @@ pub(crate) type ActorTask = std::pin::Pin<Box<dyn std::future::Future<Output = (
 pub(crate) fn turn_ended(hub: Arc<HubInner>, shared: Arc<SessionShared>) -> ActorTask {
     Box::pin(async move {
         let Some(parent) = hub.agents.parent_of(&shared.id) else { return };
-        let report = claim(&mut shared.lock());
+        let mut report = claim(&mut shared.lock());
+        if let Some(r) = report.as_mut() {
+            keep_whole(&hub, &parent, r).await;
+        }
         if let Some(report) = hub.agents.notify_ended(&parent, &shared.id, report) {
             deliver_note(&hub, &parent, report).await;
         }
@@ -567,7 +648,8 @@ pub(crate) async fn report_pending(hub: &Arc<HubInner>, sessions: &[Session]) {
                 continue;
             }
         };
-        if let Some(r) = report {
+        if let Some(mut r) = report {
+            keep_whole(hub, &parent, &mut r).await;
             deliver_note(hub, &parent, r).await;
         }
     }
@@ -684,7 +766,7 @@ pub(crate) fn delete_agents(hub: Arc<HubInner>, agents: Vec<SessionId>) -> Actor
 
 fn capped(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
-        Some((cut, _)) => format!("{}\n[... {} more characters; agent_read shows the full transcript]", &text[..cut], text[cut..].chars().count()),
+        Some((cut, _)) => format!("{}\n[... {} more characters]", &text[..cut], text[cut..].chars().count()),
         None => text.to_owned(),
     }
 }
@@ -803,9 +885,10 @@ fn origin_label(origin: &MessageOrigin, parent: &SessionId) -> String {
     }
 }
 
-/// One message of an agent's transcript, compactly: who wrote it, its text, one line per tool call
-/// with how it ended.
-fn render_message(m: &Message, parent: &SessionId) -> String {
+/// One message of an agent's transcript, compactly: who wrote it, its text (shortened unless
+/// `whole`), one line per tool call with how it ended. Also says whether a text was shortened.
+fn render_message(m: &Message, parent: &SessionId, whole: bool) -> (String, bool) {
+    let mut shortened = false;
     let who = if m.role == Role::Assistant { "agent".to_owned() } else { origin_label(&m.origin, parent) };
     let mut out = format!("#{} {who}", m.seq);
     if m.role == Role::Assistant && m.finished_at.is_none() {
@@ -817,7 +900,13 @@ fn render_message(m: &Message, parent: &SessionId) -> String {
         match p {
             Part::Text { text } if !text.trim().is_empty() => {
                 let max = if m.role == Role::Assistant { READ_TEXT_CHARS } else { 500 };
-                body.push(capped(text.trim(), max));
+                let text = text.trim();
+                if whole || text.chars().count() <= max {
+                    body.push(text.to_owned());
+                } else {
+                    shortened = true;
+                    body.push(capped(text, max));
+                }
             }
             Part::Attachment { attachment } => body.push(format!("[attachment {}]", one_line(&attachment.name, 80))),
             Part::ToolCall(tc) => {
@@ -850,13 +939,14 @@ fn render_message(m: &Message, parent: &SessionId) -> String {
         out.push('\n');
         out.push_str(&body.join("\n"));
     }
-    out
+    (out, shortened)
 }
 
-/// `agent_read` of one agent, rendered under its lock. A finished agent's report is shown, and
+/// `agent_read` of one agent, gathered under its lock. A finished agent's report is shown, and
 /// with `receive` (the reader is the agent's parent) claimed when it was not delivered yet: a
-/// teammate that reads it must not take the report away from the parent it is due to.
-fn read_view(g: &mut Guard<'_>, parent: &SessionId, since: Option<u64>, limit: usize, receive: bool) -> (String, Value) {
+/// teammate that reads it must not take the report away from the parent it is due to. What it
+/// shortens is saved whole before it is shown (see [`ReadView::render`]).
+fn read_view(g: &mut Guard<'_>, parent: &SessionId, since: Option<u64>, limit: usize, receive: bool) -> ReadView {
     let claimed = if receive { claim(g) } else { None };
     let line = agent_line(g);
     let shown: Vec<&Message> = g.messages.iter().filter(|m| !m.discarded && since.is_none_or(|s| m.seq > s)).collect();
@@ -868,27 +958,66 @@ fn read_view(g: &mut Guard<'_>, parent: &SessionId, since: Option<u64>, limit: u
         Some(m) => Some(m.seq),
         None => since,
     };
-    let mut out = line;
+    let mut messages = String::new();
     if skipped > 0 {
-        out.push_str(&format!("\n({skipped} earlier messages not shown; read with a larger limit to see them)"));
+        messages.push_str(&format!("\n({skipped} earlier messages not shown; read with a larger limit to see them)"));
     }
     if shown.is_empty() {
-        out.push_str("\nNo new messages.");
+        messages.push_str("\nNo new messages.");
     }
+    let mut shortened = false;
     for m in shown {
-        out.push_str("\n\n");
-        out.push_str(&render_message(m, parent));
+        let (text, cut) = render_message(m, parent, false);
+        shortened |= cut;
+        messages.push_str("\n\n");
+        messages.push_str(&text);
     }
-    if finished(&g.session) && g.messages.iter().any(|m| m.role == Role::Assistant) {
-        let report = claimed.unwrap_or_else(|| report_of(g, AgentMeta::from_meta(&g.session.meta).unwrap_or_default()));
-        out.push_str("\n\n");
-        out.push_str(&report.full());
-    }
-    if let Some(n) = next {
-        out.push_str(&format!("\n\nnext: {n} (pass it as since to read only what is new)"));
-    }
+    let whole = shortened.then(|| {
+        let text = shown.iter().map(|m| render_message(m, parent, true).0).collect::<Vec<_>>().join("\n\n");
+        (shown.first().map_or(0, |m| m.seq), shown.last().map_or(0, |m| m.seq), text)
+    });
+    let report = (finished(&g.session) && g.messages.iter().any(|m| m.role == Role::Assistant))
+        .then(|| claimed.unwrap_or_else(|| report_of(g, AgentMeta::from_meta(&g.session.meta).unwrap_or_default())));
     let meta = json!({ "agent_id": g.session.id, "status": g.session.status, "next": next, "finished": finished(&g.session) });
-    (out, meta)
+    ReadView { agent: g.session.id.clone(), line, messages, report, next, whole, meta }
+}
+
+/// What `agent_read` shows of one agent, gathered under its lock; the long parts are saved after
+/// the lock is released, then [`ReadView::render`] puts it together.
+struct ReadView {
+    agent: SessionId,
+    line: String,
+    /// The messages, each text shortened to a few lines.
+    messages: String,
+    report: Option<Report>,
+    next: Option<u64>,
+    /// When a text above was shortened: the first and last `seq` shown and their whole text.
+    whole: Option<(u64, u64, String)>,
+    meta: Value,
+}
+
+impl ReadView {
+    /// The read as text. `transcript` names the file with the whole text of the shortened
+    /// messages, the report its own ([`Report::saved`]); both come first in their part, so a
+    /// result shortened again for the context still shows where the rest is.
+    fn render(self, transcript: Option<&std::path::Path>) -> (String, Value) {
+        let mut out = self.line;
+        if let Some(p) = transcript {
+            out.push_str(&format!(
+                "\n[Some messages below are shortened. All of their text is saved at {}: read it there with `read`.]",
+                p.display()
+            ));
+        }
+        out.push_str(&self.messages);
+        if let Some(r) = &self.report {
+            out.push_str("\n\n");
+            out.push_str(&r.full());
+        }
+        if let Some(n) = self.next {
+            out.push_str(&format!("\n\nnext: {n} (pass it as since to read only what is new)"));
+        }
+        (out, self.meta)
+    }
 }
 
 // ---- the runner ---------------------------------------------------------------------------
@@ -1299,7 +1428,10 @@ impl AgentRunner {
             match self.hub.with_state(id, |g| (finished(&g.session), claim(g))).await {
                 Ok((true, report)) => {
                     ended.insert(id.clone());
-                    waiter.got.extend(report);
+                    if let Some(mut r) = report {
+                        keep_whole(&self.hub, self.parent_id(), &mut r).await;
+                        waiter.got.push(r);
+                    }
                 }
                 Ok((false, _)) => {}
                 Err(_) => {
@@ -1505,7 +1637,26 @@ impl SubagentRunner for AgentRunner {
         let (since, limit) = (req.since, req.limit);
         let receive = self.hub.agents.parent_of(&id).as_ref() == Some(self.parent_id());
         match self.hub.with_state(&id, move |g| read_view(g, &parent, since, limit, receive)).await {
-            Ok((text, meta)) => ToolOutput::ok(text).with_metadata(meta),
+            Ok(mut view) => {
+                // The reader's own saved-output folder: it is the one who reads the files.
+                let reader = self.parent_id();
+                if let Some(r) = view.report.as_mut() {
+                    keep_whole(&self.hub, reader, r).await;
+                }
+                let transcript = match view.whole.take() {
+                    Some((first, last, text)) => {
+                        let outputs = self.hub.data_dir.join(crate::hub::OUTPUTS_DIR);
+                        let name = format!("agent-{}-messages-{first}-{last}-{}.md", view.agent, text.chars().count());
+                        match codado_tools::privdir::session_outputs_dir(&outputs, reader.as_str()) {
+                            Some(dir) if save_whole_text(outputs, reader.clone(), dir.join(&name), text).await => Some(dir.join(name)),
+                            _ => None,
+                        }
+                    }
+                    None => None,
+                };
+                let (text, meta) = view.render(transcript.as_deref());
+                ToolOutput::ok(text).with_metadata(meta)
+            }
             Err(e) => ToolOutput::error(format!("Error: cannot read agent {id}: {e}.")),
         }
     }
@@ -1855,17 +2006,17 @@ mod tests {
         // A read of the finished agent shows its report and takes it.
         shared.lock().session.status = SessionStatus::Idle;
         // A teammate's read shows the report without taking it from the parent it is due to.
-        let (peek, _) = read_view(&mut shared.lock(), &parent, None, 20, false);
+        let (peek, _) = read_view(&mut shared.lock(), &parent, None, 20, false).render(None);
         assert!(peek.contains("Report:\nthe answer") && !peek.contains(", reported"), "{peek}");
         assert_eq!(AgentMeta::from_meta(&shared.lock().session.meta).unwrap().reported_seq, None, "still due to the parent");
-        let (text, meta) = read_view(&mut shared.lock(), &parent, None, 20, true);
+        let (text, meta) = read_view(&mut shared.lock(), &parent, None, 20, true).render(None);
         assert!(text.contains("#0 you:\nbrief") && text.contains("#1 agent:\nthe answer"), "{text}");
         assert!(text.contains("Agent ses_agent (`Look`, explore) finished") && text.contains("Report:\nthe answer"), "{text}");
         assert_eq!((meta["next"].as_u64(), meta["finished"].as_bool()), (Some(1), Some(true)));
         assert_eq!(AgentMeta::from_meta(&shared.lock().session.meta).unwrap().reported_seq, Some(1));
         assert!(claim(&mut shared.lock()).is_none(), "taken once");
         // Reading it again shows it again (only what is new since the cursor), without a claim.
-        let (again, _) = read_view(&mut shared.lock(), &parent, Some(1), 20, true);
+        let (again, _) = read_view(&mut shared.lock(), &parent, Some(1), 20, true).render(None);
         assert!(again.contains("No new messages.") && again.contains("Report:\nthe answer") && again.contains(", reported"), "{again}");
 
         // A newer message makes a new report due; a stop and a failure read as such.
@@ -1898,11 +2049,25 @@ mod tests {
             tokens: 12_345,
             cost_usd: 0.5,
             text: Some("x".repeat(9_000)),
+            seq: 7,
+            saved: None,
         };
         let note = r.note();
         assert!(note.starts_with("Agent ses_a (`d`, general) finished · 12.3k tokens · $0.5000."), "{note}");
         assert!(note.contains("[... 5000 more characters") && note.len() < 4_300, "{}", note.len());
         assert!(r.full().contains("[... 1000 more characters"));
+        // Saved whole: the file is named first, and the rest is pointed to again at the cut.
+        let outputs = std::path::Path::new("C:/data/outputs");
+        let file = r.whole_file(outputs, &SessionId::from("ses_lead")).expect("longer than a note");
+        assert!(file.ends_with("ses_lead/agent-ses_a-report-7.md"), "{}", file.display());
+        let saved = Report { saved: Some(file.clone()), ..r.clone() };
+        for (view, shown) in [(saved.note(), 4_000), (saved.full(), 8_000)] {
+            let head = format!("[The report has 9000 characters. All of it is saved at {}", file.display());
+            assert!(view.contains(&head), "{view}");
+            assert!(view.contains(&format!("The first {shown} follow.")) && view.contains(&format!("more characters in {}]", file.display())));
+        }
+        let short = Report { text: Some("brief".into()), ..r.clone() };
+        assert!(short.whole_file(outputs, &SessionId::from("ses_lead")).is_none(), "a short report needs no file");
         let mut parent = session(json!({}));
         let mut kept = session(json!({"agent": {"kind": "general", "depth": 1}}));
         kept.parent_id = Some(parent.id.clone());
@@ -1941,6 +2106,8 @@ mod tests {
             tokens: 0,
             cost_usd: 0.0,
             text: Some("done".into()),
+            seq: 1,
+            saved: None,
         };
         assert!(agents.notify_ended(&parent, &a.id, Some(report.clone())).is_none(), "taken by a wait");
         assert!(rx1.try_recv().unwrap().report.is_some());
