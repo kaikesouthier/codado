@@ -1,10 +1,11 @@
-import { ChevronRight, History, RotateCcw, Trash2 } from 'lucide-react';
-import { memo, useState } from 'react';
-import { getMessage, useFeature, useStoreValue } from '@/lib/api';
+import { ChevronRight, History, Redo2, RotateCcw, Trash2 } from 'lucide-react';
+import { memo, useMemo, useState } from 'react';
+import { getMessage, useFeature, useFileRewinds, useStoreValue } from '@/lib/api';
 import type { Message, MessageId, SessionId } from '@/lib/protocol/types';
 import { useUiValue } from '@/lib/uiState';
 import { cx } from '../common';
 import { ConfirmDialog } from '../common/ConfirmDialog';
+import { openFileRewind, undoableRewind } from './fileRewind';
 import { eraseRemoved, filesChangedIn, restoreRemoved, useSummaryGuard } from './messageActions';
 import { Markdown } from './Markdown';
 import { messageText } from './UserMessage';
@@ -20,8 +21,8 @@ const plural = (n: number, word: string) => `${n.toLocaleString('en-US')} ${word
 /**
  * What one action took out of the context (`discard_messages`): one quiet line, "Removed from
  * context · 4 messages · 2 files stay changed", with Restore and Delete for good. The chevron shows
- * what was said, muted. Files are not rewound, so the line names how many stay changed. Lane
- * "transcript".
+ * what was said, muted. Files are not rewound, so the line names how many stay changed; after
+ * "Rewind conversation and files" it says they were rewound and offers the undo. Lane "transcript".
  */
 export const RemovedMessages = memo(function RemovedMessages({ sessionId, mids, at }: RemovedMessagesProps) {
   const [open, setOpen] = useUiValue(`tx:removed:${sessionId}:${at}`, false);
@@ -30,6 +31,16 @@ export const RemovedMessages = memo(function RemovedMessages({ sessionId, mids, 
   const { guard, dialog } = useSummaryGuard(sessionId);
   const keys = mids.map((id) => `m:${id}` as const);
   const messages = useStoreValue(keys, () => mids.map((id) => getMessage(sessionId, id)).filter((m): m is Message => !!m), [sessionId, mids]);
+  const rewindFeature = useFeature('preview_file_rewind');
+  const rewinds = useFileRewinds(rewindFeature !== false ? sessionId : null);
+  // The files of these messages went back with them (a standing rewind to one of them).
+  const rewound = useMemo(() => {
+    for (const id of mids) {
+      const r = undoableRewind(rewinds, id);
+      if (r) return r;
+    }
+    return null;
+  }, [rewinds, mids]);
   if (!messages.length) return null;
   const files = filesChangedIn(messages);
   const said = messages.flatMap((m) => {
@@ -47,7 +58,14 @@ export const RemovedMessages = memo(function RemovedMessages({ sessionId, mids, 
             ·
           </span>
           <span className="tnum">{plural(messages.length, 'message')}</span>
-          {files.length ? (
+          {rewound ? (
+            <>
+              <span aria-hidden className="text-faint">
+                ·
+              </span>
+              <span className="tnum">{plural(rewound.files, 'file')} rewound</span>
+            </>
+          ) : files.length ? (
             <>
               <span aria-hidden className="text-faint">
                 ·
@@ -64,6 +82,12 @@ export const RemovedMessages = memo(function RemovedMessages({ sessionId, mids, 
           <RotateCcw size={12} strokeWidth={1.75} aria-hidden />
           Restore
         </button>
+        {rewound ? (
+          <button type="button" className="tx-link-btn" onClick={() => openFileRewind(sessionId, { rewindId: rewound.id })}>
+            <Redo2 size={12} strokeWidth={1.75} aria-hidden />
+            Undo file rewind
+          </button>
+        ) : null}
         {eraseFeature !== false ? (
           <button type="button" className="tx-link-btn" onClick={() => setConfirmErase(true)}>
             <Trash2 size={12} strokeWidth={1.75} aria-hidden />

@@ -1,0 +1,6 @@
+{
+  "//": "Public keys whose release signatures the updater accepts (electron/update-signature.ts). Added by `node scripts/release-key.mjs keygen`; never a private key. An app built with no key here cannot update itself, so the release workflow refuses to build one.",
+  "keys": [
+    "ERXY4Azo9HVFv8TufvD4IBqgeegKurmKVowbVVZ0Tg4="
+  ]
+}

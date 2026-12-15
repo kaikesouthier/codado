@@ -14,6 +14,8 @@
  * Owner: data lane.
  */
 
+import { own } from './own';
+
 export interface HighlightToken {
   content: string;
   /** CSS color value, e.g. `var(--syn-kw)`; undefined = inherit (`--syn-fg`). */
@@ -136,7 +138,7 @@ const ALIAS: Record<string, string> = {
 /** Normalize fence languages to Shiki ids ("rs" → "rust", "sh" → "bash", "" → "text"). */
 export function normalizeLang(lang: string): string {
   const l = lang.trim().toLowerCase();
-  return ALIAS[l] ?? (l || 'text');
+  return own(ALIAS, l) ?? (l || 'text');
 }
 
 interface Waiting {

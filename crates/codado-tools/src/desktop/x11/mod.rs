@@ -104,9 +104,9 @@ fn worker() -> Sender<Job> {
                     while let Ok(job) = rx.recv() {
                         b.begin();
                         // A panic in one call must not take the worker (and every later call)
-                        // down with it.
+                        // down with it. The indicator stays when a call leaves it dimmed (until
+                        // its turn ends); a call that ends while it acts hides it (`signal.rs`).
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&mut b)));
-                        overlay::hide();
                     }
                 })
                 .expect("the desktop worker thread starts");
@@ -188,6 +188,21 @@ pub fn hotkey_label() -> Option<String> {
     overlay::hotkey_label()
 }
 
+/// The windows on the screen, top first (`None`: no display to ask).
+pub fn list_windows() -> Option<Vec<WindowInfo>> {
+    if env_reason(std::env::var("DISPLAY").ok().as_deref(), None, None).is_some() {
+        return None;
+    }
+    let x = sys::X::connect().ok()?;
+    let windows = x.list(&mut sys::ProcessNames::default(), &overlay::windows()).ok()?;
+    Some(windows.into_iter().map(|w| w.info).collect())
+}
+
+/// Hides the indicator (without waiting for it).
+pub fn hide_indicator() {
+    overlay::hide();
+}
+
 /// A friendly app name that is no running executable but the title of exactly one app's windows
 /// ("calculator"), or a window class (`WM_CLASS`, e.g. "libreoffice-writer"): that app's
 /// executable name.
@@ -245,7 +260,12 @@ impl Backend for X11Backend {
     }
 
     fn capture(&mut self, area: Rect) -> Result<Pixels, String> {
-        self.x()?.capture(area)
+        let mut px = self.x()?.capture(area)?;
+        // X11 cannot keep a window out of a capture: what of the indicator shows is greyed out.
+        for r in overlay::shown_rects() {
+            px.fill(&r, super::pixels::MASK);
+        }
+        Ok(px)
     }
 
     fn cursor(&mut self) -> Point {
@@ -325,13 +345,9 @@ impl Backend for X11Backend {
     }
 
     fn overlay(&mut self, o: Option<Overlay>) {
-        match o {
-            Some(o) => {
-                let screens = self.x().map(|x| x.screens()).unwrap_or_default();
-                overlay::show(&o.label, o.rect, screens);
-            }
-            None => overlay::hide(),
-        }
+        let screens = if o.is_some() { self.x().map(|x| x.screens()).unwrap_or_default() } else { Vec::new() };
+        let n = super::signal::set(o, |o| overlay::post(o, screens));
+        overlay::wait(n);
     }
 
     fn now_ms(&mut self) -> u64 {

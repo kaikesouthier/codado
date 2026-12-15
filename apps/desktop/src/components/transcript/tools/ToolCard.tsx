@@ -4,7 +4,7 @@ import { agentIdsOfPart, agentName, agentSendMessage, isAgentTool } from '@/lib/
 import { getBridge } from '@/lib/bridge';
 import { formatCount, formatDuration } from '@/lib/format';
 import type { AllowRule, EditMetadata, ShellMetadata, ToolCallPart } from '@/lib/protocol/types';
-import { diffStatOf, metadataOf, parseToolInput, shellExitCode, toolDurationMs, toolMeta } from '@/lib/tools';
+import { browserUrl, diffStatOf, metadataOf, parseToolInput, shellExitCode, toolDurationMs, toolMeta } from '@/lib/tools';
 import { useUiValue } from '@/lib/uiState';
 import { requestStop } from '../../app/GlobalShortcuts';
 import { useKnownSessions } from '../../agents/agentUi';
@@ -13,12 +13,13 @@ import { useElementWidth, useStickOnCommit, useTranscript } from '../context';
 import { CopyButton } from '../CopyButton';
 import { AgentLinks } from './AgentLinks';
 import { stripAnsi } from './ansi';
-import { DesktopShots } from './DesktopShots';
+import { diagnosticErrors, DiagnosticsBadge, DiagnosticsPanel, diagnosticsOf } from './Diagnostics';
 import { DiffView, type DiffLayout } from './DiffView';
 import { Diffstat } from './Diffstat';
 import { TerminalOutput } from './TerminalOutput';
 import { StateMeta } from './ToolRow';
 import { headerTarget, stateVerb } from './toolText';
+import { ToolShots } from './ToolShots';
 import { ToolStateSlot } from './ToolStateSlot';
 
 /** Unified/Split appears when the card is at least this wide (DESIGN.md §6.10). */
@@ -59,9 +60,11 @@ function defaultOpen(part: ToolCallPart, latest: boolean, turnOpen: boolean): bo
     if (exit != null && exit !== 0) return true;
     return part.state === 'completed' && latest && turnOpen;
   }
-  // The latest desktop call of a running turn shows what it saw.
-  if (part.name === 'desktop') return part.state === 'completed' && latest && turnOpen;
+  // The latest desktop or browser call of a running turn shows what it saw.
+  if (part.name === 'desktop' || part.name === 'browser') return part.state === 'completed' && latest && turnOpen;
   if (part.name === 'edit' || part.name === 'write') {
+    // The language server found errors: the user sees them without opening the card.
+    if (part.state === 'completed' && diagnosticErrors(diagnosticsOf(part)) > 0) return true;
     const s = diffStatOf(part);
     // Tiny edits (≤ 2 lines) stay one line; the reference shows +2 collapsed, +13 −4 open.
     return part.state === 'completed' && !!s && s.added + s.removed > 2;
@@ -128,6 +131,19 @@ function TaskFooter({ part }: { part: ToolCallPart }) {
         </span>
       ) : null}
       {text ? <CopyButton text={() => text} label="Copy output" /> : null}
+    </div>
+  );
+}
+
+/** Under a `browser` card's text: the address its tab ended on. */
+function BrowserFooter({ url }: { url: string }) {
+  return (
+    <div className="tx-term-foot">
+      <span className="tx-term-foot-item text-fg-2" title={url}>
+        <span className="truncate font-mono">{url}</span>
+      </span>
+      <span className="flex-1" />
+      <CopyButton text={() => url} label="Copy address" />
     </div>
   );
 }
@@ -200,6 +216,7 @@ export const ToolCard = memo(function ToolCard({ part, uiKey, cwd, latest = fals
   const agentTool = isAgentTool(part.name);
   const live = part.state === 'running';
   const md = metadataOf<EditMetadata>(part);
+  const diag = diagnosticsOf(part);
   const stat = diffStatOf(part);
   const exit = shellExitCode(part);
   const dur = toolDurationMs(part);
@@ -207,6 +224,8 @@ export const ToolCard = memo(function ToolCard({ part, uiKey, cwd, latest = fals
   const agentIds = useMemo(() => (agentTool ? agentIdsOfPart(part) : []), [agentTool, part]);
   const agents = useKnownSessions(agentIds);
   const sent = agentSendMessage(part);
+  const pageUrl = browserUrl(part);
+  const shotTool = part.name === 'desktop' || part.name === 'browser';
   // An `agent_*` call about known agents names them (their descriptions) instead of their ids; "all
   // agents" / "running agents" (no ids given) stay as they are.
   const plainTarget = headerTarget(part, cwd);
@@ -218,7 +237,7 @@ export const ToolCard = memo(function ToolCard({ part, uiKey, cwd, latest = fals
     part.state !== 'streaming' &&
     part.state !== 'pending' &&
     part.state !== 'denied' &&
-    (isEdit ? !!md.diff || !!part.output?.content : isShell || isTask ? !!part.output?.content || live : !!part.output?.content || !!sent);
+    (isEdit ? !!md.diff || !!part.output?.content : isShell || isTask ? !!part.output?.content || live : !!part.output?.content || !!sent || !!pageUrl);
   const isOpen = hasBody && (open ?? defaultOpen(part, latest, turnOpen));
   const wide = width >= SPLIT_MIN_WIDTH;
   const layout: DiffLayout = wide ? layoutPref : 'unified';
@@ -260,7 +279,8 @@ export const ToolCard = memo(function ToolCard({ part, uiKey, cwd, latest = fals
             <>
               {stat && (stat.added || stat.removed) ? <Diffstat added={stat.added} removed={stat.removed} /> : null}
               {md.created ? <Tag tone="outline">new file</Tag> : null}
-              {(agentTool || part.name === 'desktop') && toolMeta(part) ? <span className="tnum">{toolMeta(part)}</span> : null}
+              {diag ? <DiagnosticsBadge d={diag} /> : null}
+              {(agentTool || shotTool) && toolMeta(part) ? <span className="tnum">{toolMeta(part)}</span> : null}
               {dur != null && (dur >= 1000 || isShell) ? <span className="tnum">{formatDuration(dur)}</span> : null}
               {exit != null ? <span className={cx('tx-exit', exit === 0 ? 'is-ok' : 'is-bad')}>exit {exit}</span> : null}
               {part.state === 'error' && exit == null ? <span className="text-danger">failed</span> : null}
@@ -295,7 +315,10 @@ export const ToolCard = memo(function ToolCard({ part, uiKey, cwd, latest = fals
       {isOpen ? (
         <div className="tx-card-body animate-fade-in">
           {isEdit && md.diff ? (
-            <DiffView diff={md.diff} path={md.path ?? target} uiKey={uiKey} layout={layout} newFile={!!md.created} />
+            <>
+              <DiffView diff={md.diff} path={md.path ?? target} uiKey={uiKey} layout={layout} newFile={!!md.created} />
+              {diag ? <DiagnosticsPanel d={diag} /> : null}
+            </>
           ) : isShell ? (
             <TerminalOutput
               text={part.output?.content ?? ''}
@@ -313,10 +336,10 @@ export const ToolCard = memo(function ToolCard({ part, uiKey, cwd, latest = fals
               error={part.state === 'error'}
               footer={live ? null : <TaskFooter part={part} />}
             />
-          ) : part.name === 'desktop' ? (
+          ) : shotTool ? (
             <>
-              <DesktopShots part={part} />
-              <CardTextOutput text={part.output?.content ?? ''} live={live} error={part.state === 'error'} />
+              <ToolShots part={part} />
+              <CardTextOutput text={part.output?.content ?? ''} live={live} error={part.state === 'error'} footer={pageUrl ? <BrowserFooter url={pageUrl} /> : null} />
             </>
           ) : sent ? (
             <CardTextOutput text={sent} live={false} error={false} footer={part.output?.content ? <AgentSendFooter text={part.output.content} error={part.state === 'error'} /> : null} />

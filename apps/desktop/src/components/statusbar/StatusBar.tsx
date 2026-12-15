@@ -4,6 +4,7 @@ import { useActiveSessionId, useConnection, useNow, useProviders, useSessionCoun
 import { formatCost, hasEstimatedCost, providerTile, sshHost } from '@/lib/format';
 import type { ProviderStatus } from '@/lib/protocol/types';
 import { setUiValue } from '@/lib/uiState';
+import { useUpdateState } from '@/lib/updates';
 import { Tooltip, cx } from '../common';
 import { jumpToNextError, jumpToNextNeedsYou } from '../app/GlobalShortcuts';
 import { EstimateNote } from '../header/ContextTooltip';
@@ -32,7 +33,7 @@ export function formatUptime(ms: number): string {
 /**
  * Status bar (DESIGN.md §6.17): 24 px, full width, 11 px text-3, tabular; items are 20 px hoverable
  * buttons. ● daemon 0.4.2 · up 3d 4h (→ Settings › Daemon) · ● N running (→ Active filter) · ● N
- * needs you (warn, Ctrl J) · ● N error (danger, filters the sidebar) · spacer · today $11.86 ·
+ * needs you (warn, Ctrl J) · ● update 0.6.0 (accent, a newer release; → Settings › Updates) · ● N error (danger, filters the sidebar) · spacer · today $11.86 ·
  * provider health (→ Settings › Providers) · SSH host. Low contrast by design.
  */
 export function StatusBar() {
@@ -47,6 +48,8 @@ export function StatusBar() {
   const connected = status === 'connected';
   const host = active ? sshHost(active.cwd) : null;
   const daemonText = info.daemon ? `daemon ${info.daemon.version}` : 'daemon';
+  const update = useUpdateState();
+  const updating = update && update.phase !== 'idle' && update.phase !== 'checking';
 
   return (
     <footer
@@ -58,6 +61,12 @@ export function StatusBar() {
         <b className="font-semibold text-fg-2">{daemonText}</b>
         <span>{connected ? (info.daemon?.started_at ? `· up ${formatUptime(now - info.daemon.started_at)}` : '') : `· ${status}`}</span>
       </Item>
+      {update?.available ? (
+        <Item label={updating ? `Installing codado ${update.available.version}` : `codado ${update.available.version} is available: open Settings › Updates`} onClick={() => openSettings('daemon', 'update-status')}>
+          <Dot className="bg-accent" />
+          <span className="text-accent-text">update {update.available.version}</span>
+        </Item>
+      ) : null}
       {counts.running ? (
         <Item
           label="Show active sessions"

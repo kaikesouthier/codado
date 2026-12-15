@@ -105,7 +105,7 @@ export const MOCK_PRESETS: ProviderPreset[] = [
   { id: 'lmstudio', name: 'LM Studio', base_url: 'http://localhost:1234/v1', api_key_env: null, key_url: null, requires_key: false, local: true, note: "Models loaded in LM Studio's local server" },
 ];
 
-export function mockId(prefix: 'msg' | 'att' | 'req' | 'job' | 'call' | 'rule' | 'ses'): string {
+export function mockId(prefix: 'msg' | 'att' | 'req' | 'job' | 'call' | 'rule' | 'ses' | 'rwd'): string {
   seq += 1;
   return `${prefix}_01JMOCK${String(seq).padStart(16, '0')}`;
 }
@@ -283,7 +283,10 @@ export function mockConfig(models: ModelInfo[]): ConfigView {
     webfetch: { enabled: true, allow_private_hosts: [], use_system_proxy: false },
     search: { mode: 'all', order: ['serper', 'deepseek', 'brave', 'tavily', 'exa', 'searxng'], disabled: ['duckduckgo'], max_results: 8, cache_minutes: 15, searxng_url: '' },
     git: { trusted_dirs: [] },
-    desktop: { enabled: false, deny_apps: [], allow_apps: [] },
+    desktop: { enabled: false, deny_apps: [], allow_apps: [], signal: 'turn', whole_screen: true },
+    browser: { enabled: false, headless: false, path: '', idle_minutes: 10, solver: '', daily_cap_usd: 1 },
+    lsp: { enabled: true, trusted_dirs: [], warnings: false, wait_ms: 2500, idle_minutes: 10, max_servers: 4, servers: {} },
+    revision: 1,
   };
 }
 
@@ -608,7 +611,31 @@ function galleryMessages(sid: SessionId, now: number, cwd: string): Message[] {
     tool('edit', { path: 'src/lib/format.ts', old_string: 'a', new_string: 'b' }, 'pending', { title: 'src/lib/format.ts' }),
     tool('edit', { path: 'crates/codado-daemon/src/files.rs', old_string: '…', new_string: '…' }, 'completed', {
       title: 'crates/codado-daemon/src/files.rs',
-      output: output('Edited.', { path: 'crates/codado-daemon/src/files.rs', diff: FILES_RS_DIFF, ...countDiff(FILES_RS_DIFF), created: false }),
+      output: output(
+        'Edited.\n\nrust-analyzer: 1 error in crates/codado-daemon/src/files.rs\ncrates/codado-daemon/src/files.rs:44:21: error[E0425]: cannot find value `limit` in this scope',
+        {
+          path: 'crates/codado-daemon/src/files.rs',
+          diff: FILES_RS_DIFF,
+          ...countDiff(FILES_RS_DIFF),
+          created: false,
+          diagnostics: {
+            server: 'rust-analyzer',
+            language: 'rust',
+            root: PROJECTS.codado,
+            path: 'crates/codado-daemon/src/files.rs',
+            status: 'ok',
+            elapsed_ms: 840,
+            errors: 1,
+            warnings: 1,
+            items: [
+              { path: 'crates/codado-daemon/src/files.rs', line: 44, column: 21, severity: 'error', code: 'E0425', source: 'rustc', message: 'cannot find value `limit` in this scope' },
+              { path: 'crates/codado-daemon/src/files.rs', line: 3, column: 5, severity: 'warning', code: 'unused_imports', source: 'rustc', message: 'unused import: `std::fs`' },
+            ],
+            other_files: [],
+            truncated: false,
+          },
+        },
+      ),
       started: at(8),
       ended: at(9.4),
     }),

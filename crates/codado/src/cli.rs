@@ -51,6 +51,8 @@ pub enum Cmd {
     Stop(StopArgs),
     /// Replace the running daemon with this executable; clients reconnect automatically.
     Upgrade,
+    /// Check whether a newer codado is released (the desktop app installs it).
+    Update(UpdateArgs),
     /// Print the version and the commit this binary was built from.
     Version(VersionArgs),
     /// List, add, remove and test model providers (`codado providers add groq`).
@@ -167,7 +169,8 @@ pub struct RunArgs {
     /// Working directory for the new session (default: the current directory).
     #[arg(long, value_name = "DIR", conflicts_with = "session")]
     pub cwd: Option<PathBuf>,
-    /// Allow every tool call without asking.
+    /// Allow tool calls without asking, except those codado asks about every time (allow once
+    /// only: its own data, browser hand-offs, payments, passwords, safety limits), which are denied.
     #[arg(long)]
     pub auto: bool,
     /// Print every event as one JSON object per line instead of text.
@@ -211,13 +214,23 @@ pub struct StopArgs {
 }
 
 #[derive(Args, Debug, Clone, Default)]
+pub struct UpdateArgs {
+    /// Only check (the default: `codado update` never installs anything).
+    #[arg(long)]
+    pub check: bool,
+    /// Print `{"current", "latest", "update_available", "url", "assets", ...}` as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug, Clone, Default)]
 pub struct VersionArgs {
     /// Print `{"version", "commit", "commit_time", "dirty"}` as JSON.
     #[arg(long)]
     pub json: bool,
 }
 
-const SUBCOMMANDS: [&str; 7] = ["daemon", "run", "sessions", "stop", "upgrade", "version", "providers"];
+const SUBCOMMANDS: [&str; 8] = ["daemon", "run", "sessions", "stop", "upgrade", "update", "version", "providers"];
 
 /// A one-word TUI prompt that is really a mistyped subcommand (`codado sesions`) would be sent to
 /// the model; catch it. `codado -- <word>` bypasses the check.
@@ -360,6 +373,8 @@ mod tests {
         assert!(matches!(parse(&["stop"]).unwrap().command, Some(Cmd::Stop(s)) if !s.now));
         assert!(matches!(parse(&["stop", "--now"]).unwrap().command, Some(Cmd::Stop(s)) if s.now));
         assert!(matches!(parse(&["upgrade"]).unwrap().command, Some(Cmd::Upgrade)));
+        assert!(matches!(parse(&["update"]).unwrap().command, Some(Cmd::Update(UpdateArgs { check: false, json: false }))));
+        assert!(matches!(parse(&["update", "--check", "--json"]).unwrap().command, Some(Cmd::Update(UpdateArgs { check: true, json: true }))));
         assert!(matches!(parse(&["version", "--json"]).unwrap().command, Some(Cmd::Version(VersionArgs { json: true }))));
         assert!(matches!(parse(&["providers"]).unwrap().command, Some(Cmd::Providers { action: None })));
         let Some(Cmd::Providers { action: Some(ProvidersCmd::Add(a)) }) = parse(&["providers", "add", "box", "--url", "http://localhost:8000/v1", "--no-key"]).unwrap().command else {
@@ -395,6 +410,7 @@ mod tests {
         let raw = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(mistyped_subcommand(&raw(&["sesions"]), &raw(&["codado", "sesions"])), Some("sessions"));
         assert_eq!(mistyped_subcommand(&raw(&["upgrad"]), &raw(&["codado", "upgrad"])), Some("upgrade"));
+        assert_eq!(mistyped_subcommand(&raw(&["updat"]), &raw(&["codado", "updat"])), Some("update"));
         assert_eq!(mistyped_subcommand(&raw(&["daemn"]), &raw(&["codado", "daemn"])), Some("daemon"));
         assert_eq!(mistyped_subcommand(&raw(&["sesions"]), &raw(&["codado", "--", "sesions"])), None);
         assert_eq!(mistyped_subcommand(&raw(&["refactor"]), &raw(&["codado", "refactor"])), None);

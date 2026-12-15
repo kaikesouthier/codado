@@ -10,8 +10,8 @@ import { getUiValue, setUiValue, useUiValue } from '@/lib/uiState';
 
 export type MainView = 'session' | 'home' | 'settings';
 /** One page of Settings (DESIGN.md §6.19): the nav item, the page title and this id are one thing. */
-export type SettingsSection = 'providers' | 'search' | 'defaults' | 'daemon' | 'appearance' | 'notifications' | 'keyboard';
-export const SETTINGS_SECTIONS: readonly SettingsSection[] = ['providers', 'search', 'defaults', 'daemon', 'appearance', 'notifications', 'keyboard'];
+export type SettingsSection = 'providers' | 'search' | 'browser' | 'desktop' | 'mcp' | 'defaults' | 'safety' | 'daemon' | 'appearance' | 'notifications' | 'keyboard';
+export const SETTINGS_SECTIONS: readonly SettingsSection[] = ['providers', 'search', 'browser', 'desktop', 'mcp', 'defaults', 'safety', 'daemon', 'appearance', 'notifications', 'keyboard'];
 
 /**
  * Ids of the pages before the 2026-12 regrouping, still accepted wherever an id comes from outside

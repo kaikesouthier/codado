@@ -21,6 +21,7 @@
  * Owner: data lane.
  */
 import type { Bridge, Connection, OrderedResult, RequestOptions } from './bridge';
+import { emitBrowserViewEvent, isBrowserViewEvent } from './browserView';
 import type { ConnectionStatus } from './ipc-contract';
 import { ProtocolError } from './protocol/schemas';
 import {
@@ -123,6 +124,8 @@ export class Client {
   private readonly held = new Set<SessionId>();
   private offs: Array<() => void> = [];
   private lastStatus: ConnectionStatus = 'connecting';
+  /** The `browser_client` `dock` last sent on this connection (null: none yet). */
+  private claimedDock: boolean | null = null;
   /** Incremented on every transition to connected; async work from an older connection is dropped. */
   private connGen = 0;
   private daemonKey: string | null = null;
@@ -196,6 +199,9 @@ export class Client {
     this.conn = conn;
     this.offs.push(
       conn.onEvent((ev, ord) => {
+        // The browser pane's live view (./browserView.ts): not session history, so never held or
+        // dropped by the store while a snapshot loads.
+        if (isBrowserViewEvent(ev)) return emitBrowserViewEvent(ev);
         this.s.push(ev, ord);
         switch (ev.type) {
           case 'models_updated':
@@ -221,10 +227,27 @@ export class Client {
           this.subscribed.clear();
           clearTimeout(this.resyncTimer);
         } else if (was !== 'connected') {
+          this.claimBrowser(true);
           void this.resync();
         }
       }),
+      this.s.subscribe('settings', () => this.claimBrowser(false)),
     );
+  }
+
+  /**
+   * `browser_client` for a page that talks to the daemon itself (the dev/test page, the mock):
+   * does it show the browser in its pane (Settings › Browser › "Show the browser"). In Electron,
+   * main sends it after every handshake, with the app's monitor (electron/browser-client.ts).
+   */
+  private claimBrowser(force: boolean): void {
+    if (!this.bridge || this.bridge.kind === 'electron' || this.lastStatus !== 'connected') return;
+    const dock = this.s.settings.browserPane !== 'window';
+    if (!force && dock === this.claimedDock) return;
+    this.claimedDock = dock;
+    this.callOptional({ type: 'browser_client', dock }).catch(() => {
+      if (this.claimedDock === dock) this.claimedDock = null;
+    });
   }
 
   stop(): void {
@@ -237,6 +260,7 @@ export class Client {
     this.loading.clear();
     this.recent = [];
     this.lastStatus = 'connecting';
+    this.claimedDock = null;
     clearTimeout(this.usageTimer);
     clearTimeout(this.resyncTimer);
     for (const t of this.checkTimers.values()) clearTimeout(t);
@@ -543,6 +567,11 @@ export class Client {
         this.s.setFeature('fork_session', ok);
         this.s.setFeature('restore_messages', ok);
         this.s.setFeature('erase_messages', ok);
+      }),
+      // Rewinding files: the preview changes nothing and answers for `rewind_files` too.
+      this.probe({ type: 'preview_file_rewind', session_id: 'ses_probe', message_id: 'msg_probe' }).then((ok) => {
+        if (ok === undefined || gen !== this.connGen) return;
+        this.s.setFeature('rewind_files', ok);
       }),
       // An empty draft is refused before anything starts.
       this.probe({ type: 'start_prompt_helper', draft: '' }).then((ok) => {

@@ -20,6 +20,7 @@ import { store } from '@/lib/store/store';
 import { getUiValue, setUiValue } from '@/lib/uiState';
 import { nextEffort } from '../composer/EffortSegment';
 import { effortFor, HOME_COMPOSER, HOME_EFFORT_KEY, HOME_MODEL_KEY } from '../composer/target';
+import { toggleBrowserPane } from '../browser/paneState';
 import { breakpointOf, getWindowWidth, SPLIT_MIN_WIDTH, toggleInspector } from './layout';
 import {
   bindPaneReaders,
@@ -331,7 +332,7 @@ function zoomBy(dir: 1 | -1 | null) {
   if (next !== z) void setAppSettings({ zoom: next });
 }
 
-const ZONES = ['sidebar', 'main-transcript', 'main-composer', 'split-transcript', 'split-composer', 'inspector'] as const;
+const ZONES = ['sidebar', 'main-transcript', 'main-composer', 'split-transcript', 'split-composer', 'browser', 'inspector'] as const;
 
 function cycleFocus(dir: 1 | -1) {
   const zones = ZONES.map((z) => document.querySelector<HTMLElement>(`[data-focus-zone="${z}"]`)).filter((z): z is HTMLElement => !!z);
@@ -456,6 +457,12 @@ export function handleGlobalKey(e: KeyboardEvent): void {
       return;
     }
     if (key === 'i' && !e.shiftKey) return done(), toggleInspector(store.settings.inspectorOpen);
+    if (key === 'b' && e.shiftKey) {
+      done();
+      // The browser pane (also from inside it: the pane leaves this key to the app).
+      if (store.settings.browserPane !== 'window' && getMainView() === 'session' && focused) toggleBrowserPane();
+      return;
+    }
     if (e.key === '\\') return done(), toggleSplit();
     if (key === 'w' && !e.shiftKey) {
       done();

@@ -20,7 +20,7 @@ pub use util::encode_component;
 
 use codado_core::config::ConfigView;
 use codado_core::protocol::{
-    AllowRule, ApiKey, Command, CompactSessionResult, DaemonInfo, Event, Job, ListFilesResult, ProviderStatus, SearchHit, SendResult,
+    AgentGroup, AgentOptions, AgentWorktreeDiff, AllowRule, ApiKey, Command, ResolveWorktreeResult, WorktreeAction, CompactSessionResult, DaemonInfo, Event, Job, ListFilesResult, ProviderStatus, SearchHit, SendResult,
     SessionSnapshot, SetApiKeyResult, ShutdownMode, TestProviderResult, UsageSummary, WatchSettings, WatchStatus,
     WorkspaceInfo,
 };
@@ -672,7 +672,13 @@ impl Client {
     }
 
     pub async fn respond_permission(&self, id: &RequestId, decision: PermissionDecision, note: Option<String>) -> Result<()> {
-        self.request(Command::RespondPermission { request_id: id.clone(), decision, note }).await.map(drop)
+        self.respond_permission_with(id, decision, note, None).await
+    }
+
+    /// [`Client::respond_permission`] with one of the request's `always_options` (`pattern`) to
+    /// remember instead of its own pattern (an MCP server's every tool).
+    pub async fn respond_permission_with(&self, id: &RequestId, decision: PermissionDecision, note: Option<String>, pattern: Option<String>) -> Result<()> {
+        self.request(Command::RespondPermission { request_id: id.clone(), decision, note, pattern }).await.map(drop)
     }
 
     pub async fn set_model(&self, id: &SessionId, model: ModelRef, effort: Option<Effort>) -> Result<()> {
@@ -725,7 +731,21 @@ impl Client {
     /// `default_effort`, `permission_mode`, `resume_on_start`, `providers.<id>.{model_filter,
     /// curate_models, discover_models}`); anything else fails with code `forbidden_field`.
     pub async fn update_config(&self, patch: Value) -> Result<ConfigView> {
-        decode("update_config", "config", self.request(Command::UpdateConfig { patch }).await?)
+        decode("update_config", "config", self.request(Command::UpdateConfig { patch, base_revision: None }).await?)
+    }
+
+    /// [`Client::update_config`] for a patch built from the configuration at `base_revision`
+    /// (`ConfigView::revision`): refused with code `stale` once it changed (config.toml edited by
+    /// hand, another client), so a list sent whole never drops what was added meanwhile. Read the
+    /// configuration again and rebuild the patch.
+    pub async fn update_config_at(&self, patch: Value, base_revision: u64) -> Result<ConfigView> {
+        let cmd = Command::UpdateConfig { patch, base_revision: Some(base_revision) };
+        decode("update_config", "config", self.request(cmd).await?)
+    }
+
+    /// Takes a notice about config.toml away (`ConfigView::notices`).
+    pub async fn dismiss_config_notice(&self, id: &str) -> Result<ConfigView> {
+        decode("dismiss_config_notice", "config", self.request(Command::DismissConfigNotice { id: id.to_owned() }).await?)
     }
 
     /// Stores (`Some`) or removes (`None`) a provider's API key. The daemon never sends it back.
@@ -755,6 +775,62 @@ impl Client {
     /// One real search on one engine. A failed test is `ok: false`, not an error.
     pub async fn test_search_engine(&self, engine: &str) -> Result<codado_core::protocol::TestSearchEngineResult> {
         decode("test_search_engine", "test_search_engine", self.request(Command::TestSearchEngine { engine: engine.to_owned() }).await?)
+    }
+
+    // ---- MCP servers (docs/MCP_PLAN.md) ------------------------------------------------------
+
+    /// The user's MCP servers and, with `cwd`, the project servers there (`.mcp.json`).
+    pub async fn list_mcp_servers(&self, cwd: Option<&str>) -> Result<codado_core::mcp::ListMcpServersResult> {
+        decode("list_mcp_servers", "list_mcp_servers", self.request(Command::ListMcpServers { cwd: cwd.map(str::to_owned) }).await?)
+    }
+
+    pub async fn add_mcp_server(&self, name: &str, server: codado_core::mcp::McpServerEdit) -> Result<codado_core::mcp::McpServerStatus> {
+        let r: codado_core::mcp::McpServerResult = decode("add_mcp_server", "add_mcp_server", self.request(Command::AddMcpServer { name: name.to_owned(), server }).await?)?;
+        Ok(r.server)
+    }
+
+    pub async fn update_mcp_server(&self, name: &str, server: codado_core::mcp::McpServerEdit) -> Result<codado_core::mcp::McpServerStatus> {
+        let r: codado_core::mcp::McpServerResult =
+            decode("update_mcp_server", "update_mcp_server", self.request(Command::UpdateMcpServer { name: name.to_owned(), server }).await?)?;
+        Ok(r.server)
+    }
+
+    pub async fn remove_mcp_server(&self, name: &str) -> Result<()> {
+        self.request(Command::RemoveMcpServer { name: name.to_owned() }).await.map(drop)
+    }
+
+    /// Starts a server again; `project` names a project server's directory.
+    pub async fn restart_mcp_server(&self, name: &str, project: Option<&str>) -> Result<codado_core::mcp::McpServerStatus> {
+        let cmd = Command::RestartMcpServer { name: name.to_owned(), project: project.map(str::to_owned) };
+        let r: codado_core::mcp::McpServerResult = decode("restart_mcp_server", "restart_mcp_server", self.request(cmd).await?)?;
+        Ok(r.server)
+    }
+
+    /// The server's stderr and codado's notes about it, oldest first.
+    pub async fn mcp_server_log(&self, name: &str, project: Option<&str>) -> Result<Vec<String>> {
+        let cmd = Command::McpServerLog { name: name.to_owned(), project: project.map(str::to_owned) };
+        let r: codado_core::mcp::McpServerLogResult = decode("mcp_server_log", "mcp_server_log", self.request(cmd).await?)?;
+        Ok(r.lines)
+    }
+
+    /// Approves (`Some(true)`), refuses (`Some(false)`) or forgets (`None`) a project's server.
+    /// `fingerprint`: the entry the user was shown (its status's `fingerprint`), required to
+    /// approve; the daemon refuses when the entry changed since.
+    pub async fn trust_mcp_server(&self, project: &str, name: &str, allow: Option<bool>, fingerprint: Option<&str>) -> Result<codado_core::mcp::McpServerStatus> {
+        let cmd = Command::TrustMcpServer { project: project.to_owned(), name: name.to_owned(), allow, fingerprint: fingerprint.map(str::to_owned) };
+        let r: codado_core::mcp::McpServerResult = decode("trust_mcp_server", "trust_mcp_server", self.request(cmd).await?)?;
+        Ok(r.server)
+    }
+
+    /// Starts signing in to a remote server: the address to open in a browser.
+    pub async fn mcp_sign_in(&self, name: &str, project: Option<&str>) -> Result<String> {
+        let cmd = Command::McpSignIn { name: name.to_owned(), project: project.map(str::to_owned) };
+        let r: codado_core::mcp::McpSignInResult = decode("mcp_sign_in", "mcp_sign_in", self.request(cmd).await?)?;
+        Ok(r.url)
+    }
+
+    pub async fn mcp_sign_out(&self, name: &str, project: Option<&str>) -> Result<()> {
+        self.request(Command::McpSignOut { name: name.to_owned(), project: project.map(str::to_owned) }).await.map(drop)
     }
 
     /// The OpenAI-compatible services the daemon knows by name.
@@ -865,6 +941,31 @@ impl Client {
         self.request(Command::RetryTurn { session_id: id.clone() }).await.map(drop)
     }
 
+    /// What an agent changed in its git worktree (docs/AGENT_WORKTREES_PLAN.md).
+    pub async fn agent_worktree_diff(&self, id: &SessionId) -> Result<AgentWorktreeDiff> {
+        let cmd = Command::AgentWorktreeDiff { session_id: id.clone() };
+        decode("agent_worktree_diff", "agent_worktree_diff", self.request(cmd).await?)
+    }
+
+    /// Merges, keeps or discards an agent's worktree. A conflict or a blocked merge is an
+    /// answer (`outcome`) that changed nothing, not an error.
+    pub async fn resolve_agent_worktree(&self, id: &SessionId, action: WorktreeAction) -> Result<ResolveWorktreeResult> {
+        let cmd = Command::ResolveAgentWorktree { session_id: id.clone(), action };
+        decode("resolve_agent_worktree", "resolve_agent_worktree", self.request(cmd).await?)
+    }
+
+    /// Sets a session's agent defaults (worktrees, the manager disposition); `None` keeps a value.
+    pub async fn set_agent_options(&self, id: &SessionId, worktrees: Option<bool>, manager: Option<bool>) -> Result<AgentOptions> {
+        let cmd = Command::SetAgentOptions { session_id: id.clone(), worktrees, manager };
+        decode("set_agent_options", "agent_options", self.request(cmd).await?)
+    }
+
+    /// The agent group a session belongs to: root, board and recent links.
+    pub async fn get_agent_group(&self, id: &SessionId) -> Result<AgentGroup> {
+        let cmd = Command::GetAgentGroup { session_id: id.clone() };
+        decode("get_agent_group", "agent_group", self.request(cmd).await?)
+    }
+
     /// Summarizes older turns into a structured checkpoint (`Session.meta["compaction"]`) while
     /// keeping recent turns verbatim. Unlocks sessions stuck in `error` state.
     pub async fn compact_session(&self, id: &SessionId, focus: Option<String>) -> Result<CompactSessionResult> {
@@ -894,6 +995,43 @@ impl Client {
     ) -> Result<codado_core::protocol::DiscardMessagesResult> {
         let cmd = Command::DiscardMessages { session_id: id.clone(), message_id: message_id.clone(), scope, allow_summary_reset };
         decode("discard_messages", "discard_messages", self.request(cmd).await?)
+    }
+
+    /// What rewinding the files to just before `message_id`, or undoing the rewind `rewind_id`,
+    /// would do (docs/CHECKPOINTS_PLAN.md). Changes nothing.
+    pub async fn preview_file_rewind(
+        &self,
+        id: &SessionId,
+        message_id: Option<&MessageId>,
+        rewind_id: Option<&str>,
+    ) -> Result<codado_core::protocol::FileRewindPreview> {
+        let cmd = Command::PreviewFileRewind {
+            session_id: id.clone(),
+            message_id: message_id.cloned(),
+            rewind_id: rewind_id.map(str::to_owned),
+        };
+        decode("preview_file_rewind", "preview_file_rewind", self.request(cmd).await?)
+    }
+
+    /// Rewinds the files as `preview_file_rewind` describes: conflicts are kept unless `overwrite`
+    /// names them. See `Command::RewindFiles`.
+    pub async fn rewind_files(
+        &self,
+        id: &SessionId,
+        message_id: Option<&MessageId>,
+        rewind_id: Option<&str>,
+        overwrite: Vec<String>,
+    ) -> Result<codado_core::protocol::RewindFilesResult> {
+        let cmd = Command::RewindFiles {
+            session_id: id.clone(),
+            message_id: message_id.cloned(),
+            rewind_id: rewind_id.map(str::to_owned),
+            overwrite,
+            skip: Vec::new(),
+            conversation: false,
+            allow_summary_reset: false,
+        };
+        decode("rewind_files", "rewind_files", self.request(cmd).await?)
     }
 
     /// Stops a background job (no permission prompt) and returns it as it is afterwards

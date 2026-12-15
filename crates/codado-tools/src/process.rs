@@ -44,7 +44,7 @@ impl Drop for TempScript {
 }
 
 /// Whole-tree handle for a spawned child.
-pub(crate) struct ProcessTree {
+pub struct ProcessTree {
     pid: u32,
     /// Set once the tree is known to be empty (avoids signalling a recycled process group).
     finished: AtomicBool,
@@ -67,12 +67,12 @@ impl ProcessTree {
         }
     }
 
-    pub(crate) fn pid(&self) -> u32 {
+    pub fn pid(&self) -> u32 {
         self.pid
     }
 
     /// Kills every process in the tree. Idempotent.
-    pub(crate) fn kill(&self) {
+    pub fn kill(&self) {
         if self.finished.load(Ordering::Acquire) {
             return;
         }
@@ -168,6 +168,30 @@ pub(crate) struct SpawnRequest<'a> {
     pub script: TempScript,
 }
 
+/// Starts `cmd` as a tree of processes that is killed as a whole (and, on Windows, with the
+/// daemon: a Job Object with kill-on-close; on Unix a process group of its own), without a
+/// console window. The caller sets the program, arguments, environment, working directory and
+/// pipes; this sets the creation flags and `kill_on_drop`. Dropping the returned [`ProcessTree`]
+/// kills the tree. Used for long-lived children such as MCP servers.
+pub fn spawn_tree(cmd: &mut Command) -> std::io::Result<(Child, ProcessTree)> {
+    cmd.kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+        cmd.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
+    }
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd.spawn()?;
+    match ProcessTree::attach(&child) {
+        Ok(tree) => Ok((child, tree)),
+        Err(e) => {
+            let _ = child.start_kill();
+            Err(std::io::Error::other(e))
+        }
+    }
+}
+
 pub(crate) fn spawn(req: SpawnRequest<'_>) -> Result<Running, String> {
     let mut cmd = Command::new(req.program);
     cmd.args(req.args);
@@ -214,6 +238,60 @@ pub(crate) fn spawn(req: SpawnRequest<'_>) -> Result<Running, String> {
         tokio::spawn(read_stream(err, tx));
     }
     Ok(Running { child, tree, rx, _script: req.script, rx_open: true, status: None })
+}
+
+/// A long-running helper with piped stdin, stdout and stderr (a language server): its own process
+/// tree like a shell command's, below normal priority so its indexing never makes the machine
+/// sluggish. Dropping the tree kills it.
+pub(crate) struct Piped {
+    pub child: Child,
+    pub tree: ProcessTree,
+}
+
+pub(crate) fn spawn_piped(
+    program: &Path,
+    args: &[String],
+    workdir: &Path,
+    env_remove: &[std::ffi::OsString],
+    env_set: &[(String, String)],
+) -> Result<Piped, String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .current_dir(workdir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for name in env_remove {
+        cmd.env_remove(name);
+    }
+    for (k, v) in env_set {
+        cmd.env(k, v);
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, CREATE_SUSPENDED};
+        cmd.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+    }
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+        // SAFETY: `nice` is a plain system call, safe between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::nice(10);
+                Ok(())
+            });
+        }
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("could not start {}: {e}", program.display()))?;
+    match ProcessTree::attach(&child) {
+        Ok(tree) => Ok(Piped { child, tree }),
+        Err(e) => {
+            let _ = child.start_kill();
+            Err(e)
+        }
+    }
 }
 
 async fn read_stream<R: AsyncRead + Unpin>(mut r: R, tx: mpsc::Sender<CleanChunk>) {

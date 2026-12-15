@@ -59,14 +59,15 @@ export function localFsPath(v: unknown, platform: NodeJS.Platform = process.plat
  * Extensions `shell.openPath` may launch: documents and images whose default handlers display
  * them. An allowlist, not a denylist: Windows alone has dozens of executable-ish types (chm, theme,
  * diagcab, psc1, settingcontent-ms, ...) and browsers and script hosts run svg, html, xml, js and
- * friends. Anything else is refused and the UI offers Reveal instead.
+ * friends. Anything else is refused and the UI offers Reveal instead. No csv or tsv: their default
+ * handler is usually a spreadsheet, which runs the formulas in a cell (`=cmd|...`, DDE).
  */
 export const OPENABLE_EXTENSIONS: ReadonlySet<string> = new Set(
   [
     // images and documents
     'png jpg jpeg gif webp bmp ico avif tif tiff pdf',
     // text and data
-    'txt log md markdown json jsonl csv tsv toml yaml yml ini cfg conf lock diff patch sql',
+    'txt log md markdown json jsonl toml yaml yml ini cfg conf lock diff patch sql',
     // source files with no script host behind their default handler
     'rs go c h cc cpp hpp cs java kt swift scala ts tsx jsx css scss less vue svelte',
   ]

@@ -13,6 +13,7 @@ import {
   FolderOpen,
   Gauge,
   GitFork,
+  Globe,
   KeyRound,
   Moon,
   PanelLeft,
@@ -34,6 +35,7 @@ import type { Session } from '@/lib/protocol/types';
 import { setUiValue } from '@/lib/uiState';
 import { copyLastAssistantMessage, cycleEffort, jumpToNextNeedsYou, jumpToNextUnread, newSessionInCurrentProject, newSessionInFolder, requestStop, toggleSplit } from '../app/GlobalShortcuts';
 import { toggleInspector } from '../app/layout';
+import { toggleBrowserPane } from '../browser/paneState';
 import { MODE_MENU_KEY, openModelPicker, openSettings, RENAME_KEY } from '../app/route';
 import { startCompaction } from '../app/compaction';
 import { forkWholeSession, rewindLastTurn } from '../transcript/messageActions';
@@ -97,6 +99,9 @@ export function paletteActions(ctx: ActionContext): PaletteAction[] {
       { id: 'split', label: 'Toggle split view', keywords: 'pane side by side', icon: Columns2, shortcut: 'Ctrl+\\', run: toggleSplit },
       { id: 'inspector', label: 'Toggle inspector', keywords: 'context plan files jobs panel', icon: PanelRight, shortcut: 'Ctrl+I', run: () => toggleInspector(ctx.settings.inspectorOpen) },
     );
+    if (ctx.settings.browserPane !== 'window') {
+      out.push({ id: 'browser-pane', label: 'Toggle browser pane', keywords: 'web page browsing agent pop out', icon: Globe, shortcut: 'Ctrl+Shift+B', run: () => toggleBrowserPane() });
+    }
   }
   if (ctx.unreadIds.length) {
     out.push({ id: 'read-all', label: 'Mark every session as read', keywords: 'unread clear', icon: BellOff, run: () => ctx.unreadIds.forEach((id) => setUnread(id, false)) });

@@ -24,6 +24,7 @@ import {
   eventSessionId,
   FEATURE_CLIENT_MSG_ID,
   isSessionLevelEvent,
+  type AgentLink,
   type AttachmentId,
   type ConfigView,
   type ContextBreakdown,
@@ -48,7 +49,7 @@ import {
   type WatchStatus,
 } from '../protocol/types';
 import { withWatch } from '../protocol/schemas';
-import { changedFiles, type ChangedFile } from '../tools';
+import { changedFiles, isDesktopTool, type ChangedFile } from '../tools';
 import { ACTIVITY_THROTTLE_MS, deriveTurn, isActiveStatus, makeActivity, RateMeter } from './activity';
 import { applyPendingDeltas, finishMessage, setPart, type DeltaKind, type PendingDelta } from './apply';
 
@@ -180,6 +181,7 @@ export const SEND_MATCH_SLACK_MS = 2_000;
  * - `q:<sid>`: that session's local (optimistic / offline) queued messages
  * - `perm`: any pending permission changed
  * - `models`, `conn`, `config`, `providers`, `jobs`, `usage`, `features`, `ui`, `settings`
+ * - `links`: the links between members of agent groups (`agent_link`)
  */
 export type StoreKey =
   | 'sessions'
@@ -193,6 +195,7 @@ export type StoreKey =
   | 'features'
   | 'ui'
   | 'settings'
+  | 'links'
   | `s:${string}`
   | `o:${string}`
   | `m:${string}`
@@ -213,6 +216,8 @@ export interface UiState {
 }
 
 const NOTICE_CAP = 20;
+/** Links kept per agent group (the daemon keeps as many). */
+const AGENT_LINKS_CAP = 200;
 /** Held events per loading session before giving up (the snapshot is re-fetched anyway). */
 const HELD_CAP = 50_000;
 
@@ -242,6 +247,8 @@ export class AppStore {
   config: ConfigView | null = null;
   providers: ProviderStatus[] | null = null;
   readonly jobs = new Map<JobId, Job>();
+  /** Links between the members of each agent group, by the group's root, oldest first (`agent_link`, `get_agent_group`). */
+  readonly agentLinks = new Map<SessionId, readonly AgentLink[]>();
   usageSummary: UsageSummary | null = null;
   /** Optional command support: true / false (older daemon) / undefined (not probed yet). */
   features: Partial<Record<OptionalCommand, boolean>> = {};
@@ -307,6 +314,26 @@ export class AppStore {
   tap(cb: (ev: Event) => void): () => void {
     this.eventTaps.add(cb);
     return () => this.eventTaps.delete(cb);
+  }
+
+  /**
+   * Whether a `desktop` tool call (it sends keys and clicks to the screen) may be running in any
+   * session: the daemon's activity (every session, about once a second) or a running call in the
+   * last messages (sessions this window follows). Permission keys are ignored meanwhile
+   * (../../components/transcript/permissionKeys), so its keys never answer a prompt. A session
+   * waiting for approval of its own desktop call does not count.
+   */
+  desktopControlRunning(): boolean {
+    for (const e of this.sessions.values()) {
+      if (e.meta.status !== 'running') continue;
+      const a = e.activity;
+      if (a && a.kind === 'tool' && isDesktopTool(a.tool)) return true;
+      for (let i = e.order.length - 1; i >= 0 && i >= e.order.length - 3; i--) {
+        const m = e.msgs.get(e.order[i]!);
+        if (m?.parts.some((p) => p.type === 'tool_call' && p.state === 'running' && isDesktopTool(p.name))) return true;
+      }
+    }
+    return false;
   }
 
   /** Whether the user deleted `sid` and the daemon has not confirmed it yet (see `markDeleting`). */
@@ -1124,11 +1151,23 @@ export class AppStore {
         dirty.add('sessions').add(`s:${ev.session_id}`);
         return;
       }
+      case 'agent_link': {
+        const list = this.agentLinks.get(ev.session_id) ?? [];
+        this.agentLinks.set(ev.session_id, [...list, ev.link].slice(-AGENT_LINKS_CAP));
+        dirty.add('links');
+        return;
+      }
       case 'models_updated':
       case 'part_delta':
       case 'unknown':
         return;
     }
+  }
+
+  /** The links of a group as `get_agent_group` reported them (the daemon keeps the latest). */
+  setAgentLinks(root: SessionId, links: readonly AgentLink[]): void {
+    this.agentLinks.set(root, links.slice(-AGENT_LINKS_CAP));
+    this.notify(['links']);
   }
 
   private removeSession(sid: SessionId, dirty: Set<StoreKey>): void {
@@ -1143,6 +1182,7 @@ export class AppStore {
     if (e.permissions.length) dirty.add('perm');
     dirty.add('sessions').add(`s:${sid}`).add(`o:${sid}`).add(`f:${sid}`);
     if (this.localQueued.delete(sid)) dirty.add(`q:${sid}`);
+    if (this.agentLinks.delete(sid)) dirty.add('links');
     const { activeSessionId, splitSessionId, unread } = this.ui;
     if (activeSessionId === sid || splitSessionId === sid || unread.has(sid)) {
       const nextUnread = new Set(unread);

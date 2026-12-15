@@ -5,8 +5,10 @@ mod activity;
 mod actor;
 mod agents;
 mod catalog;
+mod checkpoints;
 mod compact;
 pub mod config_load;
+mod config_watch;
 mod converter;
 mod events;
 mod files;
@@ -15,12 +17,16 @@ mod handoff;
 mod health;
 pub mod hub;
 mod jobs;
+mod lsp;
 mod maintenance;
+mod mcp;
+mod mcp_guard;
 pub mod module;
 mod permissions;
 mod prompt;
 mod prompt_helper;
 mod resume;
+mod safety;
 mod server;
 mod session;
 mod settings;
@@ -28,8 +34,9 @@ mod turn;
 mod util;
 pub mod watchguard;
 mod workspace;
+mod worktree;
 
-pub use hub::{HubError, HubResult, NewSession, SessionHub};
+pub use hub::{HubError, HubResult, NewSession, RewindRequest, SessionHub};
 pub use module::{DaemonModule, ModuleCtx};
 pub use watchguard::{Watchguard, WatchguardOptions};
 
@@ -83,6 +90,19 @@ pub struct DaemonOptions {
     /// The executable this daemon runs from, reported in `hello` so a client can restart it on
     /// the same build (the `codado` binary passes its own; in-process daemons have none).
     pub exe: Option<PathBuf>,
+    /// Where agents' git worktrees go (default: `<data_dir>-worktrees`, a sibling of the data
+    /// directory; see docs/AGENT_WORKTREES_PLAN.md). Tests point it at a temporary directory.
+    pub worktrees_dir: Option<PathBuf>,
+    /// The SSH folder whose `known_hosts` and `config` name the hosts the user already uses
+    /// (default `~/.ssh`): the safety limits let project files be copied to them over SSH without
+    /// a stop (docs/security/HARD_LIMITS_PLAN.md §2.2). Read once, at start. `None`: no host is
+    /// known (tests).
+    pub ssh_dir: Option<PathBuf>,
+    /// The packaged Windows app whose container this daemon runs in
+    /// (`codado_core::paths::app_container`; the `codado` binary passes it): logged at start
+    /// and reported in `hello`, since such a daemon reads another config.toml and keeps other
+    /// sessions than one started from an ordinary terminal.
+    pub app_container: Option<String>,
 }
 
 impl DaemonOptions {
@@ -101,6 +121,9 @@ impl DaemonOptions {
             actor_idle_timeout: DEFAULT_ACTOR_IDLE_TIMEOUT,
             build: None,
             exe: None,
+            worktrees_dir: None,
+            ssh_dir: codado_tools::access::home_dir().map(|h| h.join(".ssh")),
+            app_container: None,
         }
     }
 }
@@ -145,7 +168,17 @@ impl Daemon {
             actor_idle_timeout,
             build,
             exe,
+            worktrees_dir,
+            ssh_dir,
+            app_container,
         } = opts;
+        if let Some(package) = &app_container {
+            tracing::warn!("{}", codado_core::paths::app_container_note(package));
+        }
+        let worktrees_dir = worktrees_dir.unwrap_or_else(|| worktree::default_root(&data_dir));
+        // The hosts in ~/.ssh as they are now: one the agent adds later counts from the next start.
+        let known_ssh_hosts = Arc::new(ssh_dir.as_deref().map(codado_tools::safety::KnownHosts::load).unwrap_or_default());
+        tracing::info!(hosts = known_ssh_hosts.len(), "read the known SSH hosts");
         // Owner-only on Unix (mode 0700, verified); the files below are created owner-only too.
         codado_tools::privdir::ensure_private_data_dir(&data_dir)
             .with_context(|| format!("cannot create a private data directory at {}", data_dir.display()))?;
@@ -216,10 +249,15 @@ impl Daemon {
             install_id,
             data_dir: data_dir.clone(),
             config_dir,
+            worktrees_dir,
             handoff_grace,
             idle_timeout: actor_idle_timeout,
             session_count,
+            known_ssh_hosts,
         });
+        // Hand edits of config.toml: made while no daemon ran (compared with the stored record), and
+        // from now on while this one runs (`config_watch`).
+        inner.init_config_guard().await;
         let hub = SessionHub::new(inner.clone());
         // Who is whose agent: agents are sessions, so the store knows them all.
         let sessions = store.list_sessions().await.context("listing the stored sessions")?;
@@ -229,6 +267,8 @@ impl Daemon {
             .await
             .with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
         let actual_port = listener.local_addr().context("cannot read the listening address")?.port();
+        // The `browser` tool never opens codado's own address.
+        inner.policy.browser.set_daemon_port(actual_port);
         let info = DaemonInfo {
             pid: std::process::id(),
             port: actual_port,
@@ -244,9 +284,9 @@ impl Daemon {
             info: Arc::new(info.clone()),
             shutdown: shutdown_tx.clone(),
             closing: closing.clone(),
-            max_upload: usize::try_from(config.limits.max_attachment_bytes).unwrap_or(usize::MAX),
             build,
             exe: exe.map(|p| p.to_string_lossy().into_owned()),
+            app_container,
         };
         let app = server::router(state);
 
@@ -266,6 +306,9 @@ impl Daemon {
             tracing::info!(count = orphans.len(), "deleting the agents of deleted sessions");
             inner.spawn_background(agents::delete_agents(inner.clone(), orphans));
         }
+        // Agents' git worktrees: folders of active ones that went missing come back, and folders
+        // no agent claims (their agent deleted while no daemon ran) go.
+        inner.spawn_background(agents::tidy_worktrees(inner.clone()));
 
         let server = tokio::spawn({
             let closing = closing.clone();
@@ -292,13 +335,16 @@ impl Daemon {
         }
 
         let stop_background = CancellationToken::new();
-        // Orphaned blobs and stale saved shell output are collected once a day while the daemon
-        // runs (`Store::open` covers the start).
+        tokio::spawn(inner.clone().watch_config_file(stop_background.clone()));
+        // Orphaned blobs, stale saved shell output and old file history are collected once a day
+        // while the daemon runs (`Store::open` covers the start for blobs).
+        let settings = inner.clone();
         tokio::spawn(maintenance::run(
             store.clone(),
             data_dir.join(hub::OUTPUTS_DIR),
             maintenance::SWEEP_INTERVAL,
             stop_background.clone(),
+            move || maintenance::file_history_age(&settings.config()),
         ));
         let ctx = ModuleCtx { hub: hub.clone(), config: config.clone(), shutdown: stop_background.clone(), store };
         let modules = modules
@@ -388,6 +434,7 @@ async fn supervise(s: Supervisor) -> anyhow::Result<()> {
     }
     refresh.abort();
     inner.jobs.kill_all().await;
+    inner.lsp.shutdown().await;
     if let Err(e) = inner.store.flush().await {
         tracing::error!("store flush failed: {e}");
     }

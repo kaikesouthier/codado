@@ -1,4 +1,4 @@
-import { FileCog } from 'lucide-react';
+import { FileCog, TriangleAlert } from 'lucide-react';
 import { updateConfig, useConfig, useConnection, useFeature, useNow } from '@/lib/api';
 import { getBridge } from '@/lib/bridge';
 import { formatDuration } from '@/lib/format';
@@ -6,6 +6,7 @@ import { BrandMark, Button, Spinner, Switch } from '../common';
 import { configPathHint, knownConfigPath, openConfigFile } from './configFile';
 import { RestartDaemonRow } from './RestartDaemonRow';
 import { SetRow, SettingsCard, saveSetting } from './SettingsCard';
+import { UpdatesCard } from './UpdatesCard';
 
 const PLATFORM: Record<string, string> = { win32: 'Windows', linux: 'Linux', darwin: 'macOS', browser: 'Browser preview' };
 
@@ -18,7 +19,7 @@ function daemonBuild(build: { commit: string; dirty?: boolean } | null | undefin
 /**
  * Settings › Daemon & about (DESIGN.md §6.19). Card Daemon: Status (connected · pid · uptime ·
  * address), Restart daemon (a live hand-off; see RestartDaemonRow), Resume interrupted turns, Config
- * file. Card About: the app and daemon versions, platform and protocol. Sessions live in the daemon,
+ * file. Card Updates (UpdatesCard). Card About: the app and daemon versions, platform and protocol. Sessions live in the daemon,
  * so they keep running when the window closes.
  */
 export function DaemonSection() {
@@ -26,12 +27,41 @@ export function DaemonSection() {
     <>
       <SettingsCard id="daemon-card" title="Daemon" description="Sessions live here, so they keep running when you close the window.">
         <StatusRow />
+        <AppContainerRow />
         <RestartDaemonRow />
         <ResumeRow />
         <ConfigFileRow />
       </SettingsCard>
+      <UpdatesCard />
       <AboutCard />
     </>
+  );
+}
+
+/**
+ * The daemon runs inside a packaged (MSIX) Windows app, started from such an app's terminal:
+ * Windows gives it a private copy of AppData, so it reads another config.toml and keeps other
+ * sessions than a daemon started from an ordinary terminal (`hello.app_container`).
+ */
+function AppContainerRow() {
+  const pkg = useConnection().info.daemon?.app_container;
+  if (!pkg) return null;
+  return (
+    <SetRow
+      row="app-container"
+      label={
+        <span className="inline-flex items-center gap-1.5 text-danger">
+          <TriangleAlert size={14} strokeWidth={2} aria-hidden /> Running inside a packaged app
+        </span>
+      }
+      help={
+        <>
+          The daemon was started from inside a packaged Windows app ({pkg}). Windows gives such apps their own copy of AppData, so this daemon uses another
+          config.toml, other keys and other sessions than codado started from Windows Terminal, PowerShell or cmd. Stop it (codado stop) and start it again
+          from one of those.
+        </>
+      }
+    />
   );
 }
 

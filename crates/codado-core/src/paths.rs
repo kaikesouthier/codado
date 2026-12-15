@@ -52,6 +52,51 @@ pub fn config_dir() -> PathBuf {
     }
 }
 
+/// The full name of the packaged (MSIX) Windows app codado runs inside, if it does: started from
+/// such an app's terminal (a Store app, a packaged editor), it inherits the app's container, and
+/// Windows then redirects its writes under `%APPDATA%` and `%LOCALAPPDATA%` to the app's private
+/// copy. That codado reads and writes another config.toml and other sessions than one started from
+/// an ordinary terminal. `None` outside a package, and on other systems.
+pub fn app_container() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{APPMODEL_ERROR_NO_PACKAGE, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
+        use windows_sys::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
+        let mut len: u32 = 0;
+        // SAFETY: with a length of 0 the function writes nothing to the (null) buffer and only
+        // reports the length it needs.
+        let rc = unsafe { GetCurrentPackageFullName(&mut len, std::ptr::null_mut()) };
+        if rc == APPMODEL_ERROR_NO_PACKAGE {
+            return None;
+        }
+        if rc != ERROR_INSUFFICIENT_BUFFER || len == 0 || len > 4096 {
+            // In a package, but its name could not be read.
+            return (rc != ERROR_SUCCESS).then(|| "an unnamed package".to_owned());
+        }
+        let mut buf = vec![0u16; len as usize];
+        // SAFETY: `buf` holds `len` UTF-16 units, the length the first call asked for.
+        let rc = unsafe { GetCurrentPackageFullName(&mut len, buf.as_mut_ptr()) };
+        if rc != ERROR_SUCCESS {
+            return Some("an unnamed package".to_owned());
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..end]))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// What codado says when it runs inside a packaged app's container ([`app_container`]).
+pub fn app_container_note(package: &str) -> String {
+    format!(
+        "codado is running inside a packaged Windows app ({package}). Windows gives such apps their own copy of %APPDATA% and \
+         %LOCALAPPDATA%, so this codado uses another config.toml, other keys and other sessions than codado started from an \
+         ordinary terminal (Windows Terminal, PowerShell, cmd). Start codado from one of those instead."
+    )
+}
+
 pub fn log_dir() -> PathBuf {
     data_dir().join("logs")
 }
@@ -141,6 +186,20 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The check answers without failing (inside a package or not: a test may run from a packaged
+    /// app's terminal), and the note says what is wrong and what to do.
+    #[test]
+    fn app_container_is_detected_without_failing() {
+        if let Some(name) = app_container() {
+            assert!(!name.is_empty() && !name.contains('\0'), "{name:?}");
+        }
+        if !cfg!(windows) {
+            assert_eq!(app_container(), None);
+        }
+        let note = app_container_note("Example.App_1.0.0.0_x64__abc");
+        assert!(note.contains("Example.App_1.0.0.0_x64__abc") && note.contains("%APPDATA%") && note.contains("ordinary terminal"), "{note}");
+    }
 
     #[test]
     fn private_dir_is_created_with_parents_and_reused() {

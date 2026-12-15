@@ -1,0 +1,37 @@
+[package]
+name = "codado-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "codado's Model Context Protocol client: stdio, Streamable HTTP and legacy SSE transports"
+
+[features]
+# An MCP server for tests (stdio, Streamable HTTP, legacy SSE, OAuth endpoints). Never in the
+# `codado` binary: only dev-dependencies turn it on.
+testserver = ["dep:axum"]
+
+[dependencies]
+codado-core = { workspace = true }
+codado-tools = { workspace = true }
+codado-provider = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+futures = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+reqwest = { workspace = true }
+url = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+bytes = { workspace = true }
+base64 = { workspace = true }
+sha2 = { workspace = true }
+rand = { workspace = true }
+hex = { workspace = true }
+axum = { workspace = true, optional = true }
+
+[dev-dependencies]
+codado-mcp = { path = ".", features = ["testserver"] }
+tempfile = { workspace = true }

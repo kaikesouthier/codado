@@ -4,23 +4,27 @@
 //! naming what is controlled and the hotkey, and four thin bars framing the controlled window.
 //! They are topmost, never take focus, let every click through, and are excluded from screen
 //! captures (`WDA_EXCLUDEFROMCAPTURE`), so they never show up in the model's screenshots. The
-//! hotkey is registered only while the indicator shows.
+//! hotkey is registered only while the indicator shows. It shows bright while a call acts and
+//! dimmed while the model thinks between the calls of a turn (`signal.rs` decides which); dimmed,
+//! the frame follows its window on a timer, and leaves it while it is minimized or once it closed.
 //!
-//! While it shows, low-level mouse and keyboard hooks on the same thread count the user's own
+//! While a call acts, low-level mouse and keyboard hooks on the same thread count the user's own
 //! input (events not flagged as injected, modifier keys alone aside): how the engine tells the
 //! user taking the mouse back from codado's own input, whatever the timing. Mouse motion counts
 //! once the physical mouse has moved the cursor [`MOVE_TOLERANCE`] pixels from where its burst
 //! of motion began, so a hand resting on the mouse (a pixel of drift at a time) or a jiggler
 //! going back and forth does not stop every call.
 
-use super::super::HOTKEY_PRESSES;
+use super::super::backend::Overlay;
 use super::super::geom::Rect;
+use super::super::signal::{self, Follow};
 use super::sys;
 use std::cell::RefCell;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect, PAINTSTRUCT,
@@ -30,15 +34,15 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HC_ACTION, HHOOK, HTTRANSPARENT, HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
-    LLMHF_INJECTED, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetLayeredWindowAttributes,
-    SetWindowDisplayAffinity, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WH_MOUSE_LL,
-    WM_APP, WM_HOTKEY, WM_KEYDOWN, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_SYSKEYDOWN, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HC_ACTION, HHOOK, HTTRANSPARENT, HWND_TOPMOST, KBDLLHOOKSTRUCT, KillTimer,
+    LLKHF_INJECTED, LLMHF_INJECTED, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
+    WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_HOTKEY, WM_KEYDOWN, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 enum Cmd {
-    Show { label: String, rect: Option<Rect> },
+    Show(Overlay),
     Hide,
 }
 
@@ -50,6 +54,11 @@ struct Handle {
 static OVERLAY: OnceLock<Option<Handle>> = OnceLock::new();
 /// The hotkey's label once registered (`None` when every candidate was taken by another app).
 static HOTKEY_LABEL: Mutex<Option<String>> = Mutex::new(None);
+/// Commands sent to the indicator's thread, and those it carried out.
+static SENT: AtomicU64 = AtomicU64::new(0);
+static DONE: AtomicU64 = AtomicU64::new(0);
+/// How long a call waits for the indicator to carry out a command.
+const ACK_WAIT: Duration = Duration::from_millis(300);
 
 /// The user's own input events seen by the hooks (monotonic), and whether the hooks are in place.
 static USER_INPUTS: AtomicU64 = AtomicU64::new(0);
@@ -72,6 +81,14 @@ const HOTKEY_ID: i32 = 0xC0DA;
 const HOTKEYS: &[(u32, u32, &str)] = &[(MOD_CONTROL | MOD_ALT, 0x1B, "Ctrl+Alt+Esc"), (MOD_CONTROL | MOD_ALT, 0x13, "Ctrl+Alt+Pause")];
 const PILL_H: i32 = 30;
 const BAR: i32 = 3;
+/// Colours (0x00BBGGRR) and opacity, bright (a call acts) and dimmed (the model thinks).
+const ORANGE: u32 = 0x0000_8CFF;
+const GREY: u32 = 0x0090_9090;
+const PILL_ALPHA: (u8, u8) = (235, 170);
+const BAR_ALPHA: (u8, u8) = (220, 110);
+
+/// The accent's colour now (the pill's stripe and the frame).
+static ACCENT: AtomicU32 = AtomicU32::new(ORANGE);
 
 thread_local! {
     static PILL_TEXT: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
@@ -81,13 +98,22 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
-/// Shows the indicator (starting its thread the first time), and waits briefly for its input
-/// hooks, so the call's first step already tells the user's input from codado's.
-pub fn show(label: &str, rect: Option<Rect>) {
-    send(Cmd::Show { label: label.to_owned(), rect });
-    let until = std::time::Instant::now() + std::time::Duration::from_millis(250);
-    while !HOOKED.load(Ordering::SeqCst) && std::time::Instant::now() < until {
-        std::thread::sleep(std::time::Duration::from_millis(2));
+/// Tells the indicator what to show (starting its thread the first time), without waiting:
+/// returns the command's number for [`wait`].
+pub fn post(o: Option<&Overlay>) -> u64 {
+    match o {
+        Some(o) => send(Cmd::Show(o.clone())),
+        None if OVERLAY.get().is_some() => send(Cmd::Hide),
+        None => 0,
+    }
+}
+
+/// Waits briefly for the indicator to carry out command `n`, and, while a call acts, for its
+/// input hooks, so the call's first step already tells the user's input from codado's.
+pub fn wait(n: u64, acting: bool) {
+    let until = Instant::now() + ACK_WAIT;
+    while (DONE.load(Ordering::SeqCst) < n || (acting && !HOOKED.load(Ordering::SeqCst))) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -168,10 +194,9 @@ fn remove_hooks(hooks: Vec<HHOOK>) {
     }
 }
 
+/// Hides the indicator (without waiting).
 pub fn hide() {
-    if OVERLAY.get().is_some() {
-        send(Cmd::Hide);
-    }
+    post(None);
 }
 
 /// The stop hotkey as the indicator names it.
@@ -179,11 +204,20 @@ pub fn hotkey_label() -> Option<String> {
     HOTKEY_LABEL.lock().unwrap_or_else(|e| e.into_inner()).clone().or_else(|| Some(HOTKEYS[0].2.to_owned()))
 }
 
-fn send(cmd: Cmd) {
+fn send(cmd: Cmd) -> u64 {
     let handle = OVERLAY.get_or_init(start);
-    if let Some(h) = handle {
-        let _ = h.tx.lock().unwrap_or_else(|e| e.into_inner()).send(cmd);
-        unsafe { PostThreadMessageW(h.thread, WM_APP, 0, 0) };
+    match handle {
+        Some(h) => {
+            // Numbered in the order the thread gets them.
+            let tx = h.tx.lock().unwrap_or_else(|e| e.into_inner());
+            let n = SENT.fetch_add(1, Ordering::SeqCst) + 1;
+            if tx.send(cmd).is_err() {
+                return 0;
+            }
+            unsafe { PostThreadMessageW(h.thread, WM_APP, 0, 0) };
+            n
+        }
+        None => 0,
     }
 }
 
@@ -210,7 +244,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let bg = CreateSolidBrush(0x0020_2020);
             FillRect(dc, &full, bg);
             DeleteObject(bg);
-            let accent = CreateSolidBrush(0x0000_8CFF);
+            let accent = CreateSolidBrush(ACCENT.load(Ordering::SeqCst));
             let stripe = RECT { left: 0, top: 0, right: 4, bottom: full.bottom };
             FillRect(dc, &stripe, accent);
             DeleteObject(accent);
@@ -265,6 +299,118 @@ fn place(h: HWND, r: Rect) {
     unsafe { SetWindowPos(h, HWND_TOPMOST, r.x, r.y, r.w, r.h, SWP_NOACTIVATE | SWP_SHOWWINDOW) };
 }
 
+fn hide_all(windows: &[HWND]) {
+    for w in windows {
+        unsafe { ShowWindow(*w, SW_HIDE) };
+    }
+}
+
+/// Frames `r` with the four bars (none: hides them).
+fn frame(bars: &[HWND], r: Option<Rect>) {
+    match r {
+        Some(r) if !r.is_empty() => {
+            place(bars[0], Rect::new(r.x - BAR, r.y - BAR, r.w + 2 * BAR, BAR));
+            place(bars[1], Rect::new(r.x - BAR, r.bottom(), r.w + 2 * BAR, BAR));
+            place(bars[2], Rect::new(r.x - BAR, r.y, BAR, r.h));
+            place(bars[3], Rect::new(r.right(), r.y, BAR, r.h));
+            for b in bars {
+                unsafe { InvalidateRect(*b, null(), 1) };
+            }
+        }
+        _ => hide_all(bars),
+    }
+}
+
+/// What the indicator's thread keeps between messages.
+struct State {
+    pill: HWND,
+    bars: Vec<HWND>,
+    hotkey: bool,
+    hooks: Vec<HHOOK>,
+    /// The follow timer while dimmed (0: none).
+    timer: usize,
+    /// The window a dimmed frame follows, and where the frame is drawn now.
+    window: Option<u64>,
+    framed: Option<Rect>,
+}
+
+impl State {
+    fn show(&mut self, o: &Overlay) {
+        if !self.hotkey {
+            self.hotkey = register_hotkey();
+        }
+        // The user's input stops a call only while one acts: moving the mouse while the model
+        // thinks is not taking over.
+        if o.acting && self.hooks.is_empty() {
+            self.hooks = install_hooks();
+        } else if !o.acting {
+            remove_hooks(std::mem::take(&mut self.hooks));
+        }
+        let (pill_alpha, bar_alpha) = if o.acting { (PILL_ALPHA.0, BAR_ALPHA.0) } else { (PILL_ALPHA.1, BAR_ALPHA.1) };
+        ACCENT.store(if o.acting { ORANGE } else { GREY }, Ordering::SeqCst);
+        unsafe { SetLayeredWindowAttributes(self.pill, 0, pill_alpha, LWA_ALPHA) };
+        for b in &self.bars {
+            unsafe { SetLayeredWindowAttributes(*b, 0, bar_alpha, LWA_ALPHA) };
+        }
+        let key = HOTKEY_LABEL.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let text = signal::pill_text(o, key.as_deref());
+        PILL_TEXT.with(|t| *t.borrow_mut() = wide(&text));
+        let screens = sys::monitors();
+        let screen = o
+            .rect
+            .and_then(|r| screens.iter().find(|s| s.contains(r.center())).copied())
+            .or_else(|| screens.first().copied())
+            .unwrap_or(Rect::new(0, 0, 1280, 720));
+        let w = (text.chars().count() as i32 * 8 + 48).clamp(260, screen.w - 40);
+        place(self.pill, Rect::new(screen.x + (screen.w - w) / 2, screen.y + 6, w, PILL_H));
+        unsafe { InvalidateRect(self.pill, null(), 1) };
+        frame(&self.bars, o.rect);
+        self.framed = o.rect.filter(|r| !r.is_empty());
+        self.window = if o.acting { None } else { o.window };
+        if self.window.is_some() && self.timer == 0 {
+            self.timer = unsafe { SetTimer(null_mut(), 0, signal::FOLLOW_MS as u32, None) };
+        } else if self.window.is_none() {
+            self.stop_timer();
+        }
+    }
+
+    fn hide(&mut self) {
+        hide_all(&[self.pill]);
+        hide_all(&self.bars);
+        if self.hotkey {
+            unsafe { UnregisterHotKey(null_mut(), HOTKEY_ID) };
+            self.hotkey = false;
+        }
+        remove_hooks(std::mem::take(&mut self.hooks));
+        self.stop_timer();
+        self.window = None;
+        self.framed = None;
+    }
+
+    fn stop_timer(&mut self) {
+        if self.timer != 0 {
+            unsafe { KillTimer(null_mut(), self.timer) };
+            self.timer = 0;
+        }
+    }
+
+    /// Dimmed: the frame goes where its window went.
+    fn follow(&mut self) {
+        let Some(id) = self.window else { return };
+        match signal::follow(self.framed, sys::window_state(id)) {
+            Follow::Stay => {}
+            Follow::Move(r) => {
+                frame(&self.bars, Some(r));
+                self.framed = Some(r);
+            }
+            Follow::Hide => {
+                frame(&self.bars, None);
+                self.framed = None;
+            }
+        }
+    }
+}
+
 fn run(rx: Receiver<Cmd>, ready: Sender<u32>) {
     sys::enable_dpi_awareness();
     let class = wide("codado-desktop-indicator");
@@ -284,16 +430,14 @@ fn run(rx: Receiver<Cmd>, ready: Sender<u32>) {
             lpfnWndProc: Some(bar_proc),
             hInstance: module,
             lpszClassName: bar_class.as_ptr(),
-            hbrBackground: CreateSolidBrush(0x0000_8CFF),
             ..std::mem::zeroed()
         };
         RegisterClassExW(&bar);
     }
-    let pill = make_window(&class, 235);
-    let bars: Vec<HWND> = (0..4).map(|_| make_window(&bar_class, 220)).collect();
+    let pill = make_window(&class, PILL_ALPHA.0);
+    let bars: Vec<HWND> = (0..4).map(|_| make_window(&bar_class, BAR_ALPHA.0)).collect();
     let _ = ready.send(unsafe { GetCurrentThreadId() });
-    let mut hotkey = false;
-    let mut hooks: Vec<HHOOK> = Vec::new();
+    let mut st = State { pill, bars, hotkey: false, hooks: Vec::new(), timer: 0, window: None, framed: None };
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     loop {
         let r = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
@@ -301,59 +445,15 @@ fn run(rx: Receiver<Cmd>, ready: Sender<u32>) {
             break;
         }
         match msg.message {
-            WM_HOTKEY if msg.wParam == HOTKEY_ID as usize => {
-                HOTKEY_PRESSES.fetch_add(1, Ordering::SeqCst);
-            }
+            WM_HOTKEY if msg.wParam == HOTKEY_ID as usize => signal::hotkey_pressed(),
+            WM_TIMER if msg.hwnd.is_null() && st.timer != 0 && msg.wParam == st.timer => st.follow(),
             WM_APP => {
                 while let Ok(cmd) = rx.try_recv() {
                     match cmd {
-                        Cmd::Show { label, rect } => {
-                            if !hotkey {
-                                hotkey = register_hotkey();
-                            }
-                            if hooks.is_empty() {
-                                hooks = install_hooks();
-                            }
-                            let key = HOTKEY_LABEL.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                            let text = match key {
-                                Some(k) => format!("codado is controlling {label}  ·  {k} stops it"),
-                                None => format!("codado is controlling {label}  ·  move the mouse to stop it"),
-                            };
-                            PILL_TEXT.with(|t| *t.borrow_mut() = wide(&text));
-                            let screens = sys::monitors();
-                            let screen = rect
-                                .and_then(|r| screens.iter().find(|s| s.contains(r.center())).copied())
-                                .or_else(|| screens.first().copied())
-                                .unwrap_or(Rect::new(0, 0, 1280, 720));
-                            let w = (text.chars().count() as i32 * 8 + 48).clamp(260, screen.w - 40);
-                            place(pill, Rect::new(screen.x + (screen.w - w) / 2, screen.y + 6, w, PILL_H));
-                            unsafe { InvalidateRect(pill, null(), 1) };
-                            match rect {
-                                Some(r) if !r.is_empty() => {
-                                    place(bars[0], Rect::new(r.x - BAR, r.y - BAR, r.w + 2 * BAR, BAR));
-                                    place(bars[1], Rect::new(r.x - BAR, r.bottom(), r.w + 2 * BAR, BAR));
-                                    place(bars[2], Rect::new(r.x - BAR, r.y, BAR, r.h));
-                                    place(bars[3], Rect::new(r.right(), r.y, BAR, r.h));
-                                }
-                                _ => {
-                                    for b in &bars {
-                                        unsafe { ShowWindow(*b, SW_HIDE) };
-                                    }
-                                }
-                            }
-                        }
-                        Cmd::Hide => {
-                            unsafe { ShowWindow(pill, SW_HIDE) };
-                            for b in &bars {
-                                unsafe { ShowWindow(*b, SW_HIDE) };
-                            }
-                            if hotkey {
-                                unsafe { UnregisterHotKey(null_mut(), HOTKEY_ID) };
-                                hotkey = false;
-                            }
-                            remove_hooks(std::mem::take(&mut hooks));
-                        }
+                        Cmd::Show(o) => st.show(&o),
+                        Cmd::Hide => st.hide(),
                     }
+                    DONE.fetch_add(1, Ordering::SeqCst);
                 }
             }
             _ => unsafe {
@@ -365,10 +465,19 @@ fn run(rx: Receiver<Cmd>, ready: Sender<u32>) {
 }
 
 unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if msg == WM_NCHITTEST {
-        return HTTRANSPARENT as LRESULT;
+    match msg {
+        WM_NCHITTEST => HTTRANSPARENT as LRESULT,
+        WM_PAINT => unsafe {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let dc = BeginPaint(hwnd, &mut ps);
+            let brush = CreateSolidBrush(ACCENT.load(Ordering::SeqCst));
+            FillRect(dc, &ps.rcPaint, brush);
+            DeleteObject(brush);
+            EndPaint(hwnd, &ps);
+            0
+        },
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
 fn register_hotkey() -> bool {

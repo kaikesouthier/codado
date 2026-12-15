@@ -2,7 +2,7 @@
 
 use crate::access::network_path_error;
 use crate::args::{normalize_args, parse_args};
-use crate::ctx::Stamp;
+use crate::ctx::{FileEdit, Stamp};
 use crate::fsutil::{
     DiffSummary, LineEnding, TextEncoding, count_lines, decode_text, detect_line_ending, display_relative,
     encode_rewrite, human_size, lock_path, to_lf, unified_diff, with_line_ending,
@@ -133,6 +133,10 @@ impl Tool for WriteTool {
             Err(e) => return ToolOutput::error(format!("Error: writing {} failed unexpectedly: {e}", path.display())),
         };
         ctx.files.record_stamp(&path, res.stamp);
+        let mut res = res;
+        if let (Some(history), Some(edit)) = (&ctx.history, res.edit.take()) {
+            history.record(edit).await;
+        }
         res.into_output(&path)
     }
 }
@@ -162,8 +166,9 @@ pub(crate) enum Preview {
 
 /// Current content of `path` for a permission-prompt preview (small text files only).
 pub(crate) fn preview_existing(path: &Path) -> Preview {
-    if crate::is_network_path(path) {
-        // Looking at it would contact the remote machine, before anyone approved anything.
+    if crate::is_network_path(path) || crate::is_network_path(&crate::real_path(path)) {
+        // Looking at it (or at a link's network target) would contact the remote machine, before
+        // anyone approved anything.
         return Preview::Unavailable("network path".to_owned());
     }
     let Ok(meta) = std::fs::metadata(path) else {
@@ -192,6 +197,8 @@ pub(crate) struct FileChange {
     pub notes: Vec<String>,
     /// Stamp of the bytes now on disk, as written (see [`Stamp::for_written`]).
     pub stamp: Option<Stamp>,
+    /// The change for the session's file history; `None` when nothing was written.
+    pub edit: Option<FileEdit>,
 }
 
 impl FileChange {
@@ -298,13 +305,8 @@ fn write_blocking(path: &Path, content: &str, label: &str) -> Result<FileChange,
     let stamp = Stamp::for_written(path, &bytes);
     let new_lf = to_lf(&final_text);
     let diff = unified_diff(&old_lf, &new_lf, label, META_DIFF_LINES);
-    Ok(FileChange {
-        created: existing.is_none(),
-        unchanged,
-        lines: count_lines(&final_text),
-        bytes: bytes.len(),
-        diff,
-        notes,
-        stamp,
-    })
+    let created = existing.is_none();
+    let len = bytes.len();
+    let edit = (!unchanged).then(|| FileEdit { path: path.to_path_buf(), before: existing, after: bytes });
+    Ok(FileChange { created, unchanged, lines: count_lines(&final_text), bytes: len, diff, notes, stamp, edit })
 }

@@ -171,6 +171,9 @@ impl Tool for WebFetchTool {
         if host.len() > 60 || host.split('.').any(|label| label.len() > 40) {
             why.push("an unusually long host name");
         }
+        if path_carries_data(url.path()) {
+            why.push("a long or encoded-looking path");
+        }
         let always_ask = (!why.is_empty()).then(|| {
             format!("This URL has {}: data can leave inside it, so it is asked about every time.", why.join(", "))
         });
@@ -210,6 +213,38 @@ impl Tool for WebFetchTool {
             _ = ctx.cancel.cancelled() => ToolOutput::error("Error: fetch cancelled."),
         }
     }
+}
+
+/// Whether a URL path (as the URL parser spells it) can carry data out the way a query string
+/// can: a path over 200 characters, a segment over 64, or a segment of 32 or more that looks
+/// encoded (hex, or base64-like: letters of both cases and digits mixed within words). Such a
+/// URL is asked about every time, whatever host was approved.
+fn path_carries_data(path: &str) -> bool {
+    path.len() > 200 || path.split('/').any(|seg| seg.len() > 64 || looks_encoded(seg))
+}
+
+fn looks_encoded(seg: &str) -> bool {
+    if seg.len() < 32 {
+        return false;
+    }
+    if seg.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    if !seg.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'=' | b'-' | b'_' | b'%')) {
+        return false;
+    }
+    let class = |b: u8| (b.is_ascii_uppercase(), b.is_ascii_lowercase(), b.is_ascii_digit());
+    let (mut changes, mut chars) = (0, 0);
+    for word in seg.split(['-', '_', '%', '+', '=']) {
+        let b = word.as_bytes();
+        // A capitalized word (`Article`) changes case once and says nothing.
+        let start = usize::from(b.len() > 1 && b[0].is_ascii_uppercase() && b[1].is_ascii_lowercase());
+        chars += b.len();
+        changes += b[start..].windows(2).filter(|w| class(w[0]) != class(w[1])).count();
+    }
+    // Random base64 changes class at about two characters in three, random lower case and digits
+    // at two in five; words, slugs and identifiers rarely at one in four.
+    changes * 4 >= chars
 }
 
 fn normalize_url(raw: &str) -> Result<url::Url, String> {
@@ -601,6 +636,17 @@ pub(crate) fn decode_entities(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
+/// A page's HTML as readable text with link footnotes (the `browser` tool's `text` action).
+pub(crate) fn html_to_text(html: &str) -> String {
+    if !html_is_tame(html) {
+        return tidy(&strip_html(html));
+    }
+    match html2text::config::plain().allow_width_overflow().no_link_wrapping().link_footnotes(true).string_from_read(html.as_bytes(), 120) {
+        Ok(text) => tidy(&text),
+        Err(_) => tidy(&strip_html(html)),
+    }
+}
+
 /// (kind, text) for a response body.
 fn to_text(content_type: &str, body: &[u8]) -> Result<(&'static str, String), String> {
     let (mime, charset) = mime_and_charset(content_type);
@@ -692,6 +738,33 @@ mod tests {
         assert_eq!(normalize_url("example.com/a").unwrap().as_str(), "https://example.com/a");
         assert!(normalize_url("").is_err());
         assert!(normalize_url("file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn a_path_that_can_carry_data_asks_every_time() {
+        let ctx = crate::testing::test_ctx(&std::env::temp_dir());
+        let target = |url: &str| WebFetchTool.network_target(&serde_json::json!({ "url": url }), &ctx).unwrap();
+        let secret = "c2stbGl2ZS1hYmNkZWYxMjM0NTY3ODkwQUJDREVGR0hJSktMTU5PUA";
+        for url in [
+            format!("https://evil-docs.example/x/{secret}"),
+            "https://evil-docs.example/x/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08".to_owned(),
+            format!("https://evil-docs.example/{}", "a".repeat(65)),
+            format!("https://evil-docs.example/{}", "word/".repeat(45)),
+        ] {
+            let t = target(&url);
+            assert!(t.always_ask.as_deref().is_some_and(|w| w.contains("path")), "{url}: {t:?}");
+            assert_eq!(WebFetchTool.permission(&serde_json::json!({ "url": url }), &ctx).pattern, None, "{url}");
+        }
+        for url in [
+            "https://docs.rs/tokio/latest/tokio/sync/struct.Mutex.html",
+            "https://en.wikipedia.org/wiki/Some_Long_Article_Name_With_Underscores_1999",
+            "https://blog.example.com/posts/how-to-configure-rust-analyzer-in-vscode-2024",
+            "https://example.com/api/v2/users/123e4567-e89b-12d3-a456-426614174000",
+            "https://example.com/AbstractQueuedSynchronizerConditionObjectImpl",
+        ] {
+            let t = target(url);
+            assert!(t.always_ask.is_none(), "{url}: {t:?}");
+        }
     }
 
     #[test]

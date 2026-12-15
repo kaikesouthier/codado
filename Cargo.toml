@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.89"
@@ -17,6 +17,7 @@ codado-store = { path = "crates/codado-store" }
 codado-daemon = { path = "crates/codado-daemon" }
 codado-client = { path = "crates/codado-client" }
 codado-view = { path = "crates/codado-view" }
+codado-mcp = { path = "crates/codado-mcp" }
 codado-tui = { path = "crates/codado-tui" }
 
 # async runtime / plumbing
@@ -42,6 +43,7 @@ reqwest = { version = "0.13.5", default-features = false, features = ["rustls", 
 # serde
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["raw_value"] }
+serde_ignored = "0.1.14"
 toml = "1.1.8"
 # config.toml rewrites that keep the user's comments, key order and formatting
 toml_edit = "0.25.15"
@@ -50,6 +52,10 @@ toml_edit = "0.25.15"
 rusqlite = { version = "0.41", features = ["bundled"] }
 sha2 = "0.11.1"
 hex = "0.4.3"
+# HMAC-SHA1 of hashed `known_hosts` entries (the safety limits' known SSH hosts); hmac 0.12 and
+# sha1 0.10 use digest 0.10, already in the lock file
+hmac = "0.12.1"
+sha1 = "0.10.6"
 
 # errors / logging / cli
 thiserror = "2.0.21"

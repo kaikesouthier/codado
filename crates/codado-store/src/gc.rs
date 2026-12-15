@@ -1,6 +1,7 @@
 //! Blob garbage collection: finding the blob files that nothing refers to any more.
 //!
-//! A blob is referenced while an attachment row names its digest (`attachments.sha256`), or while
+//! A blob is referenced while an attachment row names its digest (`attachments.sha256`), a row of
+//! the file history keeps it (`file_changes.blob`), or while
 //! the JSON of a part (`full_output_blob`, `attachment.sha256`, `output.attachments[].sha256`) or
 //! of a session row contains it. Parts and sessions are searched for any 64-digit hex token
 //! instead of being parsed by field name, so a field added later can only keep more blobs alive,
@@ -127,6 +128,12 @@ pub(crate) fn referenced_among(
             if candidates.contains(&sha) {
                 found.insert(sha);
             }
+        }
+    }
+    // The file history (indexed by blob).
+    for sha in candidates {
+        if !found.contains(sha) && crate::file_changes::names_blob(conn, sha)? {
+            found.insert(sha.clone());
         }
     }
     // Part and session JSON. Stops as soon as every candidate is known to be in use.

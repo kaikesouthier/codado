@@ -26,6 +26,10 @@ pub enum Overlay {
     ConfirmDelete { id: SessionId, title: String },
     Help { scroll: u16 },
     Image(ImageViewer),
+    /// Lines to read (`/mcp`): a scrollable panel, closed with Esc.
+    Text { title: String, lines: Vec<String>, scroll: u16 },
+    /// Lines to read, then `y` runs `action` (`yes` says what it does) and `n`/Esc closes.
+    Confirm { title: String, lines: Vec<String>, yes: String, action: Box<crate::app::Action>, scroll: u16 },
 }
 
 /// Centered rect of at most `w`×`h` inside `area`.
@@ -491,6 +495,37 @@ pub fn render_help(area: Rect, buf: &mut Buffer, scroll: &mut u16) {
     }
 }
 
+/// A panel of plain lines (`/mcp`), made safe to display; a line starting with `#` is a heading.
+pub fn render_text(area: Rect, buf: &mut Buffer, title: &str, lines: &[String], scroll: &mut u16) {
+    render_lines(area, buf, title, lines, scroll, &[("↑↓", "scroll"), ("esc", "close")]);
+}
+
+/// [`render_text`] with `y` and `n` to answer.
+pub fn render_confirm(area: Rect, buf: &mut Buffer, title: &str, lines: &[String], yes: &str, scroll: &mut u16) {
+    render_lines(area, buf, title, lines, scroll, &[("y", yes), ("n", "cancel"), ("↑↓", "scroll")]);
+}
+
+fn render_lines(area: Rect, buf: &mut Buffer, title: &str, lines: &[String], scroll: &mut u16, keys: &[(&str, &str)]) {
+    let rect = centered(area, area.width.saturating_sub(4).min(100), area.height.saturating_sub(4).min(40));
+    let inner = panel(buf, rect, title_line(&display_safe(title)), Style::new().fg(theme::BORDER_FOCUS));
+    let shown: Vec<Line> = lines
+        .iter()
+        .map(|l| match l.strip_prefix("# ") {
+            Some(h) => Line::styled(format!(" {}", display_safe(h)), theme::bold(theme::PURPLE)),
+            None => Line::styled(format!(" {}", display_safe(l)), theme::text()),
+        })
+        .collect();
+    let h = inner.height.saturating_sub(1) as usize;
+    let max = shown.len().saturating_sub(h) as u16;
+    *scroll = (*scroll).min(max);
+    for (i, l) in shown.iter().skip(*scroll as usize).take(h).enumerate() {
+        buf.set_line(inner.x, inner.y + i as u16, l, inner.width);
+    }
+    if inner.height > 0 {
+        buf.set_line(inner.x, inner.bottom() - 1, &hint_line(keys), inner.width);
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Image viewer
 
@@ -639,7 +674,8 @@ fn detail_lines(req: &PermissionRequest, max: usize, width: usize) -> Vec<Line<'
 pub fn permission_height(view: &PermissionView, max_height: u16) -> u16 {
     let detail = view.request.detail.lines().count().min(14) as u16;
     let note = if view.note.is_some() { 2 } else { 0 };
-    (4 + detail + if detail > 0 { 1 } else { 0 } + note).min(max_height)
+    let wide = u16::from(!view.request.always_options.is_empty());
+    (4 + detail + if detail > 0 { 1 } else { 0 } + note + wide).min(max_height)
 }
 
 pub fn render_permission(view: &PermissionView, rect: Rect, buf: &mut Buffer) -> Option<Position> {
@@ -687,6 +723,13 @@ pub fn render_permission(view: &PermissionView, rect: Rect, buf: &mut Buffer) ->
         cursor = Some(Position::new((inner.x + 20 + before).min(inner.right().saturating_sub(1)), ny));
     }
     let key = |k: &str, bg| Span::styled(format!(" {k} "), Style::new().fg(theme::PANEL).bg(bg).add_modifier(Modifier::BOLD));
+    // A broader "always" (an MCP server's every tool) on its own row above the choices.
+    if let Some(wide) = req.always_options.first()
+        && inner.height >= 3
+    {
+        let line = Line::from(vec![Span::raw(" "), key("S", theme::ACCENT), Span::styled(format!(" {}", display_safe(&wide.label).to_lowercase()), theme::text())]);
+        buf.set_line(inner.x, inner.bottom() - 2, &line, inner.width);
+    }
     let actions = action_row(req, w, key);
     buf.set_line(inner.x, inner.bottom() - 1, &actions, inner.width);
     cursor
@@ -778,6 +821,10 @@ impl AlwaysChoice {
 /// (see [`offers_always`]).
 fn always_choice(req: &PermissionRequest) -> Option<AlwaysChoice> {
     let pattern = req.pattern.as_deref().filter(|p| !p.trim().is_empty())?;
+    // An MCP tool's rule is the tool with any arguments: say so instead of showing `*`.
+    if pattern == "*" && req.tool.starts_with("mcp__") {
+        return Some(AlwaysChoice { pattern: "this tool".into(), kind: None });
+    }
     let kind = (req.tool == "shell").then(|| codado_core::shellrule::rule_kind(pattern));
     Some(AlwaysChoice { pattern: display_safe(pattern).into_owned(), kind })
 }
@@ -863,6 +910,7 @@ mod tests {
             detail: "--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n".into(),
             pattern: Some("src/main.rs".into()),
             created_at: 0,
+            always_options: Vec::new(),
         };
         let note = Editor::new();
         let view = PermissionView { request: &req, index: 0, total: 2, note: Some(&note) };
@@ -888,6 +936,7 @@ mod tests {
             detail: detail.into(),
             pattern: pattern.map(str::to_owned),
             created_at: 0,
+            always_options: Vec::new(),
         }
     }
 

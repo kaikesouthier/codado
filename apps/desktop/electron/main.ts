@@ -13,13 +13,15 @@
  *   permission denied except clipboard read/write for the app's own page.
  * - Native: tray with needs-you / running badge, notifications, dialogs, clipboard, context menu
  *   for text, settings persisted in userData.
+ * - Updates (updater.ts, docs/UPDATES_PLAN.md): checks for a newer release, installs one only on
+ *   the user's click; the new app hands the daemon over (`upgradeOlderDaemon`).
  *
  * Env: VITE_DEV_SERVER_URL (dev: load the Vite server) and CODADO_MOCK=1 (renderer mock daemon) are
  * development switches, inert in a packaged build; CODADO_HOME (daemon data dir), CODADO_BIN (codado
- * CLI), CODADO_DESKTOP_USER_DATA (app profile dir; tests) and CODADO_DEVTOOLS=1 (DevTools in a
- * packaged build) are local-launch hooks: whoever can set the environment of the process can already
- * run anything as the user, so they are not a boundary, but none of them opens the renderer to a
- * foreign origin.
+ * CLI), CODADO_DESKTOP_USER_DATA (app profile dir; tests), CODADO_UPDATE_URL (the release list the
+ * updater reads) and CODADO_DEVTOOLS=1 (DevTools in a packaged build) are local-launch hooks:
+ * whoever can set the environment of the process can already run anything as the user, so they are
+ * not a boundary, but none of them opens the renderer to a foreign origin.
  * Lane "shell".
  */
 import {
@@ -39,11 +41,13 @@ import {
   type IpcMainEvent,
   type IpcMainInvokeEvent,
 } from 'electron';
+import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { IPC, INITIAL_CONNECTION_INFO, type AppCommand, type AppSettings, type DaemonRestartPlan, type PortDownMessage, type PreloadBootInfo } from '../src/lib/ipc-contract';
+import { browserClientClaim, displayWatcher } from './browser-client';
 import { SHELL_IPC } from './channels';
 import { createCrashBudget } from './crash-budget';
 import type { DaemonPublicInfo } from '../src/lib/protocol/types';
@@ -55,6 +59,8 @@ import { decideWindowChrome, isTrustedSender, overlayColors, parseArgvCommand, r
 import { SettingsStore } from './settings';
 import { DaemonLink } from './transport';
 import { appIcon, AppTray, type BadgeCounts } from './tray';
+import { Updater } from './updater';
+import { DEFAULT_FEED_URL, feedUrl, FEED_URL_ENV, installTarget } from './updates';
 import { fitBounds, readWindowState, settleBounds, trackWindowState } from './window-state';
 
 // Development switches mean nothing in a packaged build, and the dev URL must be a loopback http
@@ -152,6 +158,51 @@ function start(): void {
   const chrome: ChromeDecision = decideWindowChrome(process.platform, process.env, settings.get().useSystemTitleBar);
   applyTheme(settings.get());
 
+  // Updates: automatic checks only in a packaged app (or one pointed at a release list), never an
+  // install without the user's click (updater.ts).
+  let releaseList = DEFAULT_FEED_URL;
+  try {
+    releaseList = feedUrl();
+  } catch (e) {
+    // A refused CODADO_UPDATE_URL is kept, so every check fails with the reason instead of quietly asking GitHub.
+    releaseList = process.env[FEED_URL_ENV] ?? DEFAULT_FEED_URL;
+    log(`updates: ${(e as Error).message}`);
+  }
+  const updater = new Updater({
+    currentVersion: app.getVersion(),
+    feedUrl: releaseList,
+    fetch: (url, init) => net.fetch(url, init),
+    target: installTarget({ platform: process.platform, arch: process.arch, isPackaged: app.isPackaged, execPath: process.execPath, env: process.env }),
+    arch: process.arch,
+    workDir: path.join(app.getPath('temp'), 'codado-update'),
+    downloadsDir: app.getPath('downloads'),
+    pendingFile: path.join(app.getPath('userData'), 'update-pending.json'),
+    automatic: () => (app.isPackaged || !!process.env[FEED_URL_ENV]) && settings.get().checkForUpdates,
+    onState: (state) => {
+      for (const w of BrowserWindow.getAllWindows()) if (!w.isDestroyed()) w.webContents.send(SHELL_IPC.updateState, state);
+    },
+    log: (m) => log(`updates: ${m}`),
+    // Detached: the installer outlives this app, which quits right after.
+    launchInstaller: (file, args) =>
+      new Promise<void>((resolve, reject) => {
+        const child = spawn(file, args, { detached: true, stdio: 'ignore', windowsHide: false });
+        child.once('error', reject);
+        child.once('spawn', () => {
+          child.unref();
+          resolve();
+        });
+      }),
+    quit: () => {
+      quitting = true;
+      app.quit();
+    },
+    relaunch: (execPath) => {
+      app.relaunch({ execPath, args: [] });
+      quitting = true;
+      app.quit();
+    },
+  });
+
   const link = new DaemonLink({
     ensure: (onSpawn) =>
       ensureDaemon({
@@ -166,7 +217,20 @@ function start(): void {
     discover: () => discover(dataDir()),
     log,
     onConnected: (daemon) => void upgradeOlderDaemon(daemon).catch((e: unknown) => log(`daemon upgrade check failed: ${(e as Error).message}`)),
+    // Read at every handshake; `link.updateBrowserClient()` when the display or the preference changes.
+    browserClient: () => browserClaim(),
   });
+
+  /**
+   * `browser_client`: does the app show the browser in its pane (Settings › Browser › "Show the
+   * browser"), and the centre of the app's window, so the daemon opens the browser's own window on
+   * the monitor the app is on (electron/browser-client.ts).
+   */
+  function browserClaim() {
+    const win = getWindow() ?? BrowserWindow.getFocusedWindow();
+    const bounds = win && !win.isDestroyed() && app.isReady() ? win.getBounds() : null;
+    return browserClientClaim(settings.get().browserPane, bounds, process.platform, (p) => screen.dipToScreenPoint(p));
+  }
 
   /**
    * Once per app run: a daemon older than the CLI this (packaged) app ships is replaced by it, with
@@ -176,13 +240,21 @@ function start(): void {
   async function upgradeOlderDaemon(daemon: DaemonPublicInfo): Promise<void> {
     if (upgradeChecked || !app.isPackaged) return;
     upgradeChecked = true;
+    // After an in-app update the Updates card and a toast say what happened here (updater.noteDaemon).
+    updater.noteDaemon(await handOffOlderDaemon(daemon));
+  }
+
+  async function handOffOlderDaemon(daemon: DaemonPublicInfo): Promise<string> {
     const bin = await resolveCodadoBinary({ resourcesPath: process.resourcesPath, isPackaged: true, appPath: app.getAppPath() });
-    if (!bin || bin.source !== 'resources') return;
+    if (!bin || bin.source !== 'resources') return 'The daemon was left as it was: this app ships no codado to hand it to.';
     const bundled = parseCliBuildInfo((await runCodado(bin.path, ['version', '--json'], { timeoutMs: 15_000 })).output);
-    if (!shouldUpgradeDaemon(daemon.build, bundled)) return;
+    if (!shouldUpgradeDaemon(daemon.build, bundled)) return 'The daemon already runs this build or a newer one, so it kept running as it was.';
     log(`the running daemon (pid ${daemon.pid}, build ${daemon.build?.commit ?? 'unstamped'}) is older than the bundled CLI (${bundled?.commit}): upgrading`);
     const r = await runCodado(bin.path, ['upgrade'], { cwd: dataDir(), timeoutMs: 60_000 });
     log(r.code === 0 ? `daemon upgraded: ${r.output}` : `daemon upgrade failed (exit ${r.code ?? 'timeout'}): ${r.output}`);
+    return r.code === 0
+      ? 'The daemon was handed over to the new version; sessions kept running.'
+      : `The daemon wasn't handed over (${r.code === null ? 'timed out' : `exit ${r.code}`}); Settings › Daemon & about › Restart daemon tries again.`;
   }
 
   /** What Settings' "Restart daemon" would do now (the installed CLI is asked anew every time). */
@@ -338,11 +410,13 @@ function start(): void {
   }
 
   function onSettingsChanged(next: AppSettings, previous: AppSettings): void {
+    if (next.checkForUpdates !== previous.checkForUpdates) updater.settingsChanged();
     if (next.theme !== previous.theme) {
       applyTheme(next);
       const win = getWindow();
       win?.setBackgroundColor(windowBackground(nativeTheme.shouldUseDarkColors));
     }
+    if (next.browserPane !== previous.browserPane) link.updateBrowserClient();
     for (const w of BrowserWindow.getAllWindows()) if (!w.isDestroyed()) w.webContents.send(IPC.settingsChanged, next);
   }
 
@@ -445,6 +519,16 @@ function start(): void {
     };
     for (const ev of ['maximize', 'unmaximize', 'focus', 'blur', 'enter-full-screen', 'leave-full-screen', 'restore'] as const) win.on(ev as 'maximize', sendState);
     win.on('focus', () => win.flashFrame(false));
+    // The browser's own window opens on the app's monitor: tell the daemon when the app settles on
+    // another one (and once the window exists: a handshake before it had no point to send).
+    const display = displayWatcher(
+      () => (win.isDestroyed() ? null : screen.getDisplayMatching(win.getBounds()).id),
+      () => {
+        if (getWindow() === win) link.updateBrowserClient();
+      },
+    );
+    for (const ev of ['move', 'resize', 'show', 'maximize', 'unmaximize', 'restore'] as const) win.on(ev as 'move', display.check);
+    win.once('ready-to-show', display.check);
 
     const wc = win.webContents;
     // The page has no business using WebRTC: ICE (STUN/TURN) traffic bypasses both the CSP and the
@@ -506,6 +590,7 @@ function start(): void {
     wc.on('destroyed', cancelHang);
     win.on('closed', () => {
       cancelHang();
+      display.dispose();
       if (mainWindow === win) mainWindow = null;
     });
 
@@ -675,7 +760,19 @@ function start(): void {
       },
       sessionCwds: (options) => link.sessionCwds(undefined, options),
       attachmentStore: path.join(dataDir(), 'blobs'),
+      updates: {
+        getState: () => updater.getState(),
+        check: () => updater.check(),
+        install: () => updater.install(),
+        dismissNotice: () => updater.dismissNotice(),
+        relaunch: () => {
+          app.relaunch();
+          quitting = true;
+          app.quit();
+        },
+      },
     });
+    void updater.start();
 
     if (!MOCK) link.start();
     mainWindow = createWindow();
@@ -693,6 +790,7 @@ function start(): void {
 
   app.on('before-quit', () => {
     quitting = true;
+    updater.stop();
     settings.flush();
   });
   app.on('window-all-closed', () => {

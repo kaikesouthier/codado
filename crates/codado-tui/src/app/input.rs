@@ -234,8 +234,32 @@ impl App {
         let Some(mut ov) = self.overlay.take() else { return };
         let m = Mods::of(k);
         let keep = match &mut ov {
-            Overlay::Help { scroll } => match k.code {
+            Overlay::Help { scroll } | Overlay::Text { scroll, .. } => match k.code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => false,
+                KeyCode::Up => {
+                    *scroll = scroll.saturating_sub(1);
+                    true
+                }
+                KeyCode::Down => {
+                    *scroll = scroll.saturating_add(1);
+                    true
+                }
+                KeyCode::PageUp => {
+                    *scroll = scroll.saturating_sub(10);
+                    true
+                }
+                KeyCode::PageDown => {
+                    *scroll = scroll.saturating_add(10);
+                    true
+                }
+                _ => true,
+            },
+            Overlay::Confirm { action, scroll, .. } => match k.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    out.push((**action).clone());
+                    false
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => false,
                 KeyCode::Up => {
                     *scroll = scroll.saturating_sub(1);
                     true
@@ -394,6 +418,14 @@ impl App {
             KeyCode::Char('A') => {
                 if self.pending_for_current().is_some_and(|(req, _)| crate::overlays::offers_always(req)) {
                     self.respond_permission(PermissionDecision::AllowAlways, None, out);
+                }
+            }
+            // The request's broader "always" (an MCP server's every tool), when it offers one.
+            KeyCode::Char('S') => {
+                if self.pending_for_current().is_some_and(|(req, _)| !req.always_options.is_empty()) {
+                    self.allow_always_wide(out);
+                } else {
+                    return false;
                 }
             }
             KeyCode::Char('d') | KeyCode::Char('D') => self.respond_permission(PermissionDecision::Deny, None, out),
@@ -843,7 +875,9 @@ impl App {
                     match ov {
                         Overlay::Models(p) => p.move_by(if up { -1 } else { 1 }),
                         Overlay::Sessions(sw) => sw.move_by(if up { -1 } else { 1 }),
-                        Overlay::Help { scroll } => *scroll = if up { scroll.saturating_sub(3) } else { scroll.saturating_add(3) },
+                        Overlay::Help { scroll } | Overlay::Text { scroll, .. } | Overlay::Confirm { scroll, .. } => {
+                            *scroll = if up { scroll.saturating_sub(3) } else { scroll.saturating_add(3) }
+                        }
                         _ => {}
                     }
                     return;

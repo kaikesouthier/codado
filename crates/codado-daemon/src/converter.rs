@@ -332,6 +332,28 @@ fn plan_images(messages: &[Message], ctx: &ConvertCtx<'_>) -> HashSet<ImageSlot>
     sent
 }
 
+/// The images of the conversation a request carries (the messages from `first_kept_seq` on that
+/// are not discarded), counted with their size as sent (at most [`IMAGE_MAX_BYTES`]): the
+/// `desktop` tool sends only the changed part of a window while the full image it belongs to is
+/// surely among the [`MAX_REQUEST_IMAGES`] latest ones within [`REQUEST_IMAGE_BUDGET`]
+/// (`ToolCtx::images`). Grows with every image, whatever brought it in.
+pub(crate) fn image_tally(messages: &[Message], first_kept_seq: u64) -> codado_tools::ImageTally {
+    let mut tally = codado_tools::ImageTally::default();
+    for m in messages.iter().filter(|m| !m.discarded && m.seq >= first_kept_seq) {
+        for p in &m.parts {
+            let attachments: &[AttachmentMeta] = match p {
+                Part::Attachment { attachment } => std::slice::from_ref(attachment),
+                Part::ToolCall(tc) => tc.output.as_ref().map_or(&[], |o| o.attachments.as_slice()),
+                _ => &[],
+            };
+            for a in attachments.iter().filter(|a| a.kind.is_image()) {
+                tally.add(a.size.min(IMAGE_MAX_BYTES as u64));
+            }
+        }
+    }
+    tally
+}
+
 /// Attachments that a request built with `ctx` sends as image parts.
 pub(crate) fn sent_image_ids(messages: &[Message], ctx: &ConvertCtx<'_>) -> Vec<AttachmentId> {
     let mut slots: Vec<ImageSlot> = plan_images(messages, ctx).into_iter().collect();
@@ -1354,6 +1376,36 @@ mod tests {
             .collect();
         let ids = sent_image_ids(&history, &ctx(&cache, true, None, &m));
         assert_eq!(ids, vec![AttachmentId::from("new"), AttachmentId::from("newest")]);
+    }
+
+    #[test]
+    fn the_image_tally_counts_every_image_a_request_carries() {
+        let mut output = ToolOutput::ok("two screenshots");
+        output.attachments.extend([image("shot_1"), AttachmentMeta { size: 50_000_000, ..image("shot_2") }]);
+        output.attachments.push(AttachmentMeta { kind: AttachmentKind::Text, ..image("notes") });
+        let tc = ToolCallPart {
+            call_id: "c1".into(),
+            name: "desktop".into(),
+            input: "{}".into(),
+            state: ToolState::Completed,
+            title: None,
+            output: Some(output),
+            started_at: None,
+            ended_at: None,
+            extra: serde_json::Value::Null,
+        };
+        let mut history = vec![
+            msg(0, Role::User, vec![Part::Attachment { attachment: image("pasted") }, text("look")]),
+            msg(1, Role::Assistant, vec![Part::ToolCall(tc)]),
+        ];
+        // Images of the user and of tools, at most the size an image is sent at; not text.
+        let tally = image_tally(&history, 0);
+        assert_eq!(tally.count, 3);
+        assert_eq!(tally.bytes, 16 + 16 + (IMAGE_MAX_BYTES as u64).div_ceil(3) * 4);
+        // Compacted or removed messages are not sent: their images do not count.
+        assert_eq!(image_tally(&history, 1).count, 2);
+        history[1].discarded = true;
+        assert_eq!(image_tally(&history, 0).count, 1);
     }
 
     #[test]

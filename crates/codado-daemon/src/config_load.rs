@@ -19,6 +19,7 @@ pub fn load(config_dir: &Path) -> anyhow::Result<Config> {
     let config = load_config_file(&config_dir.join("config.toml"))?;
 
     let mut set = Vec::new();
+    tighten_env_file(&config_dir.join(".env"));
     set.extend(load_env_file(&config_dir.join(".env"), false)?);
     if let Some(extra) = std::env::var_os(ENV_FILE_VAR).filter(|v| !v.is_empty()) {
         set.extend(load_env_file(Path::new(&extra), true)?);
@@ -136,6 +137,36 @@ fn describe_toml_error(text: &str, e: &toml::de::Error) -> String {
         message = format!("{}unknown variant{}", &message[..i], &message[i + VARIANT.len() + j + 1..]);
     }
     format!("{place}{message}")
+}
+
+/// On Unix, codado's `.env` holds API keys: one that group or others can read (made by hand, or
+/// under a loose umask) is made owner-only (0600), and the log says so. Returns the mode it had
+/// when it changed it. Elsewhere it does nothing.
+fn tighten_env_file(path: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(path).ok()?;
+        let mode = meta.permissions().mode() & 0o777;
+        if !meta.is_file() || mode & 0o077 == 0 || !codado_tools::privdir::owned_by_current_user(&meta) {
+            return None;
+        }
+        match std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            Ok(()) => {
+                tracing::warn!("{} could be read by other users (mode {mode:o}); it holds keys, so it is now owner-only (0600)", path.display());
+                Some(mode)
+            }
+            Err(e) => {
+                tracing::warn!("{} can be read by other users (mode {mode:o}) and could not be made owner-only: {e}", path.display());
+                None
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// Loads one .env file into the environment without overriding existing variables and returns
@@ -491,5 +522,23 @@ mod tests {
         assert!(load_env_file(&dir.path().join("missing.env"), false).unwrap().is_empty());
         let err = format!("{:#}", load_env_file(&dir.path().join("missing.env"), true).unwrap_err());
         assert!(err.contains("missing.env"), "{err}");
+    }
+
+    #[test]
+    fn an_env_file_others_can_read_is_made_owner_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = dir.path().join(".env");
+        std::fs::write(&env, "K=v\n").unwrap();
+        assert_eq!(tighten_env_file(&dir.path().join("missing")), None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(tighten_env_file(&env), Some(0o644));
+            assert_eq!(std::fs::metadata(&env).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // Owner-only already (or not Unix): left alone.
+        assert_eq!(tighten_env_file(&env), None);
+        assert_eq!(std::fs::read_to_string(&env).unwrap(), "K=v\n");
     }
 }

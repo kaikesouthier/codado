@@ -31,7 +31,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, FindWindowExW, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowLongW, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SetCursorPos, SetForegroundWindow, ShowWindow, WS_EX_LAYERED,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SW_RESTORE, SetCursorPos, SetForegroundWindow, ShowWindow, WS_EX_LAYERED,
     WS_EX_TRANSPARENT, WindowFromPoint,
 };
 
@@ -163,6 +163,16 @@ fn cloaked(hwnd: HWND) -> bool {
     let mut v = 0u32;
     let hr = unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED as u32, (&mut v as *mut u32).cast(), 4) };
     hr == 0 && v != 0
+}
+
+/// Where a window is now, and whether it shows (`None`: it closed).
+pub fn window_state(id: u64) -> Option<super::super::signal::WindowNow> {
+    let h = hwnd(id);
+    if unsafe { IsWindow(h) } == 0 {
+        return None;
+    }
+    let visible = unsafe { IsWindowVisible(h) } != 0 && unsafe { IsIconic(h) } == 0 && !cloaked(h);
+    Some(super::super::signal::WindowNow { rect: rect_of(h), visible })
 }
 
 pub fn pid_of(hwnd: HWND) -> u32 {

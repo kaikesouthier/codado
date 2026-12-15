@@ -172,6 +172,10 @@ pub enum Command {
         decision: PermissionDecision,
         #[serde(default)]
         note: Option<String>,
+        /// With `allow_always`: one of the request's `always_options[].pattern`, to remember that
+        /// instead of the request's own `pattern`. Older daemons ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pattern: Option<String>,
     },
     SetModel {
         session_id: SessionId,
@@ -218,6 +222,18 @@ pub enum Command {
     /// with `forbidden_field`) → [`ConfigResult`].
     UpdateConfig {
         patch: Value,
+        /// The `ConfigView::revision` the patch was built from. Given, the patch is refused with
+        /// `stale` when the configuration changed since (config.toml edited by hand, another
+        /// client): a list sent whole (`safety.allow`, `lsp.trusted_dirs`) then never drops what
+        /// was added in between. The client reads the configuration again and rebuilds the patch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_revision: Option<u64>,
+    },
+    /// Takes a notice about config.toml (`ConfigView::notices`) away → [`ConfigResult`]. A notice
+    /// about loosened settings is gone for good; one about unknown keys or an edit that does not
+    /// parse comes back if the file changes and still has the problem. Optional.
+    DismissConfigNotice {
+        id: String,
     },
     /// Stores (or with `key: null` removes) a provider's API key in `<config_dir>/.env` →
     /// [`SetApiKeyResult`]. The key is never sent back.
@@ -244,6 +260,152 @@ pub enum Command {
     /// [`TestSearchEngineResult`].
     TestSearchEngine {
         engine: String,
+    },
+    /// The `browser` tool's browser, captcha-solving services, spending and saved logins →
+    /// [`BrowserStatusResult`]. Optional.
+    BrowserStatus,
+    /// Downloads Chrome for Testing into codado's data directory, for machines without a
+    /// Chromium-family browser → [`BrowserStatusResult`]. Optional.
+    InstallBrowser,
+    /// Closes codado's browser and deletes its profile: every site signed out, every cookie and
+    /// site storage gone (saved logins stay) → [`BrowserStatusResult`]. Optional.
+    ClearBrowserProfile,
+    /// Stores (or with `key: null` removes) a captcha-solving service's key in `<config_dir>/.env`
+    /// → [`SetSolverKeyResult`]. The key is never sent back. Optional.
+    SetSolverKey {
+        service: String,
+        #[serde(default)]
+        key: Option<ApiKey>,
+    },
+    /// Asks a captcha-solving service for the account's balance (free) → [`TestSolverResult`].
+    /// Optional.
+    TestSolver {
+        service: String,
+    },
+    /// Adds or replaces a saved login the `browser` tool may fill on its site; `password: null`
+    /// keeps the stored one → [`BrowserLoginsResult`]. Optional.
+    SetBrowserLogin {
+        name: String,
+        site: String,
+        username: String,
+        #[serde(default)]
+        password: Option<ApiKey>,
+    },
+    /// → [`BrowserLoginsResult`]. Optional.
+    RemoveBrowserLogin {
+        name: String,
+    },
+    /// A saved login's password, for the user to see → [`RevealBrowserLoginResult`]. Optional.
+    RevealBrowserLogin {
+        name: String,
+    },
+    /// Where this client is, and whether it shows the `browser` tool's pages itself → `{}`.
+    /// `dock: true` (the desktop app): the browser's windows are parked off screen while this
+    /// connection lasts, and the app shows them in a pane (`browser_view`); popped-out windows
+    /// stay on screen. `home`: a point inside the client's window (physical pixels on Windows,
+    /// the desktop's own coordinates elsewhere); browser windows open on that monitor. Sent again
+    /// whenever either changes. Optional.
+    BrowserClient {
+        #[serde(default)]
+        dock: bool,
+        #[serde(default)]
+        home: Option<ScreenPoint>,
+    },
+    /// Shows a session's browser to this connection: `browser_frame` events of `tab` (default:
+    /// the tab the agent works in) and `browser_view_state` events, until the next
+    /// `browser_view` (`session_id: null` stops) or the connection closes → [`BrowserViewState`].
+    /// `width` × `height`: the pane in CSS pixels (a docked window is sized to it), `scale` its
+    /// device pixel ratio. A frame is sent only once the previous one was acknowledged
+    /// (`browser_view_ack`). Optional.
+    BrowserView {
+        #[serde(default)]
+        session_id: Option<SessionId>,
+        #[serde(default)]
+        tab: Option<String>,
+        #[serde(default)]
+        width: Option<u32>,
+        #[serde(default)]
+        height: Option<u32>,
+        #[serde(default)]
+        scale: Option<f64>,
+    },
+    /// The client drew `browser_frame` `frame`; the next one may come → `{}`. Optional.
+    BrowserViewAck {
+        frame: u64,
+    },
+    /// The user's input in the pane, to the viewed tab (or `tab`) → `{}`. Coordinates are CSS
+    /// pixels of the page's viewport (`browser_frame` `width` × `height`). Optional.
+    BrowserInput {
+        session_id: SessionId,
+        #[serde(default)]
+        tab: Option<String>,
+        input: BrowserInputEvent,
+    },
+    /// Pops a session's browser window out (on screen, on the client's monitor, in front) or
+    /// docks it back → [`BrowserViewState`]. Optional.
+    BrowserWindow {
+        session_id: SessionId,
+        popped: bool,
+    },
+    /// MCP servers (see `docs/MCP_PLAN.md`) → [`crate::mcp::ListMcpServersResult`]: the user's
+    /// and, with `cwd`, the servers of that directory's project (`.mcp.json`). Every MCP command
+    /// is optional for clients: an older daemon answers `unknown_command`.
+    ListMcpServers {
+        #[serde(default)]
+        cwd: Option<String>,
+    },
+    /// Adds `[mcp.servers.<name>]` to config.toml → [`crate::mcp::McpServerResult`]. Values
+    /// marked secret go to `<config_dir>/.env` and are never sent back.
+    AddMcpServer {
+        name: String,
+        server: crate::mcp::McpServerEdit,
+    },
+    /// Changes a user server (fields left out keep their value) → [`crate::mcp::McpServerResult`].
+    UpdateMcpServer {
+        name: String,
+        server: crate::mcp::McpServerEdit,
+    },
+    /// Removes a user server (and its secrets in `.env`, its sign-in) → `{}`.
+    RemoveMcpServer {
+        name: String,
+    },
+    /// Starts a server again from scratch → [`crate::mcp::McpServerResult`]. `project`: the
+    /// directory of a project server.
+    RestartMcpServer {
+        name: String,
+        #[serde(default)]
+        project: Option<String>,
+    },
+    /// The server's log (stderr, secrets masked) → [`crate::mcp::McpServerLogResult`].
+    McpServerLog {
+        name: String,
+        #[serde(default)]
+        project: Option<String>,
+    },
+    /// Approves (`allow: true`) or refuses (`false`) a project server, or forgets the decision
+    /// (`null`) → [`crate::mcp::McpServerResult`]. Approving needs `fingerprint`, the one of the
+    /// entry the user was shown (`McpServerStatus.fingerprint`): an entry the file changed since is
+    /// refused (`invalid`), and the client shows the new one.
+    TrustMcpServer {
+        project: String,
+        name: String,
+        #[serde(default)]
+        allow: Option<bool>,
+        #[serde(default)]
+        fingerprint: Option<String>,
+    },
+    /// Starts signing in to a remote server (OAuth) → [`crate::mcp::McpSignInResult`]: the
+    /// client opens `url` in the browser; the server's `mcp_status` says when it is done.
+    McpSignIn {
+        name: String,
+        #[serde(default)]
+        project: Option<String>,
+    },
+    /// Forgets the server's tokens → `{}`.
+    McpSignOut {
+        name: String,
+        #[serde(default)]
+        project: Option<String>,
     },
     /// Full-text search over session titles and message text → [`SearchSessionsResult`].
     SearchSessions {
@@ -418,6 +580,38 @@ pub enum Command {
         message_ids: Vec<MessageId>,
     },
 
+    // ---- rewinding files (docs/CHECKPOINTS_PLAN.md) --------------------------------------------
+    /// What rewinding the files of a session would do; changes nothing -> [`FileRewindPreview`].
+    /// `message_id`: back to just before that message (the session's changes from it on, its
+    /// agents' since its time); `rewind_id`: undoing that rewind. Exactly one of them. Optional.
+    PreviewFileRewind {
+        session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<MessageId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rewind_id: Option<String>,
+    },
+    /// Rewinds the files as `preview_file_rewind` describes -> [`RewindFilesResult`]. A file in
+    /// conflict (changed since the agent's last change) is kept unless `overwrite` names it; files
+    /// in `skip` are kept too. With `conversation`, the message and everything after it also leave
+    /// the context (`discard_messages` with `from_here`, checked before any file is touched).
+    /// `invalid` while the session or one of its agents runs. Optional.
+    RewindFiles {
+        session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<MessageId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rewind_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        overwrite: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skip: Vec<String>,
+        #[serde(default)]
+        conversation: bool,
+        #[serde(default)]
+        allow_summary_reset: bool,
+    },
+
     // ---- optimize prompt (docs/PROMPT_HELPER_PLAN.md) ------------------------------------------
     /// Starts a hidden, short-lived session of a quick model that turns `draft` into a better
     /// prompt, with a digest of `session_id` (a new chat has none and names `cwd`) ->
@@ -443,6 +637,39 @@ pub enum Command {
     ArchiveSession {
         session_id: SessionId,
         archived: bool,
+    },
+    /// The language servers: which were found, which run → [`LspStatusResult`]. Optional
+    /// (docs/LSP_PLAN.md).
+    LspStatus,
+    /// What the `desktop` tool did lately, newest first → [`DesktopActivityResult`]. Kept in memory
+    /// since the daemon started. Optional (docs/DESKTOP_CONTROL_PLAN.md).
+    DesktopActivity,
+
+    // ---- agent worktrees and groups (docs/AGENT_WORKTREES_PLAN.md, docs/CONNECTED_AGENTS_PLAN.md) --
+    /// What an agent changed in its git worktree (`meta.agent.worktree`) -> [`AgentWorktreeDiff`].
+    /// `invalid` for a session that is not an agent with a worktree. Optional.
+    AgentWorktreeDiff {
+        session_id: SessionId,
+    },
+    /// The user's Merge / Keep / Discard of an agent's worktree -> [`ResolveWorktreeResult`]. A
+    /// conflict or a blocked merge is an answer (`outcome`), not an error. Optional.
+    ResolveAgentWorktree {
+        session_id: SessionId,
+        action: WorktreeAction,
+    },
+    /// Sets a session's agent defaults (`meta.agent_options`); a field left out keeps its value
+    /// -> [`AgentOptions`] (all of them, after the change). Optional.
+    SetAgentOptions {
+        session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktrees: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        manager: Option<bool>,
+    },
+    /// The agent group `session_id` belongs to: its root, the shared board and the recent links
+    /// between members -> [`AgentGroup`]. Optional.
+    GetAgentGroup {
+        session_id: SessionId,
     },
 }
 
@@ -470,11 +697,34 @@ impl Command {
             Self::ListFiles { .. } => "list_files",
             Self::GetConfig => "get_config",
             Self::UpdateConfig { .. } => "update_config",
+            Self::DismissConfigNotice { .. } => "dismiss_config_notice",
             Self::SetApiKey { .. } => "set_api_key",
             Self::TestProvider { .. } => "test_provider",
             Self::ListSearchEngines => "list_search_engines",
             Self::SetSearchKey { .. } => "set_search_key",
             Self::TestSearchEngine { .. } => "test_search_engine",
+            Self::BrowserStatus => "browser_status",
+            Self::InstallBrowser => "install_browser",
+            Self::ClearBrowserProfile => "clear_browser_profile",
+            Self::SetSolverKey { .. } => "set_solver_key",
+            Self::TestSolver { .. } => "test_solver",
+            Self::SetBrowserLogin { .. } => "set_browser_login",
+            Self::RemoveBrowserLogin { .. } => "remove_browser_login",
+            Self::RevealBrowserLogin { .. } => "reveal_browser_login",
+            Self::BrowserClient { .. } => "browser_client",
+            Self::BrowserView { .. } => "browser_view",
+            Self::BrowserViewAck { .. } => "browser_view_ack",
+            Self::BrowserInput { .. } => "browser_input",
+            Self::BrowserWindow { .. } => "browser_window",
+            Self::ListMcpServers { .. } => "list_mcp_servers",
+            Self::AddMcpServer { .. } => "add_mcp_server",
+            Self::UpdateMcpServer { .. } => "update_mcp_server",
+            Self::RemoveMcpServer { .. } => "remove_mcp_server",
+            Self::RestartMcpServer { .. } => "restart_mcp_server",
+            Self::McpServerLog { .. } => "mcp_server_log",
+            Self::TrustMcpServer { .. } => "trust_mcp_server",
+            Self::McpSignIn { .. } => "mcp_sign_in",
+            Self::McpSignOut { .. } => "mcp_sign_out",
             Self::SearchSessions { .. } => "search_sessions",
             Self::UsageSummary { .. } => "usage_summary",
             Self::ListProviders => "list_providers",
@@ -499,9 +749,17 @@ impl Command {
             Self::DiscardMessages { .. } => "discard_messages",
             Self::RestoreMessages { .. } => "restore_messages",
             Self::EraseMessages { .. } => "erase_messages",
+            Self::PreviewFileRewind { .. } => "preview_file_rewind",
+            Self::RewindFiles { .. } => "rewind_files",
             Self::StartPromptHelper { .. } => "start_prompt_helper",
             Self::ClosePromptHelper { .. } => "close_prompt_helper",
             Self::ArchiveSession { .. } => "archive_session",
+            Self::LspStatus => "lsp_status",
+            Self::DesktopActivity => "desktop_activity",
+            Self::AgentWorktreeDiff { .. } => "agent_worktree_diff",
+            Self::ResolveAgentWorktree { .. } => "resolve_agent_worktree",
+            Self::SetAgentOptions { .. } => "set_agent_options",
+            Self::GetAgentGroup { .. } => "get_agent_group",
         }
     }
 }
@@ -682,6 +940,78 @@ pub struct ListSearchEnginesResult {
     pub engines: Vec<SearchEngineStatus>,
 }
 
+/// `result` of `desktop_activity`: the latest `desktop` calls, newest first (at most 100).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopActivityResult {
+    pub entries: Vec<DesktopActivityEntry>,
+}
+
+/// One `desktop` call of [`DesktopActivityResult`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopActivityEntry {
+    /// The session (or agent) that made the call.
+    pub session_id: SessionId,
+    /// The app it acted in (`notepad.exe`), or `None` for the whole screen.
+    pub app: Option<String>,
+    /// When the call started (epoch ms).
+    pub at: i64,
+    /// How long it ran (ms).
+    pub duration_ms: u64,
+    /// Actions in the batch that ran.
+    pub actions: u32,
+    /// `done`, `refused` (permission or a block), `stopped` (the stop hotkey or Stop),
+    /// `taken_over` (the user moved the mouse or typed) or `error`.
+    pub outcome: String,
+}
+
+/// `result` of `lsp_status`: one entry per language, in a fixed order.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LspStatusResult {
+    /// `[lsp] enabled`.
+    pub enabled: bool,
+    pub languages: Vec<LspLanguageStatus>,
+}
+
+/// One language of [`LspStatusResult`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LspLanguageStatus {
+    /// `rust`, `typescript`, `python`, `go` or `c` (the key of `[lsp.servers.<key>]`).
+    pub language: String,
+    /// "Rust", "TypeScript and JavaScript"...
+    pub label: String,
+    /// Off in `[lsp.servers.<key>]`.
+    pub enabled: bool,
+    /// The server that runs (or would): "rust-analyzer", "pyright"...
+    pub server: String,
+    /// Its command, as configured or built in.
+    pub command: Vec<String>,
+    /// Where the program was found; `None` when it was not.
+    pub path: Option<String>,
+    /// The command that installs it.
+    pub install_hint: String,
+    /// One per workspace it runs (or tried to run) in.
+    pub servers: Vec<LspServerStatus>,
+}
+
+/// One server of a language, in one workspace.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LspServerStatus {
+    pub root: String,
+    /// `starting`, `loading` (running, still busy), `running` or `failed`.
+    pub state: String,
+    pub pid: Option<u32>,
+    /// Ms since the epoch.
+    pub started_at: Option<i64>,
+    /// What it is busy with, or why it failed.
+    pub detail: Option<String>,
+    pub open_files: usize,
+}
+
 /// `result` of `set_search_key`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetSearchKeyResult {
@@ -701,6 +1031,230 @@ pub struct TestSearchEngineResult {
     /// Results the test search found.
     pub results: Option<u32>,
     pub error: Option<String>,
+}
+
+/// A browser the `browser` tool can run.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FoundBrowser {
+    /// `Chrome`, `Edge`, `Brave`, `Chromium`, `Chrome for Testing`...
+    pub name: String,
+    pub path: String,
+    /// `installed` (found on the machine), `codado` (downloaded by `install_browser`) or
+    /// `config` (`[browser] path`).
+    pub source: String,
+}
+
+/// One captcha-solving service, for Settings.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SolverStatus {
+    /// `2captcha` or `capmonster`.
+    pub id: String,
+    pub label: String,
+    pub has_api_key: bool,
+    pub api_key_hint: Option<String>,
+    /// The variable its key is stored in.
+    pub key_var: String,
+    /// Where to get a key.
+    pub key_url: String,
+    /// One line on prices and what it solves.
+    pub note: String,
+}
+
+/// A saved login, without its password.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrowserLogin {
+    pub name: String,
+    /// The registrable domain it may be filled on (`github.com`).
+    pub site: String,
+    pub username: String,
+    /// Ms since the epoch.
+    pub created_at: i64,
+    /// Made up by the tool for a sign-up (`new_login`), not typed in by the user.
+    pub generated: bool,
+}
+
+/// `result` of `browser_status`, `install_browser` and `clear_browser_profile`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrowserStatusResult {
+    /// The browser the tool runs (`None`: none found; `install_browser` can fetch one).
+    pub browser: Option<FoundBrowser>,
+    /// Every browser found, in the order they are preferred.
+    pub found: Vec<FoundBrowser>,
+    /// Whether codado's browser is running now.
+    pub running: bool,
+    /// Size of codado's browser profile on disk.
+    pub profile_bytes: u64,
+    /// Whether `install_browser` has a build for this platform.
+    pub can_install: bool,
+    pub solvers: Vec<SolverStatus>,
+    /// Paid solves today (UTC), USD.
+    pub spent_today_usd: f64,
+    pub logins: Vec<BrowserLogin>,
+}
+
+/// `result` of `set_solver_key`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetSolverKeyResult {
+    pub service: String,
+    #[serde(default)]
+    pub has_api_key: bool,
+    #[serde(default)]
+    pub api_key_hint: Option<String>,
+}
+
+/// `result` of `test_solver`. A failed test is a result with `ok: false`, not an error frame.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TestSolverResult {
+    pub ok: bool,
+    pub balance_usd: Option<f64>,
+    pub error: Option<String>,
+}
+
+/// `result` of `set_browser_login` and `remove_browser_login`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrowserLoginsResult {
+    pub logins: Vec<BrowserLogin>,
+}
+
+/// `result` of `reveal_browser_login`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RevealBrowserLoginResult {
+    pub name: String,
+    pub username: String,
+    pub password: ApiKey,
+}
+
+/// A point on the screen (`browser_client`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ScreenPoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// One of a session's browser tabs (`browser_view_state`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrowserViewTab {
+    /// `t1`, `t2`…: the names the agent uses.
+    pub name: String,
+    pub title: String,
+    pub url: String,
+    /// In a private window (no saved sign-ins).
+    pub private: bool,
+}
+
+/// A JavaScript dialog (`alert`, `confirm`, `prompt`, `beforeunload`) waiting in the viewed tab.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrowserViewDialog {
+    pub kind: String,
+    pub message: String,
+}
+
+/// What a client showing a session's browser needs besides the frames (`browser_view`,
+/// `browser_window` results and the `browser_view_state` event).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrowserViewState {
+    /// The session shown (`None`: the view stopped).
+    pub session_id: Option<SessionId>,
+    /// codado's browser is running.
+    pub running: bool,
+    /// The session's tabs; empty until the agent first browses.
+    pub tabs: Vec<BrowserViewTab>,
+    /// The tab the agent works in.
+    pub current: Option<String>,
+    /// The tab shown.
+    pub viewing: Option<String>,
+    /// The browser runs without windows (`[browser] headless`): nothing to pop out.
+    pub headless: bool,
+    /// The session's windows are parked off screen for a client's pane.
+    pub docked: bool,
+    /// The user popped the session's window out.
+    pub popped: bool,
+    /// A `browser` call is running in the session.
+    pub busy: bool,
+    /// The agent handed the page to the user and waits for Done.
+    pub handoff: bool,
+    /// A dialog the viewed tab shows (answer it with a `dialog` input).
+    pub dialog: Option<BrowserViewDialog>,
+}
+
+/// One input from a client's pane (`browser_input`). Keys and buttons follow the DOM's
+/// `KeyboardEvent` and `MouseEvent`; `modifiers` is a bit field: 1 Alt, 2 Ctrl, 4 Meta, 8 Shift.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BrowserInputEvent {
+    /// `action`: `move`, `down` or `up`; `button`: `left`, `middle`, `right` or `none`.
+    Mouse {
+        action: String,
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        button: Option<String>,
+        /// Buttons held (the DOM's `buttons`).
+        #[serde(default)]
+        buttons: u32,
+        #[serde(default)]
+        click_count: u32,
+        #[serde(default)]
+        modifiers: u32,
+    },
+    Wheel {
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        delta_x: f64,
+        #[serde(default)]
+        delta_y: f64,
+        #[serde(default)]
+        modifiers: u32,
+    },
+    /// `action`: `down` or `up`. `text`: what the key types (a printable key without Ctrl,
+    /// Alt or Meta).
+    Key {
+        action: String,
+        key: String,
+        #[serde(default)]
+        code: String,
+        /// The DOM's `keyCode` (Windows virtual-key code).
+        #[serde(default)]
+        key_code: u32,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        modifiers: u32,
+        #[serde(default)]
+        location: u32,
+        #[serde(default)]
+        repeat: bool,
+    },
+    /// Text from an input method or a paste, typed into the focused field.
+    Text {
+        text: String,
+    },
+    /// Opens an `http` or `https` address in the tab.
+    Navigate {
+        url: String,
+    },
+    Back,
+    Forward,
+    Reload,
+    Stop,
+    /// Answers the tab's JavaScript dialog.
+    Dialog {
+        accept: bool,
+        #[serde(default)]
+        text: Option<String>,
+    },
+    #[serde(other)]
+    Unknown,
 }
 
 /// The last failure seen talking to a provider.
@@ -1211,6 +1765,237 @@ pub struct AgentMeta {
     /// The last message seq whose outcome reached the parent (`None`: nothing reported yet). The
     /// agent's report is due when its turn has ended and its last message is newer than this.
     pub reported_seq: Option<u64>,
+    /// The agent works in a git worktree of its own (`task { worktree: true }`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<AgentWorktree>,
+}
+
+/// An agent's git worktree (`meta.agent.worktree`, see docs/AGENT_WORKTREES_PLAN.md): a checkout
+/// of the lead's repository on a branch of its own, cut from the lead's `HEAD`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentWorktree {
+    /// The worktree's folder (the agent's working directory is it, or the same subfolder in it
+    /// as its lead's).
+    pub path: String,
+    /// `codado/<slug>-<8 hex>`.
+    pub branch: String,
+    /// The commit the branch was cut from (the lead's `HEAD` then).
+    pub base: String,
+    /// The top level of the lead's checkout, where a merge goes.
+    pub repo: String,
+    /// The lead's branch when the agent started (`None`: a detached `HEAD`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lead_branch: Option<String>,
+    /// Uncommitted changes (files) in the lead's checkout when the agent started.
+    pub dirty_at_start: u32,
+    /// Those changes were copied into the worktree (`carry_changes`), as `carried_commit`.
+    pub carried: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub carried_commit: Option<String>,
+    pub state: WorktreeState,
+    /// When it was merged, kept or discarded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<i64>,
+}
+
+impl AgentWorktree {
+    /// Where the agent's own changes start: after the carried snapshot, else the base.
+    pub fn start(&self) -> &str {
+        self.carried_commit.as_deref().unwrap_or(&self.base)
+    }
+}
+
+/// What became of an agent's worktree.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeState {
+    /// The worktree is there; its work is not merged.
+    #[default]
+    Active,
+    /// Merged into the lead's checkout; the worktree and branch are gone.
+    Merged,
+    /// Kept for later: codado stops offering to merge it, and deleting the agent keeps the branch.
+    Kept,
+    /// Removed with its branch.
+    Discarded,
+    #[serde(other)]
+    Unknown,
+}
+
+impl WorktreeState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Merged => "merged",
+            Self::Kept => "kept",
+            Self::Discarded => "discarded",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// What to do with an agent's worktree (`resolve_agent_worktree`, the `agent_merge` tool).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeAction {
+    Merge,
+    Keep,
+    Discard,
+}
+
+impl WorktreeAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::Keep => "keep",
+            Self::Discard => "discard",
+        }
+    }
+}
+
+/// One file an agent changed in its worktree.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeFileChange {
+    pub path: String,
+    /// `added`, `modified`, `deleted` or `renamed`.
+    pub status: String,
+    pub additions: u32,
+    pub deletions: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub binary: bool,
+}
+
+/// `result` of `agent_worktree_diff`: the agent's own changes, committed and not, against where it
+/// started ([`AgentWorktree::start`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentWorktreeDiff {
+    pub worktree: AgentWorktree,
+    /// Commits on the branch after its start.
+    pub commits: u32,
+    pub files: Vec<WorktreeFileChange>,
+    /// Files changed and not committed yet.
+    pub uncommitted: u32,
+    /// The unified diff (`git diff`), shortened when `truncated`.
+    pub patch: String,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// How a Merge / Keep / Discard ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolveOutcome {
+    /// Merged with a merge commit.
+    Merged,
+    /// Applied as uncommitted changes (an agent that started with the lead's carried changes).
+    Applied,
+    Kept,
+    Discarded,
+    /// The agent changed nothing: there was nothing to merge (the worktree is gone).
+    Nothing,
+    /// The merge conflicted and was undone: `conflicts` names the files.
+    Conflict,
+    /// Not done, nothing changed: `message` says why (local changes in the way, a merge in
+    /// progress...), `conflicts` the files in the way.
+    Blocked,
+    #[serde(other)]
+    Unknown,
+}
+
+/// `result` of `resolve_agent_worktree`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolveWorktreeResult {
+    pub outcome: ResolveOutcome,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<String>,
+    /// The merge commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+}
+
+/// The key of `Session.meta` holding a session's [`AgentOptions`] (set with `set_agent_options`).
+pub const AGENT_OPTIONS_META_KEY: &str = "agent_options";
+
+/// A session's defaults for its agents, and `result` of `set_agent_options`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentOptions {
+    /// Its `general` agents work in git worktrees unless `task` says `worktree: false`.
+    pub worktrees: bool,
+    /// The manager disposition: it runs with guidance to orchestrate its agents and rarely
+    /// interrupt the user (top-level sessions only).
+    pub manager: bool,
+}
+
+impl AgentOptions {
+    pub fn from_meta(meta: &Value) -> Self {
+        meta.get(AGENT_OPTIONS_META_KEY).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
+    }
+
+    pub fn store_in(&self, meta: &mut Value) {
+        if !meta.is_object() {
+            *meta = Value::Object(serde_json::Map::new());
+        }
+        if let (Value::Object(map), Ok(v)) = (meta, serde_json::to_value(self)) {
+            map.insert(AGENT_OPTIONS_META_KEY.to_owned(), v);
+        }
+    }
+}
+
+/// One post on an agent group's board (the `agent_board` tool).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardEntry {
+    /// 1, 2, 3... per group.
+    pub seq: u64,
+    pub at: i64,
+    pub author: SessionId,
+    /// The author's agent description, or the root's title.
+    pub label: String,
+    pub text: String,
+}
+
+/// What passed between two members of an agent group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentLinkKind {
+    /// `from` started `to`.
+    Spawn,
+    /// `from` sent `to` a message.
+    Message,
+    /// `from`'s report reached `to`, its parent.
+    Report,
+    /// `from` posted on the board (`to` is none: everyone).
+    Board,
+    /// `to` merged `from`'s worktree.
+    Merge,
+    #[serde(other)]
+    Unknown,
+}
+
+/// One link of [`Event::AgentLink`] and [`AgentGroup::links`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentLink {
+    pub from: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<SessionId>,
+    pub kind: AgentLinkKind,
+    pub at: i64,
+    /// The start of what was said (a message, a post), on one line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+/// `result` of `get_agent_group`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentGroup {
+    /// The group's root: the top-level session at the top of the tree.
+    pub root: SessionId,
+    /// The board's latest posts, oldest first.
+    pub board: Vec<BoardEntry>,
+    /// The latest links since the daemon started, oldest first.
+    pub links: Vec<AgentLink>,
 }
 
 impl AgentMeta {
@@ -1372,6 +2157,175 @@ pub struct EraseMessagesResult {
     pub message_ids: Vec<MessageId>,
 }
 
+/// `Session.meta` key listing the session's latest file rewinds ([`FileRewindRecord`]).
+pub const FILE_REWINDS_META_KEY: &str = "file_rewinds";
+
+/// What applying a rewind does to one file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RewindAction {
+    /// Writes the earlier content back (creating the file if it is gone).
+    Restore,
+    /// Deletes the file: it did not exist then.
+    Delete,
+    /// Nothing (already as it was, or the earlier content is not available).
+    None,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Where one file stands for a rewind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RewindFileState {
+    /// Exactly as the agent left it: the rewind restores it.
+    Ready,
+    /// Changed since the agent's last change (by the user, an editor, a command): kept unless the
+    /// request names it in `overwrite`.
+    Conflict,
+    /// Already as it was.
+    Unchanged,
+    /// Cannot be rewound (`reason` says why): the earlier content was not kept, or the path is now
+    /// a link or its folder leads elsewhere.
+    Unavailable,
+    #[serde(other)]
+    Unknown,
+}
+
+/// One file in a [`FileRewindPreview`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewindFile {
+    /// Absolute, as the tool resolved it; what `overwrite` and `skip` name.
+    pub path: String,
+    /// Relative to the session's folder when inside it.
+    pub display: String,
+    pub action: RewindAction,
+    pub state: RewindFileState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Unified diff from what is on disk now to what the rewind writes (capped); none for binary or
+    /// very large files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
+    #[serde(default)]
+    pub added: u32,
+    #[serde(default)]
+    pub removed: u32,
+    #[serde(default)]
+    pub binary: bool,
+    /// Bytes on disk now (none: no file).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_now: Option<u64>,
+    /// Bytes after the rewind (none: no file).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_after: Option<u64>,
+    /// Something else changed the file between two of the recorded changes: rewinding it undoes
+    /// that too.
+    #[serde(default)]
+    pub changed_between: bool,
+    /// The sessions whose changes are rewound (the session itself and/or its agents).
+    #[serde(default)]
+    pub sessions: Vec<SessionId>,
+    /// How many recorded changes the rewind covers.
+    #[serde(default)]
+    pub changes: u32,
+}
+
+/// A command that ran in the rewound range: what it changed is not rewound.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewindCommand {
+    pub session_id: SessionId,
+    pub command: String,
+}
+
+/// `result` of `preview_file_rewind`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileRewindPreview {
+    pub files: Vec<RewindFile>,
+    /// Commands (`shell`) that ran in the rewound range, capped; files they changed are not rewound.
+    #[serde(default)]
+    pub commands: Vec<RewindCommand>,
+    /// All of them, listed or not.
+    #[serde(default)]
+    pub command_count: u32,
+    /// Agents whose changes are included.
+    #[serde(default)]
+    pub agents: u32,
+    /// More files changed than are listed.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// A file a rewind could not change.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewindFailure {
+    pub path: String,
+    pub error: String,
+}
+
+/// `result` of `rewind_files`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RewindFilesResult {
+    /// The rewind, for undoing it (`rewind_id`); none when no file changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewind_id: Option<String>,
+    #[serde(default)]
+    pub restored: Vec<String>,
+    #[serde(default)]
+    pub deleted: Vec<String>,
+    /// Kept as they are: conflicts not named in `overwrite`, files in `skip`, unavailable ones.
+    #[serde(default)]
+    pub kept: Vec<String>,
+    #[serde(default)]
+    pub failed: Vec<RewindFailure>,
+    /// With `conversation`: what leaving the context did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discarded: Option<DiscardMessagesResult>,
+}
+
+/// One entry of `Session.meta.file_rewinds` (the latest first, at most 20): how clients offer to
+/// undo a rewind.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileRewindRecord {
+    pub id: String,
+    /// The files went back to just before this message (none for an undo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<MessageId>,
+    /// The rewind this one undid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undoes: Option<String>,
+    pub at: i64,
+    /// Files it changed.
+    #[serde(default)]
+    pub files: u32,
+    /// When it was undone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undone_at: Option<i64>,
+}
+
+impl FileRewindRecord {
+    /// The most this list keeps.
+    pub const MAX: usize = 20;
+
+    /// The rewinds listed in a session's meta.
+    pub fn list_from_meta(meta: &Value) -> Vec<Self> {
+        meta.get(FILE_REWINDS_META_KEY).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
+    }
+
+    /// Writes the list into a session's meta (capped at [`Self::MAX`]; empty removes the key).
+    pub fn store_list(list: &[Self], meta: &mut Value) {
+        if !meta.is_object() {
+            *meta = Value::Object(serde_json::Map::new());
+        }
+        let Value::Object(map) = meta else { return };
+        if list.is_empty() {
+            map.remove(FILE_REWINDS_META_KEY);
+        } else if let Ok(v) = serde_json::to_value(&list[..list.len().min(Self::MAX)]) {
+            map.insert(FILE_REWINDS_META_KEY.to_owned(), v);
+        }
+    }
+}
+
 /// `result` of `start_prompt_helper`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PromptHelperResult {
@@ -1489,6 +2443,12 @@ pub struct HelloResult {
     /// daemons and from in-process daemons that were not given one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exe: Option<String>,
+    /// The packaged (MSIX) Windows app whose container the daemon runs in, if it does
+    /// (`codado_core::paths::app_container`): Windows then gives it its own copy of `%APPDATA%`
+    /// and `%LOCALAPPDATA%`, so it reads another config.toml and keeps other sessions than a
+    /// daemon started from an ordinary terminal. Absent outside a package and from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_container: Option<String>,
 }
 
 /// The source a codado binary was built from (`codado version --json`, `HelloResult.build`).
@@ -1505,8 +2465,12 @@ pub struct BuildInfo {
 
 /// `HelloResult.features` of this daemon: `client_msg_id` = `send_message` deduplicates by
 /// `client_msg_id`, and queued and user messages carry it; `abort_keep_agents` = `abort` honours
-/// `keep_agents`.
-pub const FEATURES: &[&str] = &["client_msg_id", "abort_keep_agents"];
+/// `keep_agents`; `safety_exact` = a `safety.allow` exception may be an `exact_command` (an older
+/// daemon refuses one, so a client offers it only when this is announced).
+pub const FEATURES: &[&str] = &["client_msg_id", "abort_keep_agents", FEATURE_SAFETY_EXACT];
+
+/// See [`FEATURES`].
+pub const FEATURE_SAFETY_EXACT: &str = "safety_exact";
 
 /// `result` of `get_session`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1730,6 +2694,43 @@ pub enum Event {
         #[serde(default)]
         notify: bool,
     },
+    /// A picture of the viewed tab, to the connection that asked for it (`browser_view`) only:
+    /// `data` is a base64 JPEG; `width` × `height` the page's viewport in CSS pixels, which
+    /// `browser_input` coordinates use. Acknowledge it with `browser_view_ack`.
+    BrowserFrame {
+        session_id: SessionId,
+        tab: String,
+        frame: u64,
+        data: String,
+        width: f64,
+        height: f64,
+    },
+    /// The viewed session's browser changed (tabs, titles, addresses, docking, a hand-off, a
+    /// dialog), to the connection that asked for it only.
+    BrowserViewState {
+        state: BrowserViewState,
+    },
+    /// A call met codado's safety limits: it was refused, asked about (in any mode, `auto`
+    /// included), or ran with a note. Sent to every client, so the app can tell the user even
+    /// when the session is not open (an unattended `auto` session that a limit stopped).
+    SafetyHit {
+        session_id: SessionId,
+        call_id: String,
+        tool: String,
+        report: crate::safety::SafetyReport,
+    },
+    /// An MCP server's state or tool list changed. Sent to every client; not in snapshots.
+    McpStatus {
+        server: Box<crate::mcp::McpServerStatus>,
+    },
+    /// Something passed between members of an agent group (a spawn, a message, a report, a board
+    /// post, a merge), for live views of the group (docs/CONNECTED_AGENTS_PLAN.md). Sent to every
+    /// client; `session_id` is the group's root. Not part of a snapshot (`get_agent_group` has
+    /// the recent ones).
+    AgentLink {
+        session_id: SessionId,
+        link: AgentLink,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -1752,10 +2753,14 @@ impl Event {
             | Self::PermissionResolved { session_id, .. }
             | Self::UsageUpdated { session_id, .. }
             | Self::SessionActivity { session_id, .. }
-            | Self::WatchStatus { session_id, .. } => Some(session_id),
+            | Self::WatchStatus { session_id, .. }
+            | Self::SafetyHit { session_id, .. }
+            | Self::AgentLink { session_id, .. } => Some(session_id),
             Self::JobStarted { job } | Self::JobExited { job } => Some(&job.session_id),
             Self::Notice { session_id, .. } => session_id.as_ref(),
-            Self::ModelsUpdated { .. } | Self::ProviderStatus { .. } | Self::ConfigUpdated { .. } | Self::Unknown => None,
+            Self::BrowserFrame { session_id, .. } => Some(session_id),
+            Self::BrowserViewState { state } => state.session_id.as_ref(),
+            Self::ModelsUpdated { .. } | Self::ProviderStatus { .. } | Self::ConfigUpdated { .. } | Self::McpStatus { .. } | Self::Unknown => None,
         }
     }
 
@@ -1776,6 +2781,9 @@ impl Event {
                 | Self::JobExited { .. }
                 | Self::ConfigUpdated { .. }
                 | Self::WatchStatus { .. }
+                | Self::SafetyHit { .. }
+                | Self::McpStatus { .. }
+                | Self::AgentLink { .. }
         ) || matches!(self, Self::Notice { session_id: None, .. })
     }
 
@@ -1788,11 +2796,16 @@ impl Event {
             self,
             Self::SessionActivity { .. }
                 | Self::WatchStatus { .. }
+                | Self::SafetyHit { .. }
+                | Self::AgentLink { .. }
                 | Self::ProviderStatus { .. }
                 | Self::JobStarted { .. }
                 | Self::JobExited { .. }
                 | Self::ConfigUpdated { .. }
                 | Self::ModelsUpdated { .. }
+                | Self::BrowserFrame { .. }
+                | Self::BrowserViewState { .. }
+                | Self::McpStatus { .. }
                 | Self::Unknown
         )
     }
@@ -1822,6 +2835,11 @@ impl Event {
             Self::JobExited { .. } => "job_exited",
             Self::ConfigUpdated { .. } => "config_updated",
             Self::WatchStatus { .. } => "watch_status",
+            Self::BrowserFrame { .. } => "browser_frame",
+            Self::BrowserViewState { .. } => "browser_view_state",
+            Self::SafetyHit { .. } => "safety_hit",
+            Self::McpStatus { .. } => "mcp_status",
+            Self::AgentLink { .. } => "agent_link",
             Self::Unknown => "unknown",
         }
     }
@@ -1941,7 +2959,10 @@ mod tests {
         assert!(matches!(c, Command::ListFiles { session_id: None, cwd: Some(ref p), limit: None, .. } if p == "C:\\path"));
         assert_eq!(cmd(json!({ "type": "get_config" })), Command::GetConfig);
         let c = cmd(json!({ "type": "update_config", "patch": { "default_model": "openrouter/z-ai/glm-5.3", "ui": { "theme": "dark" } } }));
-        assert!(matches!(c, Command::UpdateConfig { ref patch } if patch["ui"]["theme"] == "dark"));
+        assert!(matches!(c, Command::UpdateConfig { ref patch, base_revision: None } if patch["ui"]["theme"] == "dark"));
+        let c = cmd(json!({ "type": "update_config", "patch": { "safety": { "allow": [] } }, "base_revision": 7 }));
+        assert!(matches!(c, Command::UpdateConfig { base_revision: Some(7), .. }));
+        assert_eq!(cmd(json!({ "type": "dismiss_config_notice", "id": "loosened" })), Command::DismissConfigNotice { id: "loosened".into() });
         let c = cmd(json!({ "type": "set_api_key", "provider": "openrouter", "key": "sk-or-abcdefgh" }));
         let Command::SetApiKey { provider, key: Some(key) } = &c else { panic!("{c:?}") };
         assert_eq!((provider.as_str(), key.as_str()), ("openrouter", "sk-or-abcdefgh"));

@@ -106,13 +106,14 @@ impl Chord {
         parts.join("+")
     }
 
-    /// Whether the chord acts outside the app that has focus: the Windows key (Start menu, Run,
-    /// switching desktops), switching apps, the Start menu, Task Manager, the secure attention
-    /// sequence. Refused while acting on one app.
+    /// Whether the chord acts outside the app that has focus, or hands the focus to another app:
+    /// the Windows key (Start menu, Run, switching desktops), switching apps, closing the window
+    /// (Alt+F4: the next window in line gets the keys), the Start menu, Task Manager, the secure
+    /// attention sequence. Refused in every mode.
     pub fn is_system(&self) -> bool {
         let key = self.key;
         self.has(Named::Win)
-            || (self.has(Named::Alt) && matches!(key, Some(Key::Named(Named::Tab | Named::Escape))))
+            || (self.has(Named::Alt) && matches!(key, Some(Key::Named(Named::Tab | Named::Escape | Named::F(4)))))
             || (self.has(Named::Ctrl) && key == Some(Key::Named(Named::Escape)))
             || (self.has(Named::Ctrl) && self.has(Named::Alt) && key == Some(Key::Named(Named::Delete)))
     }
@@ -305,10 +306,10 @@ mod tests {
 
     #[test]
     fn system_and_text_chords() {
-        for s in ["win+r", "super", "alt+tab", "ctrl+esc", "alt+esc", "ctrl+shift+esc", "ctrl+alt+delete"] {
+        for s in ["win+r", "super", "alt+tab", "ctrl+esc", "alt+esc", "ctrl+shift+esc", "ctrl+alt+delete", "alt+f4", "ctrl+alt+f4"] {
             assert!(one(s).is_system(), "{s}");
         }
-        for s in ["alt+f4", "ctrl+s", "enter", "ctrl+tab", "alt"] {
+        for s in ["f4", "ctrl+f4", "ctrl+s", "enter", "ctrl+tab", "alt"] {
             assert!(!one(s).is_system(), "{s}");
         }
         for s in ["a", "ctrl+v", "shift+insert", "space", "1"] {

@@ -162,6 +162,23 @@ impl Frame {
         let h = ((b - t) * sy).round().max(1.0) as i32;
         Rect::new(a.x, a.y, w, h)
     }
+
+    /// The screen pixels the image pixels `[x, x + w) × [y, y + h)` show, edge to edge: those
+    /// [`Frame::to_image`] maps inside them. (Unlike [`Frame::image_rect_to_screen`], which starts
+    /// at the centre of the first pixel, nothing at the edges is left out, however small the
+    /// scale.)
+    pub fn image_span_to_screen(&self, [x, y, w, h]: [u32; 4]) -> Rect {
+        let sx = self.screen.w.max(1) as f64 / self.img_w.max(1) as f64;
+        let sy = self.screen.h.max(1) as f64 / self.img_h.max(1) as f64;
+        // The first screen pixel at or after an image edge (rounding errors aside).
+        let edge = |i: u32, s: f64| (f64::from(i) * s - 1e-6).ceil() as i32;
+        Rect::from_corners(
+            self.screen.x + edge(x, sx),
+            self.screen.y + edge(y, sy),
+            self.screen.x + edge(x.saturating_add(w), sx),
+            self.screen.y + edge(y.saturating_add(h), sy),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -205,5 +222,27 @@ mod tests {
         let f = Frame::for_area(Rect::new(100, 100, 400, 300));
         assert_eq!(f.image_rect_to_screen(10.0, 20.0, 30.0, 60.0), Rect::new(110, 120, 20, 40));
         assert_eq!(f.image_rect_to_screen(30.0, 60.0, 10.0, 20.0), Rect::new(110, 120, 20, 40));
+    }
+
+    #[test]
+    fn an_image_span_covers_every_screen_pixel_it_shows() {
+        let f = Frame::for_area(Rect::new(100, 100, 400, 300));
+        assert_eq!(f.image_span_to_screen([10, 20, 20, 40]), Rect::new(110, 120, 20, 40));
+        // Scaled by less than a half: a span from row and column 0 starts at the screen area's
+        // corner, and one to the image's end reaches the area's end.
+        let f = Frame::for_area(Rect::new(-50, 10, 3200, 1800));
+        assert!(f.scale() < 0.5, "{f:?}");
+        let r = f.image_span_to_screen([0, 0, 40, 30]);
+        assert_eq!((r.x, r.y), (-50, 10));
+        let end = f.image_span_to_screen([f.img_w - 10, f.img_h - 10, 10, 10]);
+        assert_eq!((end.right(), end.bottom()), (f.screen.right(), f.screen.bottom()));
+        // Exactly the screen pixels `to_image` puts inside the span.
+        let span = [7, 5, 13, 9];
+        let r = f.image_span_to_screen(span);
+        for px in f.screen.x..f.screen.x + 80 {
+            let (ix, _) = f.to_image(Point::new(px, f.screen.y));
+            let inside = (7..20).contains(&ix);
+            assert_eq!(inside, (r.x..r.right()).contains(&px), "x {px} → image {ix}, span {r:?}");
+        }
     }
 }

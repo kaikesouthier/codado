@@ -11,10 +11,13 @@
  * - Split view: keys resolve within the pane that has focus (else the active pane), never in the
  *   other pane.
  * - Key presses within 400 ms of a card appearing are ignored.
+ * - While a `desktop` tool call runs in any session, every key is ignored (the keys it sends to the
+ *   screen must never answer a prompt); clicks still work.
  * One window listener (capture phase, so an empty composer never sees the Enter) serves every
  * mounted card. Lane "transcript".
  */
 import { useSyncExternalStore } from 'react';
+import { store } from '@/lib/store/store';
 
 export type PermissionKeyAction = 'allow' | 'always' | 'deny' | 'note';
 
@@ -135,6 +138,8 @@ function onKeyDown(e: KeyboardEvent) {
   if (e.defaultPrevented || !targets.size) return;
   // A modal (palette, model picker, confirm) is open: the cards behind its scrim are not on screen.
   if (document.querySelector('[role="dialog"][data-modal], [role="alertdialog"][data-modal]')) return;
+  // The desktop tool is typing on the screen: its keys are not the user's.
+  if (store.desktopControlRunning()) return;
   const r = resolveKey(e, document.activeElement, performance.now());
   if (!r) return;
   e.preventDefault();

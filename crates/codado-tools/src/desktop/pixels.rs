@@ -15,7 +15,8 @@ pub struct Pixels {
 }
 
 /// What a pixel that belongs to another app is painted with.
-const MASK: [u8; 3] = [0x80, 0x80, 0x80];
+/// The grey of what an image leaves out (BGR).
+pub const MASK: [u8; 3] = [0x80, 0x80, 0x80];
 
 impl Pixels {
     pub fn new(area: Rect, bgra: Vec<u8>) -> Self {
@@ -115,20 +116,31 @@ impl Pixels {
         RgbImage::from_raw(self.width(), self.height(), rgb).unwrap_or_else(|| RgbImage::new(1, 1))
     }
 
+    /// The pixels resized to `w`×`h` (any direction).
+    fn resized(&self, w: u32, h: u32) -> RgbImage {
+        let img = self.rgb();
+        if (w, h) == (img.width(), img.height()) {
+            return img;
+        }
+        // Triangle is sharp enough for text when shrinking and fast; upscaling a zoom keeps
+        // edges crisp with nearest neighbour only at integer factors.
+        let filter = if w > img.width() && w.is_multiple_of(img.width().max(1)) { FilterType::Nearest } else { FilterType::Triangle };
+        image::imageops::resize(&img, w.max(1), h.max(1), filter)
+    }
+
     /// PNG bytes of the pixels resized to `w`×`h` (any direction).
     pub fn png(&self, w: u32, h: u32) -> Result<Vec<u8>, String> {
-        let mut img = self.rgb();
-        if (w, h) != (img.width(), img.height()) {
-            // Triangle is sharp enough for text when shrinking and fast; upscaling a zoom keeps
-            // edges crisp with nearest neighbour only at integer factors.
-            let filter = if w > img.width() && w.is_multiple_of(img.width().max(1)) { FilterType::Nearest } else { FilterType::Triangle };
-            img = image::imageops::resize(&img, w.max(1), h.max(1), filter);
-        }
-        let mut out = Vec::with_capacity((w * h) as usize / 2);
-        PngEncoder::new_with_quality(&mut out, CompressionType::Fast, PngFilter::Adaptive)
-            .write_image(img.as_raw(), img.width(), img.height(), image::ExtendedColorType::Rgb8)
-            .map_err(|e| format!("could not encode the screenshot: {e}"))?;
-        Ok(out)
+        encode(&self.resized(w, h))
+    }
+
+    /// PNG bytes of a part of the image [`Pixels::png`] makes at `w`×`h`: `[x, y, width,
+    /// height]` in that image's pixels (clipped to it), so the part's pixels are exactly the full
+    /// image's.
+    pub fn png_part(&self, w: u32, h: u32, [x, y, pw, ph]: [u32; 4]) -> Result<Vec<u8>, String> {
+        let img = self.resized(w, h);
+        let (x, y) = (x.min(img.width().saturating_sub(1)), y.min(img.height().saturating_sub(1)));
+        let (pw, ph) = (pw.clamp(1, img.width() - x), ph.clamp(1, img.height() - y));
+        encode(&image::imageops::crop_imm(&img, x, y, pw, ph).to_image())
     }
 
     /// A grey thumbnail: one sample every [`THUMB_STEP`] pixels each way.
@@ -147,6 +159,14 @@ impl Pixels {
         }
         Thumb { area: self.area, w: tw, h: th, data }
     }
+}
+
+fn encode(img: &RgbImage) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity((img.width() * img.height()) as usize / 2);
+    PngEncoder::new_with_quality(&mut out, CompressionType::Fast, PngFilter::Adaptive)
+        .write_image(img.as_raw(), img.width(), img.height(), image::ExtendedColorType::Rgb8)
+        .map_err(|e| format!("could not encode the screenshot: {e}"))?;
+    Ok(out)
 }
 
 /// Pixels between two thumbnail samples.
@@ -178,6 +198,57 @@ impl Thumb {
     /// Whether anything beyond noise changed.
     pub fn differs(&self, other: &Thumb) -> bool {
         self.changed(other) > NOISE_SAMPLES
+    }
+
+    /// The screen rectangle around every sample that changed, each standing for the
+    /// [`THUMB_STEP`]-pixel square it starts, or `None` when not one did (the whole area when the
+    /// areas differ). Unlike [`Thumb::differs`] and [`Thumb::changed_regions`], a single sample
+    /// counts: a ticked box or one typed character changes only a few.
+    pub fn changed_bounds(&self, other: &Thumb) -> Option<Rect> {
+        if self.area != other.area || self.data.len() != other.data.len() {
+            return Some(self.area);
+        }
+        let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+        for (i, (a, b)) in self.data.iter().zip(&other.data).enumerate() {
+            if a.abs_diff(*b) > SAMPLE_TOLERANCE {
+                let (x, y) = (i % self.w, i / self.w);
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+        }
+        if x0 == usize::MAX {
+            return None;
+        }
+        let step = THUMB_STEP as i32;
+        let r = Rect::from_corners(
+            self.area.x + x0 as i32 * step,
+            self.area.y + y0 as i32 * step,
+            self.area.x + (x1 as i32 + 1) * step,
+            self.area.y + (y1 as i32 + 1) * step,
+        );
+        Some(r.intersect(&self.area))
+    }
+
+    /// Takes `other`'s samples inside the screen rectangle `r` (a thumbnail of the same area).
+    pub fn patch(&mut self, other: &Thumb, r: &Rect) {
+        if self.area != other.area || self.data.len() != other.data.len() {
+            return;
+        }
+        for ty in 0..self.h {
+            let y = self.area.y + (ty * THUMB_STEP) as i32;
+            if y < r.y || y >= r.bottom() {
+                continue;
+            }
+            for tx in 0..self.w {
+                let x = self.area.x + (tx * THUMB_STEP) as i32;
+                if x >= r.x && x < r.right() {
+                    let i = ty * self.w + tx;
+                    self.data[i] = other.data[i];
+                }
+            }
+        }
     }
 
     /// The changed regions between two thumbnails of the same area, as screen rectangles, largest
@@ -291,6 +362,24 @@ mod tests {
         assert_eq!(regions.len(), 2, "{regions:?}");
         assert!(regions[0].contains(Point::new(150, 120)), "{regions:?}");
         assert!(regions[0].area() > regions[1].area());
+    }
+
+    #[test]
+    fn every_changed_sample_is_inside_the_changed_bounds() {
+        let base = Pixels::solid(Rect::new(100, 50, 400, 300), [200, 200, 200]);
+        assert_eq!(base.thumb().changed_bounds(&base.thumb()), None, "nothing changed");
+        // One sample (a 4x4 square on the sampling grid) and a tick of four across the corner of
+        // four cells: too few for `differs`, and no cell has two of them, yet both are inside.
+        let mut ticked = base.clone();
+        ticked.fill(&Rect::new(140, 90, 4, 4), [0, 0, 0]);
+        ticked.fill(&Rect::new(416, 302, 8, 8), [0, 0, 0]);
+        let (a, b) = (base.thumb(), ticked.thumb());
+        assert_eq!(a.changed(&b), 5);
+        assert!(!a.differs(&b) && a.changed_regions(&b, 3).is_empty());
+        assert_eq!(a.changed_bounds(&b), Some(Rect::from_corners(140, 90, 424, 310)));
+        // Another area: all of it.
+        let other = Pixels::solid(Rect::new(0, 0, 400, 300), [200, 200, 200]);
+        assert_eq!(a.changed_bounds(&other.thumb()), Some(a.area));
     }
 
     use super::super::geom::Point;

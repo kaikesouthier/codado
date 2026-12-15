@@ -3,19 +3,20 @@
  * test and screenshot without a daemon. Frames are JSON-serialized and parsed through the same
  * FrameConnection + zod validation path as the real transports.
  * Options (URL): scenario=main|empty|long|idle|permission|states|fresh, stream=0, speed=2,
- * theme=dark|light|system, density=compact, platform=win32|linux.
+ * theme=dark|light|system, density=compact, platform=win32|linux, restart=…, update=… (mock/updates.ts).
  * Owner: data lane.
  */
-import type { Bridge, BridgePickedFile, Connection } from '../bridge';
+import type { Bridge, BridgePickedFile, Connection, MockUpdateMode } from '../bridge';
 import { browserWindowControls, pickWithInput } from '../bridge-browser';
 import { abortError, createElectronBridge } from '../bridge-electron';
 import { FrameConnection, type FrameTransport, type FrameTransportHandlers } from '../connection';
 import { DEFAULT_APP_SETTINGS, RESTART_NOT_AVAILABLE, type AppSettings, type ConnectionInfo, type DaemonRestartPlan, type DaemonRestartResult, type CodadoPreloadApi, type Platform } from '../ipc-contract';
 import { LocalSettingsStore } from '../local-settings';
 import { ProtocolError } from '../protocol/schemas';
-import { FEATURE_ABORT_KEEP_AGENTS, FEATURE_CLIENT_MSG_ID, type AttachmentMeta, type ClientFrame } from '../protocol/types';
+import type { AttachmentMeta, ClientFrame } from '../protocol/types';
 import { MockDaemon, type MockDaemonOptions } from './daemon';
 import { mockId } from './fixtures';
+import { createMockUpdates } from './updates';
 
 export interface MockBridgeOptions extends MockDaemonOptions {
   scenario?: string;
@@ -30,6 +31,8 @@ export interface MockBridgeOptions extends MockDaemonOptions {
    * finds no codado to restart with, `fail` says why the new daemon did not take over.
    */
   restart?: 'same' | 'newer' | 'unavailable' | 'fail';
+  /** The updater (`?update=`, src/lib/mock/updates.ts); default `none`. */
+  update?: MockUpdateMode;
   /** Persist app settings in localStorage (default false: every load starts clean). */
   persistSettings?: boolean;
   /**
@@ -63,7 +66,16 @@ class MockTransport implements FrameTransport {
       since: null,
       error: null,
       upgrading: false,
-      daemon: { pid: d.pid, port: 0, version: d.version, protocol_version: 1, started_at: d.startedAt, features: [FEATURE_CLIENT_MSG_ID, FEATURE_ABORT_KEEP_AGENTS], build: d.build },
+      daemon: {
+        pid: d.pid,
+        port: 0,
+        version: d.version,
+        protocol_version: 1,
+        started_at: d.startedAt,
+        features: d.features,
+        build: d.build,
+        app_container: d.appContainer,
+      },
     };
   }
 
@@ -176,10 +188,15 @@ export function createMockBridge(opts: MockBridgeOptions = {}): MockBridge {
     connection?.close();
   };
 
+  // Tests run the mock without latency: its updater then plays out at once too.
+  const updateStep = opts.latencyMs === 0 ? 0 : undefined;
+
   if (opts.native) {
     const host = createElectronBridge(opts.native);
     return {
       ...host,
+      // The page talks to the mock: never install a real update behind the host.
+      updates: createMockUpdates({ mode: opts.update, current: host.appVersion, step: updateStep }),
       kind: 'mock',
       daemon,
       initialSettings: { ...host.initialSettings, lastSessionId: daemon.world.activeSessionId },
@@ -233,6 +250,7 @@ export function createMockBridge(opts: MockBridgeOptions = {}): MockBridge {
     restartDaemon: async () => RESTART_NOT_AVAILABLE,
     planDaemonRestart,
     restartDaemonWithHandoff,
+    updates: createMockUpdates({ mode: opts.update, current: '0.1.0-mock', step: updateStep }),
     window: browserWindowControls(),
     getSettings: async () => settings.get(),
     setSettings: async (patch) => settings.set(patch),

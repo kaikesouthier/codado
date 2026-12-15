@@ -35,6 +35,9 @@ pub(crate) type PermissionAnswer = (PermissionDecision, Option<String>);
 pub(crate) struct PendingPermission {
     pub request: PermissionRequest,
     pub reply: Option<oneshot::Sender<PermissionAnswer>>,
+    /// The call as it was judged, to judge it again when another prompt adds a rule; `None` for
+    /// requests no rule can answer (allow-once only).
+    pub judged: Option<permissions::Judged>,
 }
 
 pub(crate) struct SessionState {
@@ -148,12 +151,15 @@ impl SessionShared {
     }
 
     /// Answers a pending permission request. `AllowAlways` stores a session rule and also
-    /// answers other pending requests the new rule covers.
+    /// answers other pending requests the rules now allow, judged by the permission layer's own
+    /// matcher on each waiting call (never by comparing what the prompts would remember: a
+    /// `git log` rule does not answer a waiting `git log --output=...`).
     pub fn resolve_permission(
         &self,
         request_id: &RequestId,
         decision: PermissionDecision,
         note: Option<String>,
+        chosen: Option<String>,
     ) -> Result<Vec<RequestId>, ()> {
         let mut g = self.lock();
         let Some(pos) = g.pending.iter().position(|p| &p.request.id == request_id) else { return Err(()) };
@@ -164,19 +170,20 @@ impl SessionShared {
             request_id: entry.request.id.clone(),
             decision,
         });
+        // A wider grant only when the request offered it; anything else remembers the request's own.
+        let chosen = chosen.filter(|c| entry.request.always_options.iter().any(|o| &o.pattern == c));
         if decision == PermissionDecision::AllowAlways
-            && let Some(pattern) = entry.request.pattern.clone()
+            && let Some(pattern) = chosen.or_else(|| entry.request.pattern.clone())
+            && permissions::rememberable(&entry.request.tool, &pattern)
         {
             let cwd = std::path::PathBuf::from(&g.session.cwd);
             let rule = permissions::rule_for(&entry.request.tool, &pattern, &cwd);
-            g.add_rule(rule.clone());
+            g.add_rule(rule);
+            let rules = g.rules();
             let mut i = 0;
             while i < g.pending.len() {
-                let other = &g.pending[i].request;
-                let covered = other.pattern.as_deref().is_some_and(|p| {
-                    let r = permissions::rule_for(&other.tool, p, &cwd);
-                    r.tool == rule.tool && r.pattern == rule.pattern
-                });
+                let other = &g.pending[i];
+                let covered = other.request.pattern.is_some() && other.judged.as_ref().is_some_and(|j| j.allowed_by(&rules));
                 if covered {
                     let mut o = g.pending.remove(i);
                     resolved.push(o.request.id.clone());
@@ -394,7 +401,8 @@ pub(crate) fn ensure_object(v: &mut Value) -> &mut serde_json::Map<String, Value
 
 /// Replaces module-owned meta while keeping the daemon's reserved keys. The agent keys are the
 /// daemon's alone: a client can neither change them nor add them (an agent's tool profile and its
-/// reports follow from `agent`).
+/// reports follow from `agent`, and a worktree agent's write guard, which its own agents and forks
+/// inherit, from `worktree_guard`).
 pub(crate) fn merge_meta(old: &Value, new: Value) -> Result<Value, String> {
     let mut new = match new {
         Value::Null => Value::Object(serde_json::Map::new()),
@@ -407,7 +415,15 @@ pub(crate) fn merge_meta(old: &Value, new: Value) -> Result<Value, String> {
             map.insert(key.to_owned(), v.clone());
         }
     }
-    for key in [AGENT_META_KEY, META_AGENT_WAKES, FORK_META_KEY, PROMPT_HELPER_META_KEY] {
+    for key in [
+        AGENT_META_KEY,
+        META_AGENT_WAKES,
+        FORK_META_KEY,
+        PROMPT_HELPER_META_KEY,
+        codado_core::mcp::MCP_META_KEY,
+        codado_core::protocol::AGENT_OPTIONS_META_KEY,
+        crate::worktree::GUARD_META_KEY,
+    ] {
         match old.get(key) {
             Some(v) => map.insert(key.to_owned(), v.clone()),
             None => map.remove(key),
@@ -588,10 +604,78 @@ mod tests {
         // A session that is not an agent cannot be made one.
         let forged = merge_meta(&json!({}), json!({"agent": {"kind": "general", "depth": 0}, "agent_wakes": {"used": 0}})).unwrap();
         assert_eq!(forged, json!({}));
+        // A worktree agent's write guard can be neither dropped nor forged.
+        let guard = json!([{"path": "C:/w/agent", "repo": "C:/repo"}]);
+        let kept = merge_meta(&json!({"worktree_guard": guard}), json!({"x": 1})).unwrap();
+        assert_eq!(kept, json!({"worktree_guard": guard, "x": 1}));
+        let forged = merge_meta(&json!({}), json!({"worktree_guard": []})).unwrap();
+        assert_eq!(forged, json!({}));
         let mut meta = json!({});
         set_agent_wakes_used(&mut meta, 4);
         assert_eq!(agent_wakes_used(&meta), 4);
         set_agent_wakes_used(&mut meta, 0);
         assert_eq!(meta, json!({}));
+    }
+
+    #[tokio::test]
+    async fn allow_always_answers_only_the_waiting_calls_the_rules_now_allow() {
+        use codado_core::PermissionMode;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("data")).await.unwrap();
+        let cwd = dir.path().join("work");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let session: Session = serde_json::from_value(json!({
+            "id": "s", "title": "t", "cwd": cwd.to_string_lossy(), "model": "p/m", "effort": "off",
+            "permission_mode": "ask_writes", "status": "awaiting_permission", "created_at": 1, "updated_at": 2, "meta": {}
+        }))
+        .unwrap();
+        let shared = SessionShared::new(session, Vec::new(), EventBus::new(64), store, Duration::from_millis(10));
+        let policy = std::sync::Arc::new(codado_tools::ToolPolicy::default());
+        // A waiting shell call; `pattern` is what its prompt would remember.
+        let wait = |id: &str, command: &str, pattern: &str, workdir: Option<&std::path::Path>| {
+            let (tx, rx) = oneshot::channel();
+            let request = PermissionRequest {
+                id: RequestId::from(id),
+                session_id: SessionId::from("s"),
+                message_id: MessageId::from("m"),
+                call_id: id.to_owned(),
+                tool: "shell".to_owned(),
+                title: command.to_owned(),
+                detail: command.to_owned(),
+                pattern: Some(pattern.to_owned()),
+                created_at: 1,
+                always_options: Vec::new(),
+            };
+            let judged = permissions::Judged {
+                mode: PermissionMode::AskWrites,
+                tool: "shell".to_owned(),
+                kind: codado_tools::ToolKind::Mutating,
+                input: json!({"command": command}),
+                pattern: Some(pattern.to_owned()),
+                cwd: cwd.clone(),
+                targets: Some(workdir.map(|w| vec![w.to_path_buf()]).unwrap_or_default()),
+                network: None,
+                policy: policy.clone(),
+                settings: codado_core::config::PermissionsConfig::default(),
+            };
+            (PendingPermission { request, reply: Some(tx), judged: Some(judged) }, rx)
+        };
+        let (approved, _a) = wait("a", "git log -1", "git log", None);
+        // An older daemon's prompt for this one would have remembered `git log` too.
+        let (output, mut output_rx) = wait("b", "git log -1 --output=.git/config", "git log", None);
+        let (plain, mut plain_rx) = wait("c", "git log --oneline", "git log", None);
+        let (moved, mut moved_rx) = wait("d", "git log -1", "git log", Some(&elsewhere));
+        shared.lock().pending.extend([approved, output, plain, moved]);
+
+        let resolved = shared.resolve_permission(&RequestId::from("a"), PermissionDecision::AllowAlways, None, None).unwrap();
+        assert_eq!(resolved, vec![RequestId::from("a"), RequestId::from("c")]);
+        assert!(matches!(plain_rx.try_recv(), Ok((PermissionDecision::AllowAlways, None))));
+        // The rule does not cover the risky option or the call running outside the folder: they
+        // still wait for the user.
+        assert!(output_rx.try_recv().is_err() && moved_rx.try_recv().is_err());
+        let left: Vec<String> = shared.lock().pending.iter().map(|p| p.request.id.to_string()).collect();
+        assert_eq!(left, ["b", "d"]);
     }
 }

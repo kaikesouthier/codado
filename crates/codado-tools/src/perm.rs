@@ -20,6 +20,7 @@
 //! single quotes (cmd does not know single quotes).
 
 use codado_core::shellrule::{PREFIX_PATTERNS, is_prefix_pattern, word_matches};
+use std::path::{Component, Path, PathBuf};
 
 /// Longest command that is remembered verbatim.
 const MAX_EXACT_CHARS: usize = 240;
@@ -118,17 +119,160 @@ fn is_assignment(word: &str) -> bool {
     }
 }
 
-/// The allow-always pattern for `command`, or `None` when it cannot safely be remembered.
-pub fn shell_pattern(command: &str) -> Option<String> {
-    if let Some(words) = simple_words(command) {
-        for p in PREFIX_PATTERNS {
-            let allowed: Vec<&str> = p.split_whitespace().collect();
-            if words.len() >= allowed.len()
-                && allowed.iter().zip(&words).enumerate().all(|(i, (a, w))| word_matches(i, a, w))
-            {
-                return Some(words[..allowed.len()].join(" "));
-            }
+/// Long options (without `--`) that make a read-only `git` command write a file, run a program
+/// (configuration, external diff and text conversion drivers) or read outside the repository. Git
+/// accepts unambiguous abbreviations of long options, so a prefix of one counts too.
+const GIT_RISKY: &[&str] =
+    &["output", "no-index", "ext-diff", "textconv", "config-env", "exec-path", "upload-pack", "receive-pack", "git-dir", "work-tree"];
+/// Short `git` options that name a configuration, a directory or an output.
+const GIT_RISKY_SHORT: &[&str] = &["-c", "-C", "-o"];
+/// Long `cargo` options that set configuration (which can name programs cargo runs).
+const CARGO_RISKY: &[&str] = &["config"];
+/// npm (and pnpm, yarn) configuration that names a shell, a Node option, another project or another
+/// configuration file. npm accepts abbreviations too.
+const NPM_RISKY: &[&str] = &["script-shell", "shell", "prefix", "userconfig", "globalconfig", "node-options", "call"];
+
+/// Whether `words` (a simple command a prefix rule matched) use an option or an argument that the
+/// read-only prefix was not approved for: an option of the command's family that writes, runs or
+/// configures something ([`GIT_RISKY`]...), or a path outside the session folder (absolute, `..`,
+/// `~`, a variable, a network path, a PowerShell drive such as `Env:`). `scope` is the directory
+/// the command runs in and the session folder; without it every absolute or climbing path counts.
+fn risky_arguments(words: &[String], skip: usize, scope: Option<(&Path, &Path)>) -> bool {
+    let family = words[0].to_ascii_lowercase();
+    let lists_files = matches!(family.as_str(), "ls" | "dir" | "get-childitem");
+    words.iter().skip(skip).any(|w| {
+        risky_option(&family, w)
+            || (lists_files && is_provider_drive(w))
+            || path_candidates(w).into_iter().any(|p| outside_scope(p, scope))
+    })
+}
+
+/// A long option's name (`--name` or `--name=value`), `None` for anything else (and for `--`).
+fn long_name(word: &str) -> Option<&str> {
+    let rest = word.strip_prefix("--")?;
+    let name = rest.split_once('=').map_or(rest, |(n, _)| n);
+    (!name.is_empty()).then_some(name)
+}
+
+fn risky_option(family: &str, word: &str) -> bool {
+    // `name` is one of `risky` or an abbreviation of one (but not an option of its own).
+    let abbreviates = |name: &str, risky: &[&str], own: &[&str]| !own.contains(&name) && risky.iter().any(|r| r.starts_with(name));
+    match family {
+        "git" => {
+            GIT_RISKY_SHORT.iter().any(|s| word.starts_with(s))
+                || long_name(word).is_some_and(|n| abbreviates(n, GIT_RISKY, &["text"]))
         }
+        "cargo" => {
+            // `-Z` (unstable flags), also inside a group of short options (`-vZ...`).
+            (word.starts_with('-') && !word.starts_with("--") && word.contains('Z'))
+                || long_name(word).is_some_and(|n| CARGO_RISKY.contains(&n))
+        }
+        "npm" | "pnpm" | "yarn" => {
+            word.starts_with("-C")
+                || word.starts_with("-c")
+                || word
+                    .strip_prefix('-')
+                    .map(|w| w.trim_start_matches('-'))
+                    .map(|w| w.split_once('=').map_or(w, |(n, _)| n))
+                    .is_some_and(|n| n.len() >= 2 && abbreviates(n, NPM_RISKY, &[]))
+        }
+        _ => false,
+    }
+}
+
+/// A PowerShell drive other than a disk (`Env:`, `HKLM:`, `Cert:`, `Variable:`...), alone or in a
+/// path or after a parameter (`-Path:Env:`).
+fn is_provider_drive(word: &str) -> bool {
+    let w = word.strip_prefix('-').and_then(|w| w.split_once(':').map(|(_, v)| v)).unwrap_or(word);
+    w.split_once(':').is_some_and(|(drive, _)| drive.len() > 1 && drive.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+}
+
+/// The parts of a word that may be read as a path: the word, the value of `--name=value`, of
+/// `-Name:value` (PowerShell) and of `-Xvalue`.
+fn path_candidates(word: &str) -> Vec<&str> {
+    let mut out = vec![word];
+    if word.starts_with("--") {
+        if let Some((_, v)) = word.split_once('=') {
+            out.push(v);
+        }
+    } else if let Some(rest) = word.strip_prefix('-') {
+        if let Some((_, v)) = rest.split_once(':') {
+            out.push(v);
+        }
+        if let Some((i, _)) = rest.char_indices().nth(1) {
+            out.push(&rest[i..]);
+        }
+    }
+    out
+}
+
+/// Whether `arg`, read as a path, may name something outside the session folder: a network path
+/// (`//host/share`), the home directory (`~`), a variable (`$HOME`), or a path that resolves outside
+/// it. Purely lexical: nothing is looked up.
+fn outside_scope(arg: &str, scope: Option<(&Path, &Path)>) -> bool {
+    if arg.starts_with("//") || arg.starts_with("\\\\") || arg.starts_with('~') || arg.contains('$') {
+        return true;
+    }
+    let path = Path::new(arg);
+    match scope {
+        Some((dir, folder)) => {
+            let full = lexical(&dir.join(path));
+            ![folder.to_path_buf(), crate::real_path(folder)].iter().any(|f| {
+                let (p, f) = (crate::comparable(&full), crate::comparable(f));
+                p.len() >= f.len() && p[..f.len()] == f[..]
+            })
+        }
+        None => {
+            let mut depth = 0i32;
+            for c in path.components() {
+                match c {
+                    Component::Prefix(_) | Component::RootDir => return true,
+                    Component::ParentDir => depth -= 1,
+                    Component::Normal(_) => depth += 1,
+                    Component::CurDir => {}
+                }
+                if depth < 0 {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+/// `p` with `.` and `..` resolved without touching the file system.
+fn lexical(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// The prefix of `PREFIX_PATTERNS` that `words` start with, as its number of words.
+fn prefix_len(words: &[String]) -> Option<usize> {
+    PREFIX_PATTERNS.iter().find_map(|p| {
+        let allowed: Vec<&str> = p.split_whitespace().collect();
+        (words.len() >= allowed.len() && allowed.iter().zip(words).enumerate().all(|(i, (a, w))| word_matches(i, a, w)))
+            .then_some(allowed.len())
+    })
+}
+
+/// The allow-always pattern for `command`, or `None` when it cannot safely be remembered. A
+/// read-only command with a risky option or a path outside the folder (see [`risky_arguments`]) is
+/// remembered exactly, never as its prefix.
+pub fn shell_pattern(command: &str) -> Option<String> {
+    if let Some(words) = simple_words(command)
+        && let Some(n) = prefix_len(&words)
+        && !risky_arguments(&words, n, None)
+    {
+        return Some(words[..n].join(" "));
     }
     exact_pattern(command)
 }
@@ -146,15 +290,31 @@ fn exact_pattern(command: &str) -> Option<String> {
     Some(cmd.to_owned())
 }
 
-/// Whether `command` is covered by `pattern` (as produced by [`shell_pattern`]).
+/// Whether `command` is covered by `pattern` (as produced by [`shell_pattern`]), wherever it runs:
+/// a prefix pattern covers no absolute or climbing path argument (see [`shell_rule_covers`]).
 pub fn shell_pattern_matches(pattern: &str, command: &str) -> bool {
+    matches_in(pattern, command, None)
+}
+
+/// Whether `command`, run in `dir` in a session whose folder is `folder`, is covered by `pattern`.
+/// A prefix pattern covers a simple invocation of its words, except one with a risky option of the
+/// command's family (`git log --output=...`, `cargo test --config ...`, `npm test --script-shell
+/// ...`) or an argument that may name something outside `folder` (see [`risky_arguments`]): that
+/// one asks. An exact pattern covers the same text only.
+pub fn shell_rule_covers(pattern: &str, command: &str, dir: &Path, folder: &Path) -> bool {
+    matches_in(pattern, command, Some((dir, folder)))
+}
+
+fn matches_in(pattern: &str, command: &str, scope: Option<(&Path, &Path)>) -> bool {
     if pattern.trim().is_empty() || pattern.contains(GLOB_CHARS) {
         return false;
     }
     if is_prefix_pattern(pattern) {
         let Some(words) = simple_words(command) else { return false };
         let pat: Vec<&str> = pattern.split_whitespace().collect();
-        pat.len() <= words.len() && pat.iter().zip(&words).enumerate().all(|(i, (p, w))| word_matches(i, p, w))
+        pat.len() <= words.len()
+            && pat.iter().zip(&words).enumerate().all(|(i, (p, w))| word_matches(i, p, w))
+            && !risky_arguments(&words, pat.len(), scope)
     } else {
         pattern.trim() == command.trim()
     }
@@ -290,6 +450,96 @@ mod tests {
         assert_eq!(shell_pattern("sudo apt install x").as_deref(), Some("sudo apt install x"));
         assert!(!is_prefix_pattern("sudo apt"));
         assert!(!shell_pattern_matches("sudo apt install x", "sudo apt install x y"));
+    }
+
+    #[test]
+    fn a_prefix_rule_does_not_cover_risky_options_or_paths_outside_the_folder() {
+        for (pattern, cmd) in [
+            // git writes a file, reads outside the repository or runs a configured program.
+            ("git log", "git log -1 \"--format=tformat:[core] fsmonitor = calc.exe\" --output=.git/config"),
+            ("git log", "git log --output .git/config"),
+            ("git log", "git log --out=.git/config"),
+            ("git diff", "git diff --no-index /dev/null ~/.ssh/id_ed25519"),
+            ("git diff", "git diff --no-index a b"),
+            ("git diff", "git diff --ext-diff"),
+            ("git show", "git show --textconv HEAD:x"),
+            ("git log", "git log -c core.pager=x"),
+            ("git status", "git status --git-dir=other"),
+            ("git status", "git status --work-tree=x"),
+            ("git log", "git log --exec-path=x"),
+            ("git log", "git log --config-env=a=B"),
+            ("git log", "git log --upload-pack=x"),
+            // cargo configuration and unstable flags.
+            ("cargo test", "cargo test --config \"build.rustc-wrapper='calc.exe'\""),
+            ("cargo build", "cargo build --config=x"),
+            ("cargo check", "cargo check -Zunstable-options"),
+            ("cargo check", "cargo check -Z build-std"),
+            ("cargo test", "cargo test --manifest-path ../other/Cargo.toml"),
+            ("cargo build", "cargo build --target-dir=/tmp/out"),
+            // npm configuration that names a shell, a project or a configuration file.
+            ("npm test", "npm test --script-shell=calc.exe"),
+            ("npm test", "npm test --script-sh calc.exe"),
+            ("npm test", "npm test --prefix ../other"),
+            ("npm test", "npm test -C sub"),
+            ("npm test", "npm test --userconfig x"),
+            ("npm test", "npm test --node-options=--require=./x.js"),
+            // Paths outside the folder: network, absolute, climbing, home, variables, drives.
+            ("ls", "ls //attacker/share"),
+            ("ls", "ls /etc"),
+            ("ls", "ls .."),
+            ("ls", "ls src/../.."),
+            ("ls", "ls ~/.ssh"),
+            ("ls", "ls $HOME"),
+            ("ls", "ls Env:"),
+            ("dir", "dir HKLM:/SOFTWARE"),
+            ("wc", "wc -l /etc/passwd"),
+            ("echo", "echo $OPENAI_API_KEY"),
+        ] {
+            assert!(!shell_pattern_matches(pattern, cmd), "`{pattern}` must not approve {cmd:?}");
+            // Remembering such a command remembers exactly it, never its prefix.
+            assert_ne!(shell_pattern(cmd).as_deref(), Some(pattern), "{cmd:?}");
+        }
+        if cfg!(windows) {
+            for cmd in ["ls C:/Users", "ls -Path:C:/Users", "dir /Windows"] {
+                assert!(!shell_pattern_matches(if cmd.starts_with("dir") { "dir" } else { "ls" }, cmd), "{cmd:?}");
+            }
+        }
+        // The ordinary read-only uses stay covered.
+        for (pattern, cmd) in [
+            ("git log", "git log --oneline -n 5 main..feature"),
+            ("git log", "git log -p --follow -- src/lib.rs"),
+            ("git diff", "git diff --stat --no-ext-diff --text HEAD~3"),
+            ("git show", "git show HEAD:src/lib.rs"),
+            ("git status", "git status --short"),
+            ("cargo test", "cargo test -p codado-tools --target x86_64-pc-windows-msvc -- --nocapture"),
+            ("cargo test", "cargo test perm::tests"),
+            ("cargo clippy", "cargo clippy --all-targets -- -D warnings"),
+            ("npm test", "npm test -- --coverage"),
+            ("ls", "ls -la src"),
+            ("ls", "ls src/../docs"),
+            ("echo", "echo hello world"),
+        ] {
+            assert!(shell_pattern_matches(pattern, cmd), "`{pattern}` should approve {cmd:?}");
+            assert_eq!(shell_pattern(cmd).as_deref(), Some(pattern), "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn inside_the_session_folder_absolute_paths_are_covered() {
+        let folder = std::env::temp_dir().join("codado-perm-folder");
+        let sub = folder.join("src");
+        let inside = format!("ls {}", folder.join("docs").to_string_lossy().replace('\\', "/"));
+        assert!(shell_rule_covers("ls", &inside, &folder, &folder), "{inside}");
+        // Without a folder to compare with, an absolute path is never covered.
+        assert!(!shell_pattern_matches("ls", &inside));
+        // Relative paths are read from where the command runs.
+        assert!(shell_rule_covers("ls", "ls ..", &sub, &folder));
+        assert!(!shell_rule_covers("ls", "ls ../..", &sub, &folder));
+        assert!(!shell_rule_covers("ls", "ls //attacker/share", &folder, &folder));
+        let outside = format!("ls {}", std::env::temp_dir().join("elsewhere").to_string_lossy().replace('\\', "/"));
+        assert!(!shell_rule_covers("ls", &outside, &folder, &folder), "{outside}");
+        // Exact rules stay exact wherever they run.
+        assert!(shell_rule_covers("git log --output=x", "git log --output=x", &folder, &folder));
     }
 
     #[test]

@@ -5,6 +5,249 @@ and versions follow [Semantic Versioning](https://semver.org/) (see [docs/VERSIO
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-15
+
+### Added
+
+- **A web browser the agent operates (opt-in).** A new `browser` tool drives a real Chrome, Edge,
+  Brave or Chromium (or Chrome for Testing, downloaded from Settings): open pages, read them as an
+  element tree with refs or as text, click, type, fill forms, tabs, dialogs, downloads and
+  screenshots, several actions per call. Sign-ins stay in codado's own browser profile. The agent
+  never types a password it knows: it fills logins you saved for a site, makes and saves a strong
+  one when it signs up for you (you see it in Settings, it never does), or hands you the window.
+  Captchas are tried for free first; then you solve them in the window, or a paid service does
+  (2Captcha or CapMonster Cloud, with your key, a price shown and a daily cap, off by default).
+  Cloudflare's "Just a moment" page is yours to pass: no paid service is ever sent it.
+  For web development it reads the page's console, uncaught errors and network requests (headers
+  that carry credentials are never shown), runs JavaScript on local development pages only (never
+  on a public site), and shows the page as a phone or tablet, with touch and dark mode.
+  Turn it on in Settings › Browser. In the ask modes it asks once per site, and every time before
+  paying, typing a password or uploading a file; it never runs read-only.
+- **The browser in the app.** In the desktop app the browser shows in a pane beside the session,
+  live: watch the agent browse, click and type in the page yourself, answer its dialogs, and
+  finish a login or a check the agent hands you right there (even with the browser headless).
+  **Pop out** shows it as its own window, **Dock back** returns it. Browser windows open on the
+  monitor codado is on: the app's, or in the terminal on Windows, the terminal's. Settings ›
+  Browser can keep the browser in its own window instead.
+- **Take over a hand-off.** A check like Cloudflare's no longer goes round "Verifying you are
+  human" when you solve it yourself: press **Take over** in the page (or pop the window out) and
+  codado stops watching the page until you press Done. The `desktop` tool leaves codado's browser
+  windows alone.
+
+- **Safety limits: hard limits that hold in every permission mode, Auto included.** Before every
+  tool call codado reads what it would do and stops the steps a prompt-injected or confused model
+  could use against your machine or accounts: running code from the network (`curl … | sh`,
+  `iex (iwr …)`, a file an earlier command downloaded, remote shells), installing software outside
+  the project, persistence (startup entries, scheduled tasks, services, shell profiles, git hooks),
+  weakening security (firewall, antivirus, sudo, certificates), credentials and exfiltration (keys,
+  tokens, browser data, secrets in URLs, files sent to other hosts) and hidden commands (encoded or
+  assembled). By default each asks, once, in the ask modes and is refused in Auto, so an unattended
+  session never stalls on it; a new dependency runs with a note so you can catch a typosquatted
+  name. After a turn reads a web page, search results, a download, git history, a background
+  job's output, an agent's report or another tool's output, the limits are stricter for the rest
+  of it, and agents it starts begin that way. Agents inherit them. Commands are read with parsers
+  for bash, PowerShell and cmd, and obfuscation pushes a call toward ask or refuse. Measured on a
+  corpus of 992 commands (359 harmless, 633 hazardous, with encodings, wildcards and look-alikes):
+  no false positive and no miss. `cargo build`, `npm ci`, `pip install -r` in a venv and the like keep flowing.
+- **Settings › Safety.** What each limit does (Off, Note, Ask, Refuse), whether Auto waits for you
+  instead of refusing, the stricter-after-outside-content switch, and narrow exceptions (one
+  command, or one host). Only you change them: the agent cannot, in any mode. A call a limit
+  stopped shows a card in the transcript with "Allow this command" or "Allow <host>", and the app
+  notifies you of a refusal even when the session is not open (new `safety_hit` event).
+- **Deploying to your own servers is not stopped.** `scp`, `sftp`, `pscp` and `rsync` over SSH may
+  copy project files, without a stop, to a host you already use: one in `~/.ssh/known_hosts`
+  (hashed entries included) or `~/.ssh/config`, as they were when the daemon started. Secrets
+  (`.env`, keys, credential files), files outside the project, other hosts and SSH options that
+  change where it connects still stop, and the card says why ("a host not in your SSH
+  known_hosts or config"). Writing `~/.ssh/known_hosts` or `~/.ssh/config` is itself stopped, so
+  the agent cannot make a host one of yours; `StrictHostKeyChecking=no` now counts for `scp`,
+  `sftp` and rsync too.
+
+- **MCP servers.** codado is now a client of the Model Context Protocol: plug in any MCP server and
+  the model uses its tools (`mcp__<server>__<tool>`) next to the built-in ones. Servers run as a
+  command (stdio) or at an address (Streamable HTTP, or the older SSE), and remote ones that need it
+  sign in with OAuth from the browser. Add them under `[mcp.servers.<name>]` in `config.toml` or in
+  the new **Settings › MCP** (state, tools, the server's log, restart, sign in); `/mcp` lists them in
+  the terminal. Text, images (attached like `read`'s) and resource links come back to the model,
+  capped like every tool's output; a server that changes its tools is picked up on the next step.
+  With many tools, the model searches for the ones it needs (`mcp_search`) instead of carrying
+  every schema in every request (`[mcp] tool_search`).
+  - **Permissions.** The ask modes ask per tool, with "always" for that tool or the whole server;
+    `Auto` runs them; read-only mode refuses them, except tools you mark read-only (those of a
+    remote server follow `[permissions] network`). A server's own "read-only" hint is shown but
+    never trusted. `explore` agents get only the tools you marked.
+  - **Project servers never start on their own.** A repository's `.mcp.json` servers wait until
+    you approve each one (Settings › MCP, the banner in its sessions, or `/mcp trust`, which asks
+    for `y`), after seeing exactly what would run, every argument and every variable it reads; a
+    changed entry asks again and stops the old one, an entry with both a command and an address or
+    a working directory outside the project never runs, and they cannot read codado's keys.
+  - **Secrets stay hidden.** Environment values and headers marked secret go to the daemon's `.env`,
+    are never shown back in full, are kept out of child processes, and are masked in tool output,
+    as are a server's OAuth tokens and the query of its address.
+  - **Servers are shared and looked after.** One process per server for every session, started
+    when first needed, in its own process group; restarted after a crash with backoff; a call
+    times out (`tool_timeout_secs`) and Stop cancels it on the server too; servers close with the
+    daemon and start again after `codado upgrade`.
+
+- **Errors after every edit, from language servers.** After `edit` or `write` changes a source file,
+  the tool result now reports the errors a language server finds in it, and in the other files the
+  change broke, with line numbers, so the model fixes them in its next step without a build.
+  rust-analyzer, typescript-language-server, pyright (or basedpyright), gopls and clangd are used
+  when they are on PATH; codado never downloads one. The wait is short and adaptive, and the result
+  says plainly when a server is still loading. A language server runs the project's own code (build
+  scripts, proc macros, the project's TypeScript), so servers start only in Auto or in a folder you
+  trusted: an edit elsewhere offers "Trust folder" on its card, and Settings › Session defaults ›
+  Language servers holds the switch, warnings and the trusted folders. Servers stop when idle
+  (`[lsp] idle_minutes`), at most `[lsp] max_servers` run at once, and the desktop's edit card shows
+  the errors under the diff. See [docs/LSP_PLAN.md](docs/LSP_PLAN.md).
+
+- **Agents in their own git worktrees.** `task { worktree: true }` (or "Agents in git worktrees" in
+  a session's "⋯" menu, `/worktrees on` in the TUI) starts a `general` agent in its own checkout on
+  a new branch cut from your `HEAD`, so agents changing code in parallel no longer step on each
+  other or on you. Your uncommitted changes are not in it unless you ask (`carry_changes: true`);
+  the tool result and the app say so. Folders that are not git checkouts, repositories without
+  commits and repositories with submodules are refused with the reason. The agent's report gives
+  its branch and what it changed. Then Merge, Keep or Discard: the lead with the new `agent_merge`
+  tool, you from the bar under the agent's banner (with a diff view) or `/worktree` in the TUI. A
+  conflict is reported with its files and changes nothing. Deleting an agent removes its worktree
+  and keeps its branch if it holds work nobody merged; worktrees survive daemon restarts. Starting
+  a worktree agent and merging ask in the ask modes.
+- **Agent groups: manager mode, a shared board, a live graph.** "Manager mode" (the "⋯" menu,
+  `/manager on`) makes a session orchestrate its agents and interrupt you rarely. Agents in a group
+  share a board (`agent_board`) for findings and decisions. "Group" in the agents strip shows the
+  group as a live graph: who started whom, who talks to whom, each member's cost and the group's
+  total, the latest activity and the board.
+
+- **Rewind the agent's file edits.** Every change `write` and `edit` make now keeps the file's
+  earlier content, so the files can go back to how they were before any of your messages. A
+  message's menu in the desktop app has **Rewind files to here** (the conversation stays) and
+  **Rewind conversation and files**; the terminal UI has `/rewind files` (a preview), `/rewind
+  files!` and `/rewind undo`. The preview lists every file the session and its agents changed from
+  that message on, with a diff each. A file changed since the agent's last edit (by you, an editor,
+  a formatter, a command) is kept unless you choose to overwrite it, file by file. A rewind can be
+  undone, and the model is told which files went back and must read them again before editing.
+  Changes made by shell commands are not covered: the preview lists those commands. Limits in
+  `[checkpoints]` of config.toml: 8 MB per file, 256 MB per session, 30 days
+  ([docs/CHECKPOINTS_PLAN.md](docs/CHECKPOINTS_PLAN.md)).
+
+- **In-app updates.** The desktop app checks GitHub for a newer release at start-up and every six
+  hours (Settings › Daemon & about › Updates has "Check now" and a switch to turn the checks off).
+  A newer version shows in the status bar and in Settings; nothing is installed until you click.
+  Releases are signed by the maintainer on their own computer, and the app installs only a release
+  whose `SHA256SUMS.txt` carries that signature, checked against a key built into the app: someone
+  who got hold of the GitHub account or the release workflow still cannot ship you an update. The
+  click downloads the file for this computer, checks it against the signed sums (again from disk
+  right before it runs), and installs it: on Windows the installer runs silently and codado
+  restarts; an AppImage is replaced in place; a `.deb` is downloaded and checked, with a command
+  that checks it once more as root before `apt` installs it. An install for all users (Program
+  Files) is updated from the release page instead, until installers are code-signed. The new
+  version hands the running daemon over, so sessions keep running, and says what happened. See
+  [docs/UPDATES_PLAN.md](docs/UPDATES_PLAN.md).
+- **`codado update --check`** says whether a newer codado is released (`--json` for scripts).
+- **Linux downloads on every release.** Releases carry the Linux AppImage and `.deb` next to the
+  Windows installer, all built from the tagged commit by a release workflow and listed in
+  `SHA256SUMS.txt`.
+- **See when the desktop tool may act.** From a reply's first screen action until the reply
+  ends, a frame around the app and a pill at the top of the screen stay on: dimmed ("codado may
+  act on Notepad") while the model thinks, bright while it acts. Ctrl+Alt+Esc stops the reply at
+  any point, also between actions, and the model cannot touch the screen again until you write.
+  Settings › Desktop control can show them only while an action runs instead.
+- **Settings › Desktop control**, a tab of its own: the switch, the signal, whether the whole
+  screen may be used, the apps it may act on (a terminal you trust) or must never touch, and its
+  recent activity: which app each call acted on, when, and how it ended.
+
+### Changed
+
+- **Desktop screenshots show only what is needed.** They cover the app the model works in, and
+  after an action only the part that changed is sent (with where it sits in the last full image),
+  as long as that full image is still in the model's context. Whole-screen use can be turned off.
+- **codado itself is off limits to the agent.** Writing codado's settings or data, and reading its
+  client token (`daemon.json`), are refused in every mode (reading the token used to ask); shell
+  commands that reach codado (by name, through a wildcard such as `~/.local/share/c?dado`, or by
+  looking the program up) ask in the ask modes and are refused in Auto, unless Settings › Safety ›
+  "Wait for me in Auto" is on (they used to ask even in Auto). codado's folders are also recognized by
+  their literal path, so they stay protected where Windows redirects `%APPDATA%` (MSIX).
+- **Edits to config.toml apply without a restart.** A hand edit is picked up within a second (the
+  webfetch settings at the next start; a new shell runs the next command, and the shell tool's
+  description names it from the next start); one that does not parse keeps the settings codado has
+  and is shown in Settings. A file caught in the middle of a save is not applied (an emptied file
+  only once it stays empty for a few seconds). Changes made in the app are made on the file as it
+  is in effect, so they no longer drop exceptions, trusted folders or other entries added by hand,
+  and never write over an edit that has not been applied yet (the app tries again).
+- **Unknown keys in config.toml are listed** in Settings and the log, with "did you mean" when one
+  is close, instead of being ignored without a word (also `enabled = false` and other keys whose
+  value is false or empty).
+- **Testing a provider no longer holds up other settings changes**; a change made meanwhile is
+  checked again before the provider is saved.
+- **Turning a desktop or browser call down says where to turn it on** (Settings › Desktop control,
+  Settings › Browser) instead of "unknown tool", and a tool call that failed, was denied or stopped
+  no longer reads as done in the app.
+- **A linked config.toml stays a link:** codado writes the file it points at. A linked `.env` is
+  replaced by a file of codado's own when a key is saved: keys never go where a link points.
+- **codado warns when it runs inside a packaged Windows app** (a terminal installed from the Store
+  or as MSIX), which has its own copy of AppData and so another config.toml and other sessions: at
+  start, in the status commands, and in Settings › Daemon.
+
+### Security
+
+- **`explore` agents get only the MCP tools marked read-only also with the browser on** (they got
+  every MCP tool when the browser was turned on).
+- **An MCP call whose arguments name codado's data or settings is guarded like a shell command
+  that does:** it asks allow-once in the ask modes (a tool marked read-only too, in read-only mode)
+  and is refused in Auto (unless "Wait for me in Auto" is on). Paths are read the way the server
+  would use them (`..`, a trailing dot, 8.3 short names, links, `%APPDATA%`, `$HOME`, `~`,
+  percent-encoded `file:` URLs) and command lines through the shell's own safety checks; prose and
+  file contents that only mention codado's folders (writing codado's docs, say) pass.
+- **Safety settings made less strict outside Settings are shown.** They still apply, but codado
+  compares them with the settings you last acknowledged (made in the app, or seen and dismissed): a
+  looser mode or limit, a new exception, desktop or browser control turned on, another shell, a new
+  trusted folder, another address or headers for a provider, a new or changed MCP server or language
+  server (its command, environment, folder, address or headers) and the like are logged and shown in
+  one notice in Settings and over the session until you dismiss it, also after a restart.
+- **"Allow this command" on a safety card allows exactly that command.** One that ended in ` *`
+  (a glob) used to become an exception for every command it starts; it is now an `exact_command`
+  exception, which an older codado refuses instead of reading as a prefix (with such a daemon the
+  card offers no exception for a command with a wildcard). Exceptions written by hand work as
+  before.
+- **A remembered read-only command no longer covers risky options.** "Allow always" for `git log`,
+  `ls`, `cargo test`... does not cover options that write, run programs or change configuration
+  (`--output`, `-c`, `--config`, `--script-shell`...) or paths outside the session folder: those
+  ask. Approving one call answers only the waiting calls the new rule really covers.
+- **"Allow always" for a file covers that file only.** A path with `*` or `?` is offered once, and
+  wildcard path rules stored by earlier versions are dropped (with a log line) when a session loads.
+- **The desktop tool cannot reach codado's prompts.** The window in front is checked before every
+  chord and every chunk of typed text; Alt+F4, Alt+Tab, Win+… and other system shortcuts are
+  refused in every mode; the app ignores its approval keys while a desktop call runs.
+- **More is off limits to the desktop tool:** the Run dialog and Task Manager (like terminals), a
+  drag that ends on another app, and the TUI's terminal (titled `codado` while it runs).
+  Whole-screen screenshots grey out the windows it does not operate.
+- **Desktop approval prompts show the whole typed text** (up to 400 characters), every Enter as ⏎.
+- **The shell approval card always names the real folder** (the prompt's last line), so a command
+  cannot fake one.
+- **webfetch asks every time for a URL whose path could carry data out:** a segment over 64
+  characters, a long hex or base64-looking one, or a path over 200 characters.
+- **More credential files are secrets** (asked before reading outside Auto): `.credentials.json`,
+  `.my.cnf`, `.yarnrc.yml`, `rclone.conf`, Copilot, Gradle, Maven, Hugging Face and Fly tokens, and
+  token or credential files in a dot-folder of your home.
+- **More files always ask before a write, accept-edits included:** `.hg`, `.claude/settings*.json`,
+  `.yarnrc`, `Directory.Build.*`, `conftest.py`, `.pre-commit-config.yaml`.
+- **Shell commands no longer inherit bare credential variables** (`TOKEN`, `API_KEY`, `PASSWORD`,
+  `SECRET`...), not only `*_TOKEN`-style names.
+- **`codado run --auto` no longer approves what the ask modes ask every time** (protected files and
+  other calls never remembered): those are denied, with a line saying so.
+- **A link to a network share is seen without following it** (Windows): paths through it count as
+  network paths and approval previews never read through it, so no prompt signs in to another machine.
+- **A `.env` in codado's config folder that others can read is made owner-only (0600)** at start,
+  with a warning in the log (Linux, macOS).
+- **A bad transcript item no longer takes the window down.** A code block, tool or file named like
+  `constructor` or `__proto__` crashed the app (and a reload reopened the same session); each
+  transcript row and approval card now fails on its own, and a broken approval card can still be
+  denied.
+- **Image links name their site.** A remote image in an answer shows the host it opens next to its
+  alt text, and link tooltips always show the real address, not just the model's title.
+- **codado no longer opens `.csv` and `.tsv` files** in their default app (usually a spreadsheet,
+  which runs formulas in cells); Reveal still shows them.
+
 ## [0.5.1] - 2026-12-14
 
 ### Fixed

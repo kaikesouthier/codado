@@ -10,7 +10,7 @@
  */
 import { z } from 'zod';
 import type * as T from './types';
-import { AGENT_META_KEY, FORK_META_KEY } from './types';
+import { AGENT_META_KEY, FILE_REWINDS_META_KEY, FORK_META_KEY } from './types';
 
 // ---------------------------------------------------------------------------------------------
 // helpers
@@ -214,6 +214,7 @@ export const PermissionRequestSchema: z.ZodType<T.PermissionRequest> = z.object(
   detail: str(),
   pattern: nullableStr(),
   created_at: num(),
+  always_options: arr(z.object({ pattern: z.string(), label: str() })).catch(() => []),
 });
 
 export const PricingSchema: z.ZodType<T.Pricing> = z.object({
@@ -306,7 +307,88 @@ export const SearchConfigSchema: z.ZodType<T.SearchConfig> = z.object({
   searxng_url: str(),
 });
 export const GitConfigSchema: z.ZodType<T.GitConfig> = z.object({ trusted_dirs: arr(z.string()) });
-export const DesktopConfigSchema: z.ZodType<T.DesktopConfig> = z.object({ enabled: bool(false), deny_apps: arr(z.string()), allow_apps: arr(z.string()) });
+export const DesktopConfigSchema: z.ZodType<T.DesktopConfig> = z.object({
+  enabled: bool(false),
+  deny_apps: arr(z.string()),
+  allow_apps: arr(z.string()),
+  signal: z.enum(['turn', 'call']).catch('turn').default('turn'),
+  whole_screen: bool(true),
+});
+export const BrowserConfigSchema: z.ZodType<T.BrowserConfig> = z.object({
+  enabled: bool(false),
+  headless: bool(false),
+  path: str(),
+  idle_minutes: z.number().default(10),
+  solver: str(),
+  daily_cap_usd: z.number().default(1),
+});
+export const safetyCategory = z.enum(['download_run', 'install', 'new_dependency', 'persistence', 'weakening', 'credentials', 'hidden', 'codado']);
+const safetyAction = (d: T.SafetyAction) => z.enum(['off', 'note', 'ask', 'refuse']).default(d).catch(d);
+// `passthrough`: a key of a newer daemon survives a list this app writes back (dropped, it could
+// leave a wider exception than the one the user made; kept, the daemon judges it).
+export const SafetyAllowSchema: z.ZodType<T.SafetyAllow> = z
+  .object({
+    category: safetyCategory,
+    command: z.string().nullish(),
+    exact_command: z.string().nullish(),
+    host: z.string().nullish(),
+  })
+  .passthrough();
+export const SafetyConfigSchema: z.ZodType<T.SafetyConfig> = z.object({
+  download_run: safetyAction('ask'),
+  install: safetyAction('ask'),
+  new_dependency: safetyAction('note'),
+  persistence: safetyAction('ask'),
+  weakening: safetyAction('ask'),
+  credentials: safetyAction('ask'),
+  hidden: safetyAction('ask'),
+  auto_waits: bool(false),
+  tighten_after_untrusted: bool(true),
+  // An exception this client cannot read is dropped from the view, never from config.toml.
+  allow: arr(z.unknown()).transform((xs) => xs.flatMap((x) => {
+    const r = SafetyAllowSchema.safeParse(x);
+    return r.success ? [r.data] : [];
+  })),
+});
+export const SafetyHitSchema: z.ZodType<T.SafetyHit> = z.object({
+  category: safetyCategory,
+  rule: str(),
+  summary: str(),
+  command: z.string().nullish(),
+  host: z.string().nullish(),
+  path: z.string().nullish(),
+  fixed: z.enum(['refuse', 'ask_always']).nullish().catch(null),
+});
+export const SafetyReportSchema: z.ZodType<T.SafetyReport> = z.object({
+  outcome: z.enum(['refused', 'asked', 'noted']),
+  hits: arr(SafetyHitSchema),
+  tightened: bool(false),
+});
+export const LspConfigSchema: z.ZodType<T.LspConfig> = z.object({
+  enabled: bool(true),
+  trusted_dirs: arr(z.string()),
+  warnings: bool(),
+  wait_ms: z.number().default(2500),
+  idle_minutes: z.number().default(10),
+  max_servers: z.number().default(4),
+  servers: z
+    .record(z.string(), z.object({ enabled: bool(true), command: arr(z.string()), env: z.record(z.string(), z.string()).default(() => ({})) }))
+    .default(() => ({})),
+});
+export const CheckpointsConfigSchema: z.ZodType<T.CheckpointsConfig> = z.object({
+  enabled: bool(true),
+  max_file_mb: z.number().default(8),
+  session_budget_mb: z.number().default(256),
+  keep_days: z.number().default(30),
+});
+
+export const ConfigNoticeSchema: z.ZodType<T.ConfigNotice> = z.object({
+  id: z.string(),
+  kind: z.enum(['loosened', 'unknown_keys', 'invalid', 'unknown']).catch('unknown'),
+  title: str(),
+  items: arr(z.string()),
+  at: num(),
+});
 
 export const ConfigViewSchema: z.ZodType<T.ConfigView> = z.object({
   default_model: z.string().default('deepseek/deepseek-flash'),
@@ -322,6 +404,16 @@ export const ConfigViewSchema: z.ZodType<T.ConfigView> = z.object({
   search: SearchConfigSchema.default(() => SearchConfigSchema.parse({})),
   git: GitConfigSchema.default(() => GitConfigSchema.parse({})),
   desktop: DesktopConfigSchema.default(() => DesktopConfigSchema.parse({})),
+  browser: BrowserConfigSchema.default(() => BrowserConfigSchema.parse({})),
+  safety: SafetyConfigSchema.default(() => SafetyConfigSchema.parse({})),
+  lsp: LspConfigSchema.default(() => LspConfigSchema.parse({})),
+  checkpoints: CheckpointsConfigSchema.default(() => CheckpointsConfigSchema.parse({})),
+  revision: z.number().optional().catch(undefined),
+  // A notice this client cannot read is dropped from the view.
+  notices: arr(z.unknown()).transform((xs) => xs.flatMap((x) => {
+    const r = ConfigNoticeSchema.safeParse(x);
+    return r.success ? [r.data] : [];
+  })),
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -359,6 +451,103 @@ export const SearchEngineStatusSchema: z.ZodType<T.SearchEngineStatus> = z.objec
   price_per_1000: num(),
   note: str(),
 });
+// ---- MCP servers
+
+const mcpTransport = z.enum(['stdio', 'http', 'sse', 'unknown']).default('stdio').catch('unknown');
+const mcpScope = z.enum(['user', 'project', 'unknown']).default('user').catch('unknown');
+const mcpState = z
+  .enum(['stopped', 'starting', 'ready', 'failed', 'disabled', 'pending', 'denied', 'shadowed', 'needs_auth', 'unknown'])
+  .default('stopped')
+  .catch('unknown');
+const nullableBool = () => z.boolean().nullable().default(null);
+
+export const McpToolInfoSchema: z.ZodType<T.McpToolInfo> = z.object({
+  name: str(),
+  qualified: str(),
+  title: nullableStr(),
+  description: str(),
+  read_only: bool(),
+  disabled: bool(),
+  hints: z
+    .object({ read_only: nullableBool(), destructive: nullableBool(), idempotent: nullableBool(), open_world: nullableBool() })
+    .default({ read_only: null, destructive: null, idempotent: null, open_world: null }),
+});
+export const McpValueViewSchema: z.ZodType<T.McpValueView> = z.object({ text: nullableStr(), secret: bool(), is_set: bool(), hint: nullableStr() });
+export const McpServerViewSchema: z.ZodType<T.McpServerView> = z.object({
+  command: nullableStr(),
+  args: arr(z.string()),
+  cwd: nullableStr(),
+  url: nullableStr(),
+  transport: mcpTransport,
+  env: z.record(z.string(), McpValueViewSchema).default(() => ({})),
+  headers: z.record(z.string(), McpValueViewSchema).default(() => ({})),
+  enabled: bool(true),
+  startup_timeout_secs: num(),
+  tool_timeout_secs: num(),
+  read_only_tools: arr(z.string()),
+  disabled_tools: arr(z.string()),
+  variables: arr(z.string()),
+});
+export const McpServerStatusSchema: z.ZodType<T.McpServerStatus> = z.object({
+  name: str(),
+  scope: mcpScope,
+  project: nullableStr(),
+  state: mcpState,
+  error: nullableStr(),
+  config: McpServerViewSchema.default(() => McpServerViewSchema.parse({})),
+  tools: arr(McpToolInfoSchema),
+  resources: num(),
+  prompts: num(),
+  server_name: nullableStr(),
+  server_version: nullableStr(),
+  protocol_version: nullableStr(),
+  instructions: nullableStr(),
+  pid: nullableNum(),
+  started_at: nullableNum(),
+  restarts: num(),
+  signed_in: nullableBool(),
+  fingerprint: nullableStr(),
+});
+export const ListMcpServersResultSchema: z.ZodType<T.ListMcpServersResult> = z.object({
+  servers: arr(McpServerStatusSchema),
+  tool_search: z.enum(['auto', 'on', 'off', 'unknown']).default('auto').catch('unknown'),
+});
+
+export const LspServerStatusSchema: z.ZodType<T.LspServerStatus> = z.object({
+  root: str(),
+  state: str(),
+  pid: nullableNum(),
+  started_at: nullableNum(),
+  detail: nullableStr(),
+  open_files: num(),
+});
+export const DesktopActivityResultSchema: z.ZodType<T.DesktopActivityResult> = z.object({
+  entries: arr(
+    z.object({
+      session_id: str(),
+      app: nullableStr(),
+      at: num(),
+      duration_ms: num(),
+      actions: num(),
+      outcome: str(),
+    }),
+  ),
+});
+export const LspStatusResultSchema: z.ZodType<T.LspStatusResult> = z.object({
+  enabled: bool(),
+  languages: arr(
+    z.object({
+      language: str(),
+      label: str(),
+      enabled: bool(),
+      server: str(),
+      command: arr(z.string()),
+      path: nullableStr(),
+      install_hint: str(),
+      servers: arr(LspServerStatusSchema),
+    }),
+  ),
+});
 export const SetSearchKeyResultSchema: z.ZodType<T.SetSearchKeyResult> = z.object({
   engine: str(),
   has_api_key: bool(),
@@ -369,6 +558,49 @@ export const TestSearchEngineResultSchema: z.ZodType<T.TestSearchEngineResult> =
   latency_ms: nullableNum(),
   results: nullableNum(),
   error: nullableStr(),
+});
+
+export const FoundBrowserSchema: z.ZodType<T.FoundBrowser> = z.object({ name: str(), path: str(), source: str() });
+export const SolverStatusSchema: z.ZodType<T.SolverStatus> = z.object({
+  id: str(),
+  label: str(),
+  has_api_key: bool(),
+  api_key_hint: nullableStr(),
+  key_var: str(),
+  key_url: str(),
+  note: str(),
+});
+export const BrowserLoginSchema: z.ZodType<T.BrowserLogin> = z.object({ name: str(), site: str(), username: str(), created_at: num(), generated: bool() });
+export const BrowserStatusResultSchema: z.ZodType<T.BrowserStatusResult> = z.object({
+  browser: FoundBrowserSchema.nullable().default(null),
+  found: arr(FoundBrowserSchema),
+  running: bool(),
+  profile_bytes: num(),
+  can_install: bool(),
+  solvers: arr(SolverStatusSchema),
+  spent_today_usd: num(),
+  logins: arr(BrowserLoginSchema),
+});
+export const SetSolverKeyResultSchema: z.ZodType<T.SetSolverKeyResult> = z.object({ service: str(), has_api_key: bool(), api_key_hint: nullableStr() });
+export const TestSolverResultSchema: z.ZodType<T.TestSolverResult> = z.object({ ok: bool(), balance_usd: nullableNum(), error: nullableStr() });
+export const BrowserLoginsResultSchema: z.ZodType<T.BrowserLoginsResult> = z.object({ logins: arr(BrowserLoginSchema) });
+export const RevealBrowserLoginResultSchema: z.ZodType<T.RevealBrowserLoginResult> = z.object({ name: str(), username: str(), password: str() });
+
+export const BrowserViewTabSchema: z.ZodType<T.BrowserViewTab> = z.object({ name: str(), title: str(), url: str(), private: bool() });
+export const BrowserViewDialogSchema: z.ZodType<T.BrowserViewDialog> = z.object({ kind: str(), message: str() });
+/** `#[serde(default)]` on the whole struct: every field may be missing. */
+export const BrowserViewStateSchema: z.ZodType<T.BrowserViewState> = z.object({
+  session_id: nullableStr(),
+  running: bool(),
+  tabs: arr(BrowserViewTabSchema),
+  current: nullableStr(),
+  viewing: nullableStr(),
+  headless: bool(),
+  docked: bool(),
+  popped: bool(),
+  busy: bool(),
+  handoff: bool(),
+  dialog: BrowserViewDialogSchema.nullable().default(null).catch(null),
 });
 
 export const ProviderPresetSchema: z.ZodType<T.ProviderPreset> = z.object({
@@ -529,6 +761,64 @@ export function compactionFromMeta(meta: unknown): T.CompactionState | null {
   return r.success ? r.data : null;
 }
 
+const AgentWorktreeSchema: z.ZodType<T.AgentWorktree> = z.object({
+  path: str(),
+  branch: str(),
+  base: str(),
+  repo: str(),
+  lead_branch: nullableStr().catch(null),
+  dirty_at_start: num().catch(0),
+  carried: bool().catch(false),
+  carried_commit: nullableStr().catch(null),
+  state: z.enum(['active', 'merged', 'kept', 'discarded', 'unknown']).default('active').catch('unknown'),
+  resolved_at: nullableNum().catch(null),
+});
+
+const WorktreeFileChangeSchema: z.ZodType<T.WorktreeFileChange> = z.object({
+  path: str(),
+  status: str(),
+  additions: num(),
+  deletions: num(),
+  binary: bool(),
+});
+
+const AgentWorktreeDiffSchema: z.ZodType<T.AgentWorktreeDiff> = z.object({
+  worktree: AgentWorktreeSchema,
+  commits: num(),
+  files: arr(WorktreeFileChangeSchema),
+  uncommitted: num(),
+  patch: str(),
+  truncated: bool(),
+});
+
+const ResolveWorktreeResultSchema: z.ZodType<T.ResolveWorktreeResult> = z.object({
+  outcome: z.enum(['merged', 'applied', 'kept', 'discarded', 'nothing', 'conflict', 'blocked', 'unknown']).catch('unknown'),
+  message: str(),
+  conflicts: arr(z.string()),
+  commit: nullableStr(),
+});
+
+const AgentOptionsSchema: z.ZodType<T.AgentOptions> = z.object({ worktrees: bool(), manager: bool() });
+
+/** A session's agent defaults (`meta.agent_options`); all off when absent. */
+export function agentOptionsFromMeta(meta: unknown): T.AgentOptions {
+  const raw = meta && typeof meta === 'object' && !Array.isArray(meta) ? (meta as Record<string, unknown>).agent_options : undefined;
+  const r = AgentOptionsSchema.safeParse(raw ?? {});
+  return r.success ? r.data : { worktrees: false, manager: false };
+}
+
+const BoardEntrySchema: z.ZodType<T.BoardEntry> = z.object({ seq: num(), at: num(), author: z.string(), label: str(), text: str() });
+
+export const AgentLinkSchema: z.ZodType<T.AgentLink> = z.object({
+  from: z.string(),
+  to: nullableStr(),
+  kind: z.enum(['spawn', 'message', 'report', 'board', 'merge', 'unknown']).catch('unknown'),
+  at: num(),
+  text: nullableStr(),
+});
+
+const AgentGroupSchema: z.ZodType<T.AgentGroup> = z.object({ root: z.string(), board: arr(BoardEntrySchema), links: arr(AgentLinkSchema) });
+
 export const AgentMetaSchema: z.ZodType<T.AgentMeta> = z.object({
   // `task` starts a `general` agent unless told otherwise.
   kind: z.enum(['explore', 'general', 'unknown']).default('general').catch('unknown'),
@@ -537,6 +827,7 @@ export const AgentMetaSchema: z.ZodType<T.AgentMeta> = z.object({
   parent_call_id: nullableStr().catch(null),
   depth: z.number().default(1).catch(1),
   reported_seq: nullableNum().catch(null),
+  worktree: AgentWorktreeSchema.nullable().default(null).catch(null),
 });
 
 /**
@@ -594,6 +885,68 @@ export const RestoreMessagesResultSchema: z.ZodType<T.RestoreMessagesResult> = z
   context_tokens: num(),
 });
 
+// ---- rewinding files (docs/CHECKPOINTS_PLAN.md) ----
+
+const rewindAction = z.enum(['restore', 'delete', 'none', 'unknown']).catch('unknown');
+const rewindFileState = z.enum(['ready', 'conflict', 'unchanged', 'unavailable', 'unknown']).catch('unknown');
+
+export const RewindFileSchema: z.ZodType<T.RewindFile> = z.object({
+  path: z.string(),
+  display: str(),
+  action: rewindAction,
+  state: rewindFileState,
+  reason: nullableStr(),
+  diff: nullableStr(),
+  added: num(),
+  removed: num(),
+  binary: bool(),
+  size_now: nullableNum(),
+  size_after: nullableNum(),
+  changed_between: bool(),
+  sessions: arr(z.string()),
+  changes: num(),
+});
+
+export const FileRewindPreviewSchema: z.ZodType<T.FileRewindPreview> = z.object({
+  files: arr(RewindFileSchema),
+  commands: arr(z.object({ session_id: str(), command: str() })),
+  command_count: num(),
+  agents: num(),
+  truncated: bool(),
+});
+
+export const RewindFilesResultSchema: z.ZodType<T.RewindFilesResult> = z.object({
+  rewind_id: nullableStr(),
+  restored: arr(z.string()),
+  deleted: arr(z.string()),
+  kept: arr(z.string()),
+  failed: arr(z.object({ path: str(), error: str() })),
+  discarded: DiscardMessagesResultSchema.nullable().default(null),
+});
+
+const FileRewindRecordSchema: z.ZodType<T.FileRewindRecord> = z.object({
+  id: z.string(),
+  message_id: nullableStr(),
+  undoes: nullableStr(),
+  at: num(),
+  files: num(),
+  undone_at: nullableNum(),
+});
+
+const NO_REWINDS: readonly T.FileRewindRecord[] = Object.freeze([]);
+
+/** The session's latest file rewinds (`meta.file_rewinds`, latest first); malformed entries are left out. */
+export function fileRewindsFromMeta(meta: unknown): readonly T.FileRewindRecord[] {
+  const raw = meta && typeof meta === 'object' && !Array.isArray(meta) ? (meta as Record<string, unknown>)[FILE_REWINDS_META_KEY] : null;
+  if (!Array.isArray(raw) || !raw.length) return NO_REWINDS;
+  const out: T.FileRewindRecord[] = [];
+  for (const r of raw) {
+    const p = FileRewindRecordSchema.safeParse(r);
+    if (p.success) out.push(p.data);
+  }
+  return out;
+}
+
 export const CompactSessionResultSchema: z.ZodType<T.CompactSessionResult> = z.object({
   session: SessionSchema,
   context: ContextBreakdownSchema.nullable().default(null).catch(null),
@@ -619,6 +972,7 @@ export const HelloResultSchema: z.ZodType<T.HelloResult> = z.object({
   // Absent from daemons older than build stamps; a malformed one counts as absent.
   build: BuildInfoSchema.nullable().optional().catch(() => null),
   exe: z.string().nullable().optional().catch(() => null),
+  app_container: z.string().nullable().optional().catch(() => null),
 });
 
 export const SessionSnapshotSchema: z.ZodType<T.SessionSnapshot> = z.object({
@@ -712,6 +1066,25 @@ const EVENT_SCHEMAS = {
     watch: WatchStatusSchema.nullable().default(null),
     notify: bool(),
   }),
+  browser_frame: z.object({
+    type: z.literal('browser_frame'),
+    session_id: z.string(),
+    tab: str(),
+    frame: z.number(),
+    data: z.string(),
+    width: num(),
+    height: num(),
+  }),
+  browser_view_state: z.object({ type: z.literal('browser_view_state'), state: BrowserViewStateSchema }),
+  safety_hit: z.object({
+    type: z.literal('safety_hit'),
+    session_id: z.string(),
+    call_id: str(),
+    tool: str(),
+    report: SafetyReportSchema,
+  }),
+  mcp_status: z.object({ type: z.literal('mcp_status'), server: McpServerStatusSchema }),
+  agent_link: z.object({ type: z.literal('agent_link'), session_id: z.string(), link: AgentLinkSchema }),
 } satisfies { [K in Exclude<T.EventType, 'unknown'>]: z.ZodType<T.EventOf<K>> };
 
 /** Validate one event. Never throws: unknown/malformed events become `{ type: 'unknown', raw_type }`. */
@@ -776,11 +1149,27 @@ const RESULT_SCHEMAS: { [K in T.CommandType]: z.ZodType<T.CommandResults[K]> } =
   list_files: ListFilesResultSchema,
   get_config: z.object({ config: ConfigViewSchema }),
   update_config: z.object({ config: ConfigViewSchema }),
+  dismiss_config_notice: z.object({ config: ConfigViewSchema }),
   set_api_key: SetApiKeyResultSchema,
   test_provider: TestProviderResultSchema,
   list_search_engines: z.object({ engines: arr(SearchEngineStatusSchema) }),
   set_search_key: SetSearchKeyResultSchema,
   test_search_engine: TestSearchEngineResultSchema,
+  browser_status: BrowserStatusResultSchema,
+  install_browser: BrowserStatusResultSchema,
+  clear_browser_profile: BrowserStatusResultSchema,
+  set_solver_key: SetSolverKeyResultSchema,
+  test_solver: TestSolverResultSchema,
+  set_browser_login: BrowserLoginsResultSchema,
+  remove_browser_login: BrowserLoginsResultSchema,
+  reveal_browser_login: RevealBrowserLoginResultSchema,
+  browser_client: empty,
+  browser_view: BrowserViewStateSchema,
+  browser_view_ack: empty,
+  browser_input: empty,
+  browser_window: BrowserViewStateSchema,
+  lsp_status: LspStatusResultSchema,
+  desktop_activity: DesktopActivityResultSchema,
   list_provider_presets: z.object({ presets: arr(ProviderPresetSchema) }),
   add_provider: AddProviderResultSchema,
   remove_provider: empty,
@@ -805,9 +1194,24 @@ const RESULT_SCHEMAS: { [K in T.CommandType]: z.ZodType<T.CommandResults[K]> } =
   discard_messages: DiscardMessagesResultSchema,
   restore_messages: RestoreMessagesResultSchema,
   erase_messages: z.object({ message_ids: arr(z.string()) }),
+  preview_file_rewind: FileRewindPreviewSchema,
+  rewind_files: RewindFilesResultSchema,
   start_prompt_helper: z.object({ helper_id: z.string(), model: z.string(), session: SessionSchema }),
   close_prompt_helper: empty,
   archive_session: empty,
+  list_mcp_servers: ListMcpServersResultSchema,
+  add_mcp_server: z.object({ server: McpServerStatusSchema }),
+  update_mcp_server: z.object({ server: McpServerStatusSchema }),
+  remove_mcp_server: empty,
+  restart_mcp_server: z.object({ server: McpServerStatusSchema }),
+  mcp_server_log: z.object({ lines: arr(z.string()) }),
+  trust_mcp_server: z.object({ server: McpServerStatusSchema }),
+  mcp_sign_in: z.object({ url: z.string() }),
+  mcp_sign_out: empty,
+  agent_worktree_diff: AgentWorktreeDiffSchema,
+  resolve_agent_worktree: ResolveWorktreeResultSchema,
+  set_agent_options: AgentOptionsSchema,
+  get_agent_group: AgentGroupSchema,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -819,6 +1223,55 @@ const sid = z.string();
 const nullable = <S extends z.ZodType>(s: S) => s.nullable().optional();
 const effortStrict = z.enum(['off', 'low', 'high', 'max']);
 const modeStrict = z.enum(['auto', 'accept_edits', 'ask_writes', 'read_only']);
+
+/** `BrowserInputEvent` (codado-core): `kind`-tagged; serde defaults are optional here. */
+export const BrowserInputSchema: z.ZodType<T.BrowserInputEvent> = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('mouse'),
+    action: z.enum(['move', 'down', 'up']),
+    x: z.number(),
+    y: z.number(),
+    button: nullable(z.enum(['left', 'middle', 'right', 'back', 'forward', 'none'])),
+    buttons: z.number().int().nonnegative().optional(),
+    click_count: z.number().int().nonnegative().optional(),
+    modifiers: z.number().int().nonnegative().optional(),
+  }),
+  z.object({ kind: z.literal('wheel'), x: z.number(), y: z.number(), delta_x: z.number().optional(), delta_y: z.number().optional(), modifiers: z.number().int().nonnegative().optional() }),
+  z.object({
+    kind: z.literal('key'),
+    action: z.enum(['down', 'up']),
+    key: z.string(),
+    code: z.string().optional(),
+    key_code: z.number().int().nonnegative().optional(),
+    text: nullable(z.string()),
+    modifiers: z.number().int().nonnegative().optional(),
+    location: z.number().int().nonnegative().optional(),
+    repeat: z.boolean().optional(),
+  }),
+  z.object({ kind: z.literal('text'), text: z.string() }),
+  z.object({ kind: z.literal('navigate'), url: z.string() }),
+  z.object({ kind: z.literal('back') }),
+  z.object({ kind: z.literal('forward') }),
+  z.object({ kind: z.literal('reload') }),
+  z.object({ kind: z.literal('stop') }),
+  z.object({ kind: z.literal('dialog'), accept: z.boolean(), text: nullable(z.string()) }),
+]);
+
+const mcpValueEdit = z.object({ value: nullable(z.string()), secret: z.boolean().optional() });
+const mcpEdit: z.ZodType<T.McpServerEdit> = z.object({
+  command: nullable(z.string()),
+  args: nullable(z.array(z.string())),
+  cwd: nullable(z.string()),
+  url: nullable(z.string()),
+  transport: nullable(z.enum(['stdio', 'http', 'sse'])),
+  env: nullable(z.record(z.string(), mcpValueEdit)),
+  headers: nullable(z.record(z.string(), mcpValueEdit)),
+  enabled: nullable(z.boolean()),
+  startup_timeout_secs: nullable(z.number()),
+  tool_timeout_secs: nullable(z.number()),
+  read_only_tools: nullable(z.array(z.string())),
+  disabled_tools: nullable(z.array(z.string())),
+});
 
 const COMMAND_SCHEMAS = {
   hello: z.object({ type: z.literal('hello'), protocol_version: z.number(), client: z.string(), token: z.string().optional() }),
@@ -849,7 +1302,13 @@ const COMMAND_SCHEMAS = {
     client_msg_id: z.string().min(1).max(128).optional(),
   }),
   abort: z.object({ type: z.literal('abort'), session_id: sid, keep_agents: z.boolean().optional() }),
-  respond_permission: z.object({ type: z.literal('respond_permission'), request_id: z.string(), decision: z.enum(['allow_once', 'allow_always', 'deny']), note: nullable(z.string()) }),
+  respond_permission: z.object({
+    type: z.literal('respond_permission'),
+    request_id: z.string(),
+    decision: z.enum(['allow_once', 'allow_always', 'deny']),
+    note: nullable(z.string()),
+    pattern: nullable(z.string()),
+  }),
   set_model: z.object({ type: z.literal('set_model'), session_id: sid, model: z.string(), effort: nullable(effortStrict) }),
   set_permission_mode: z.object({ type: z.literal('set_permission_mode'), session_id: sid, mode: modeStrict }),
   list_models: z.object({ type: z.literal('list_models') }),
@@ -858,12 +1317,39 @@ const COMMAND_SCHEMAS = {
   shutdown: z.object({ type: z.literal('shutdown'), mode: z.enum(['graceful', 'handoff', 'now']).optional() }),
   list_files: z.object({ type: z.literal('list_files'), session_id: nullable(z.string()), cwd: nullable(z.string()), query: z.string(), limit: nullable(z.number()) }),
   get_config: z.object({ type: z.literal('get_config') }),
-  update_config: z.object({ type: z.literal('update_config'), patch: z.looseObject({}) as unknown as z.ZodType<T.ConfigPatch> }),
+  update_config: z.object({
+    type: z.literal('update_config'),
+    patch: z.looseObject({}) as unknown as z.ZodType<T.ConfigPatch>,
+    base_revision: nullable(z.number()),
+  }),
+  dismiss_config_notice: z.object({ type: z.literal('dismiss_config_notice'), id: z.string() }),
   set_api_key: z.object({ type: z.literal('set_api_key'), provider: z.string(), key: z.string().nullable() }),
   test_provider: z.object({ type: z.literal('test_provider'), provider: z.string() }),
   list_search_engines: z.object({ type: z.literal('list_search_engines') }),
   set_search_key: z.object({ type: z.literal('set_search_key'), engine: z.string(), key: z.string().nullable() }),
   test_search_engine: z.object({ type: z.literal('test_search_engine'), engine: z.string() }),
+  browser_status: z.object({ type: z.literal('browser_status') }),
+  install_browser: z.object({ type: z.literal('install_browser') }),
+  clear_browser_profile: z.object({ type: z.literal('clear_browser_profile') }),
+  set_solver_key: z.object({ type: z.literal('set_solver_key'), service: z.string(), key: z.string().nullable() }),
+  test_solver: z.object({ type: z.literal('test_solver'), service: z.string() }),
+  set_browser_login: z.object({ type: z.literal('set_browser_login'), name: z.string(), site: z.string(), username: z.string(), password: z.string().nullable() }),
+  remove_browser_login: z.object({ type: z.literal('remove_browser_login'), name: z.string() }),
+  reveal_browser_login: z.object({ type: z.literal('reveal_browser_login'), name: z.string() }),
+  browser_client: z.object({ type: z.literal('browser_client'), dock: z.boolean().optional(), home: nullable(z.object({ x: z.number(), y: z.number() })) }),
+  browser_view: z.object({
+    type: z.literal('browser_view'),
+    session_id: nullable(z.string()),
+    tab: nullable(z.string()),
+    width: nullable(z.number().int().nonnegative()),
+    height: nullable(z.number().int().nonnegative()),
+    scale: nullable(z.number()),
+  }),
+  browser_view_ack: z.object({ type: z.literal('browser_view_ack'), frame: z.number().int().nonnegative() }),
+  browser_input: z.object({ type: z.literal('browser_input'), session_id: sid, tab: nullable(z.string()), input: BrowserInputSchema }),
+  browser_window: z.object({ type: z.literal('browser_window'), session_id: sid, popped: z.boolean() }),
+  lsp_status: z.object({ type: z.literal('lsp_status') }),
+  desktop_activity: z.object({ type: z.literal('desktop_activity') }),
   list_provider_presets: z.object({ type: z.literal('list_provider_presets') }),
   add_provider: z.object({
     type: z.literal('add_provider'),
@@ -939,6 +1425,17 @@ const COMMAND_SCHEMAS = {
     allow_summary_reset: z.boolean().optional(),
   }),
   erase_messages: z.object({ type: z.literal('erase_messages'), session_id: sid, message_ids: z.array(z.string()) }),
+  preview_file_rewind: z.object({ type: z.literal('preview_file_rewind'), session_id: sid, message_id: z.string().optional(), rewind_id: z.string().optional() }),
+  rewind_files: z.object({
+    type: z.literal('rewind_files'),
+    session_id: sid,
+    message_id: z.string().optional(),
+    rewind_id: z.string().optional(),
+    overwrite: z.array(z.string()).optional(),
+    skip: z.array(z.string()).optional(),
+    conversation: z.boolean().optional(),
+    allow_summary_reset: z.boolean().optional(),
+  }),
   start_prompt_helper: z.object({
     type: z.literal('start_prompt_helper'),
     session_id: nullable(z.string()),
@@ -949,6 +1446,19 @@ const COMMAND_SCHEMAS = {
   }),
   close_prompt_helper: z.object({ type: z.literal('close_prompt_helper'), helper_id: z.string() }),
   archive_session: z.object({ type: z.literal('archive_session'), session_id: sid, archived: z.boolean() }),
+  list_mcp_servers: z.object({ type: z.literal('list_mcp_servers'), cwd: nullable(z.string()) }),
+  add_mcp_server: z.object({ type: z.literal('add_mcp_server'), name: z.string(), server: mcpEdit }),
+  update_mcp_server: z.object({ type: z.literal('update_mcp_server'), name: z.string(), server: mcpEdit }),
+  remove_mcp_server: z.object({ type: z.literal('remove_mcp_server'), name: z.string() }),
+  restart_mcp_server: z.object({ type: z.literal('restart_mcp_server'), name: z.string(), project: nullable(z.string()) }),
+  mcp_server_log: z.object({ type: z.literal('mcp_server_log'), name: z.string(), project: nullable(z.string()) }),
+  trust_mcp_server: z.object({ type: z.literal('trust_mcp_server'), project: z.string(), name: z.string(), allow: z.boolean().nullable(), fingerprint: nullable(z.string()) }),
+  mcp_sign_in: z.object({ type: z.literal('mcp_sign_in'), name: z.string(), project: nullable(z.string()) }),
+  mcp_sign_out: z.object({ type: z.literal('mcp_sign_out'), name: z.string(), project: nullable(z.string()) }),
+  agent_worktree_diff: z.object({ type: z.literal('agent_worktree_diff'), session_id: sid }),
+  resolve_agent_worktree: z.object({ type: z.literal('resolve_agent_worktree'), session_id: sid, action: z.enum(['merge', 'keep', 'discard']) }),
+  set_agent_options: z.object({ type: z.literal('set_agent_options'), session_id: sid, worktrees: z.boolean().optional(), manager: z.boolean().optional() }),
+  get_agent_group: z.object({ type: z.literal('get_agent_group'), session_id: sid }),
 } satisfies { [K in T.CommandType]: z.ZodType<T.CommandOf<K>> };
 
 /** Every command type (the keys of the command schemas: a missing one fails to compile above). */

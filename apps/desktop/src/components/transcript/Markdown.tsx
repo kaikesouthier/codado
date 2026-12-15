@@ -2,6 +2,7 @@ import { Check, ImageIcon } from 'lucide-react';
 import { createContext, memo, useContext, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { dataUrlType, RASTER_DATA_TYPES, useLocalImage } from '@/lib/api';
 import { getBridge } from '@/lib/bridge';
+import { own } from '@/lib/own';
 import { parseIncremental, parseMarkdown, type Block, type Inline, type MarkdownState } from '@/lib/markdown';
 import { pushToast } from '../app/toastStore';
 import { Lightbox, cx } from '../common';
@@ -200,6 +201,20 @@ function isWebUrl(href: string): boolean {
   return /^https?:\/\//i.test(href);
 }
 
+/** The host a web link goes to, in its ASCII form (a look-alike IDN shows as `xn--…`); null when it has none. */
+export function linkHost(href: string): string | null {
+  try {
+    return new URL(href).host || null;
+  } catch {
+    return null;
+  }
+}
+
+/** A link's tooltip: the model's title, if any, never in place of the address. */
+function linkTitle(title: string | null | undefined, href: string): string {
+  return title && title !== href ? `${title}\n${href}` : href;
+}
+
 /** Links the shell hands to the OS: http(s) with a host, and mailto (electron/platform.ts `safeExternalUrl`). */
 export function isOpenableLink(href: string): boolean {
   try {
@@ -266,7 +281,7 @@ export function inlines(list: Inline[], inLink = false): ReactNode[] {
         return <InlineCode key={i} text={n.text} />;
       case 'link':
         return (
-          <a key={i} href={n.href} title={n.title ?? n.href} onClick={(e) => openLink(e, n.href)} onAuxClick={(e) => openLink(e, n.href)} className="tx-link">
+          <a key={i} href={n.href} title={linkTitle(n.title, n.href)} onClick={(e) => openLink(e, n.href)} onAuxClick={(e) => openLink(e, n.href)} className="tx-link">
             {inlines(n.children, true)}
           </a>
         );
@@ -289,7 +304,7 @@ export function imageFileName(src: string, realPath: string | null, alt?: string
   if (/^data:/i.test(src)) {
     const mime = dataUrlType(src) ?? '';
     const base = (alt || 'image').replace(/[\\/:*?"<>|]+/g, ' ').trim().slice(0, 80) || 'image';
-    return `${base}.${RASTER_DATA_TYPES[mime] ?? 'png'}`;
+    return `${base}.${own(RASTER_DATA_TYPES, mime) ?? 'png'}`;
   }
   const fromPath = realPath ?? decodePercent(src.split(/[?#]/)[0] ?? '');
   return fromPath.split(/[\\/]/).pop() || 'image.png';
@@ -319,15 +334,18 @@ export function MarkdownImage({ src, alt, title, cwd: directCwd, inLink = false 
   const [viewer, setViewer] = useState(false);
 
   if (isWeb) {
+    // The label is the model's alt text, so the chip also names the host a click opens.
+    const host = linkHost(src);
     return inLink ? (
-      <span className="tx-img-link" title={title ?? src}>
+      <span className="tx-img-link" title={linkTitle(title, src)}>
         <ImageIcon size={12} strokeWidth={1.75} aria-hidden />
         {alt || 'image'}
       </span>
     ) : (
-      <a href={src} title={title ?? src} onClick={(e) => openLink(e, src)} className="tx-img-link">
+      <a href={src} title={linkTitle(title, src)} onClick={(e) => openLink(e, src)} className="tx-img-link">
         <ImageIcon size={12} strokeWidth={1.75} aria-hidden />
         {alt || 'image'}
+        {host ? <span className="tx-img-host">{host}</span> : null}
       </a>
     );
   }

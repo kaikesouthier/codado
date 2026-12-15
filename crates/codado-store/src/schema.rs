@@ -97,6 +97,34 @@ ALTER TABLE messages ADD COLUMN created_at INTEGER
 CREATE INDEX messages_by_created ON messages (created_at);
 "#;
 
+/// The file history behind "rewind files" (`file_changes.rs`, docs/CHECKPOINTS_PLAN.md). Created
+/// on every open when missing, outside the numbered migrations: the schema version stays, so an
+/// older daemon still opens the database (it ignores the table; rows of sessions it deletes are
+/// purged at the next open of a newer one, and content its blob sweep removed reads as lost).
+const FILE_CHANGES: &str = r#"
+CREATE TABLE IF NOT EXISTS file_changes (
+    id          INTEGER PRIMARY KEY,
+    session_id  TEXT NOT NULL,
+    message_id  TEXT,
+    seq         INTEGER NOT NULL,
+    call_id     TEXT,
+    tool        TEXT NOT NULL,
+    rewind_id   TEXT,
+    path        TEXT NOT NULL,
+    real_parent TEXT,
+    created_at  INTEGER NOT NULL,
+    before_sha  TEXT,
+    before_size INTEGER NOT NULL DEFAULT 0,
+    blob        TEXT,
+    dropped     TEXT,
+    after_sha   TEXT
+);
+CREATE INDEX IF NOT EXISTS file_changes_by_session ON file_changes (session_id, id);
+CREATE INDEX IF NOT EXISTS file_changes_by_message ON file_changes (message_id) WHERE message_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS file_changes_by_blob ON file_changes (blob) WHERE blob IS NOT NULL;
+CREATE INDEX IF NOT EXISTS file_changes_by_time ON file_changes (created_at);
+"#;
+
 pub(crate) const WRITER_BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 const READER_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -212,6 +240,7 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
     if !backfilled {
         tx.execute_batch(BACKFILL_LAST_USER_AT).ctx("backfill last_user_at")?;
     }
+    tx.execute_batch(FILE_CHANGES).ctx("create the file history")?;
     tx.commit().ctx("commit migration")
 }
 
@@ -230,7 +259,7 @@ mod tests {
             .query_row("SELECT value FROM meta WHERE key = 'schema_version'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(recorded, SCHEMA_VERSION.to_string());
-        for table in ["sessions", "messages", "parts", "attachments", "meta", "search_docs", "search_pending", "search_fts"] {
+        for table in ["sessions", "messages", "parts", "attachments", "meta", "search_docs", "search_pending", "search_fts", "file_changes"] {
             let n: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",

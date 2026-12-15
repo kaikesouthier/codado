@@ -507,6 +507,12 @@
     font-size: 0.875em;
     cursor: pointer;
   }
+  .tx-img-host {
+    color: var(--text-3);
+  }
+  .tx-img-host::before {
+    content: '· ';
+  }
   .tx-md-image-wrap {
     display: inline-flex;
     flex-direction: column;
@@ -950,6 +956,17 @@
   }
   .tx-tool-row-body {
     margin: var(--sp-1) 0 var(--sp-2) 26px;
+  }
+  /* A call the safety limits refused or noted (SafetyCard). */
+  .tx-safety-card {
+    margin: var(--sp-1) 0 var(--sp-2) 26px;
+    padding: var(--sp-2) var(--sp-3);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--r-md);
+  }
+  .tx-safety-card.is-refused {
+    border-color: color-mix(in srgb, var(--danger) 35%, var(--border-subtle));
+    background: var(--danger-soft);
   }
   .tx-group-head {
     display: inline-flex;
@@ -1471,6 +1488,70 @@
   }
   .tx-term-foot .tx-ghost-btn {
     gap: 6px;
+  }
+
+  /* language-server diagnostics under an edit's diff (docs/LSP_PLAN.md) */
+  .tx-diag {
+    border-top: 1px solid var(--border-subtle);
+    padding: var(--sp-1-5) 14px;
+    color: var(--text-3);
+    font-size: var(--fs-xs);
+  }
+  .tx-diag-head {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    min-height: 22px;
+  }
+  .tx-diag-line {
+    flex: 1;
+    min-width: 0;
+  }
+  .tx-diag-line.is-bad {
+    color: var(--danger);
+  }
+  .tx-diag-head .tx-ghost-btn {
+    gap: 6px;
+  }
+  .tx-diag-list {
+    margin: var(--sp-1) 0 0;
+    padding: 0;
+    list-style: none;
+    font-family: var(--font-mono);
+    font-size: var(--fs-code-sm);
+    font-variant-ligatures: none;
+  }
+  .tx-diag-item {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    padding: 2px 0;
+    color: var(--text-2);
+  }
+  .tx-diag-item > svg {
+    flex: none;
+    align-self: center;
+  }
+  .tx-diag-item.is-error > svg {
+    color: var(--danger);
+  }
+  .tx-diag-item.is-warning > svg {
+    color: var(--warn);
+  }
+  .tx-diag-where {
+    flex: none;
+    color: var(--text-3);
+  }
+  .tx-diag-msg {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .tx-diag-code {
+    color: var(--text-3);
+  }
+  .tx-diag-note {
+    margin-top: var(--sp-1);
+    color: var(--text-3);
   }
   .tx-windowed {
     overflow: auto;

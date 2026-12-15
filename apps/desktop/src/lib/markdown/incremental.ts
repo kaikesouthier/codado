@@ -9,6 +9,7 @@
  * Owner: data lane (contract: ./types.ts).
  */
 import { Lexer, type Token, type Tokens } from 'marked';
+import { own } from '../own';
 import type { Block, Inline, ListItem, MarkdownState, ParseOptions, ParseResult, TableAlign } from './types';
 
 const LINK_DEF = /^ {0,3}\[[^\]]+\]:/m;
@@ -58,7 +59,7 @@ export function decodeEntities(s: string): string {
       const cp = e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
       return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
     }
-    return ENTITY[e.toLowerCase()] ?? m;
+    return own(ENTITY, e.toLowerCase()) ?? m;
   });
 }
 

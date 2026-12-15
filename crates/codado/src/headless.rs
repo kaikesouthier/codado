@@ -42,6 +42,9 @@ const PROMPT_DETAIL_LINES: usize = 8;
 /// Longest tool name shown (a model can name a tool anything).
 const MAX_TOOL_NAME: usize = 60;
 const NO_INPUT_NOTE: &str = "no interactive input available";
+/// Why `--auto` leaves a request unapproved (the model reads it as the user's note).
+const AUTO_EVERY_TIME_NOTE: &str = "not approved: codado asks a person about this every time (allow once only), and this \
+     run (`codado run --auto`) is unattended. Do not retry; go on without it, or say that it needs the user";
 const ABORTED: &str = "the turn was aborted";
 const INTERRUPTED_BY_MESSAGE: &str = "the turn was interrupted by another message";
 const SESSION_DELETED: &str = "the session was deleted";
@@ -51,7 +54,10 @@ const WITHDRAWN: &str = "the prompt was taken out of the queue before it ran (th
 pub struct OutputStyle {
     /// One JSON object per event on stdout instead of text.
     pub json: bool,
-    /// `--auto`: answer any permission request of our turn with allow-once.
+    /// `--auto`: answer the permission requests of our turn with allow-once, except the ones that
+    /// offer allow-once only (no pattern): codado asks a person about those every time (its own
+    /// data, a browser hand-off, payment or password, a safety limit, a protected file...), so
+    /// they are denied with [`AUTO_EVERY_TIME_NOTE`].
     pub auto_approve: bool,
     /// ANSI styling on stderr.
     pub color: bool,
@@ -715,17 +721,19 @@ impl<O: Write, E: Write> Headless<O, E> {
             return Ok(());
         }
         if self.style.auto_approve {
+            let every_time = always_pattern(req).is_none();
             actions.push(Action::Respond {
                 request_id: req.id.clone(),
-                decision: PermissionDecision::AllowOnce,
-                note: None,
+                decision: if every_time { PermissionDecision::Deny } else { PermissionDecision::AllowOnce },
+                note: every_time.then(|| AUTO_EVERY_TIME_NOTE.into()),
             });
             if !self.style.json {
-                let line = self.dim(&format!(
-                    "auto-approved {} {}",
-                    fmt::one_line(&req.tool, MAX_TOOL_NAME),
-                    fmt::one_line(&req.title, 100)
-                ));
+                let (tool, title) = (fmt::one_line(&req.tool, MAX_TOOL_NAME), fmt::one_line(&req.title, 100));
+                let line = if every_time {
+                    self.paint(YELLOW, &format!("denied {tool} {title} (asked every time; --auto does not answer it)"))
+                } else {
+                    self.dim(&format!("auto-approved {tool} {title}"))
+                };
                 self.info_line(&line)?;
             }
             return Ok(());

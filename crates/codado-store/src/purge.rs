@@ -145,11 +145,14 @@ impl PurgeQueue {
     }
 }
 
-/// Sessions whose messages outlived their session row: a delete that had not finished when the
-/// process ended. Attachment rows alone are not looked at: an upload may name a session that is
+/// Sessions whose messages or file history outlived their session row: a delete that had not
+/// finished when the process ended (or that an older daemon, which knows no file history, made). Attachment rows alone are not looked at: an upload may name a session that is
 /// being created.
 pub(crate) fn orphans(conn: &Connection) -> rusqlite::Result<Vec<String>> {
-    let mut stmt = conn.prepare("SELECT DISTINCT session_id FROM messages WHERE session_id NOT IN (SELECT id FROM sessions)")?;
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT session_id FROM messages WHERE session_id NOT IN (SELECT id FROM sessions)
+         UNION SELECT DISTINCT session_id FROM file_changes WHERE session_id NOT IN (SELECT id FROM sessions)",
+    )?;
     let ids = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(ids)
 }
@@ -157,7 +160,8 @@ pub(crate) fn orphans(conn: &Connection) -> rusqlite::Result<Vec<String>> {
 /// Whether anything of a session besides its row is stored.
 pub(crate) fn has_rows(conn: &Connection, session_id: &str) -> rusqlite::Result<bool> {
     conn.prepare_cached(
-        "SELECT EXISTS (SELECT 1 FROM messages WHERE session_id = ?1) OR EXISTS (SELECT 1 FROM attachments WHERE session_id = ?1)",
+        "SELECT EXISTS (SELECT 1 FROM messages WHERE session_id = ?1) OR EXISTS (SELECT 1 FROM attachments WHERE session_id = ?1)
+             OR EXISTS (SELECT 1 FROM file_changes WHERE session_id = ?1)",
     )?
     .query_row([session_id], |r| r.get(0))
 }
@@ -202,6 +206,8 @@ pub(crate) fn round(conn: &Connection, queue: &mut PurgeQueue, blobs_dir: &Path,
         }
     }
     conn.prepare_cached("DELETE FROM attachments WHERE session_id = ?1")?.execute([&p.id])?;
+    // The prior content of the files it changed (docs/CHECKPOINTS_PLAN.md).
+    crate::file_changes::delete_session(conn, &p.id, &mut p.candidates)?;
     // Anything of the session the index still holds that the rounds did not reach.
     crate::search::delete_session(conn, &p.id)?;
     // Cloned, not taken: if the commit fails, the next round still has them.

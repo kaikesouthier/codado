@@ -7,4 +7,5 @@
  */
 export { Transcript, type TranscriptProps } from './Transcript';
 export { ASK_DECLINED_NOTE, askAnswerKey, PermissionCard, type PermissionCardProps } from './PermissionCard';
+export { PermissionBoundary } from './Contained';
 export { Markdown, type MarkdownProps } from './Markdown';

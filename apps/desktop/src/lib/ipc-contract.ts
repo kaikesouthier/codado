@@ -140,6 +140,13 @@ export interface TitleBarOverlayColors {
 
 export type Density = 'comfortable' | 'compact';
 export type ReadingFont = 'serif' | 'sans';
+/**
+ * Where the `browser` tool's pages show (Settings › Browser › "Show the browser"): `app` in a pane
+ * of the app (the daemon parks the real window off screen; a button pops it out), `window` as the
+ * browser's own window, placed on the monitor the app is on. Main tells the daemon
+ * (`browser_client { dock }`).
+ */
+export type BrowserPanePreference = 'app' | 'window';
 
 export interface NotificationPrefs {
   needsPermission: boolean;
@@ -170,6 +177,10 @@ export interface AppSettings {
   notifications: NotificationPrefs;
   /** Session to reopen on launch. */
   lastSessionId: SessionId | null;
+  /** Settings › Browser › "Show the browser" (default `app`). */
+  browserPane: BrowserPanePreference;
+  /** Settings › Daemon & about › Updates: look for a newer release at start-up and every 6 hours. */
+  checkForUpdates: boolean;
 }
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
@@ -190,6 +201,8 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
     quietHours: { enabled: false, from: '23:00', to: '07:00' },
   },
   lastSessionId: null,
+  browserPane: 'app',
+  checkForUpdates: true,
 };
 
 /** Commands the shell sends to the renderer (tray menu, notification click, single-instance argv). */
@@ -318,6 +331,74 @@ export interface DaemonRestartResult {
   plan: DaemonRestartPlan;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Updates (docs/UPDATES_PLAN.md; main: electron/updater.ts)
+
+/**
+ * How this copy of the app installs a release: `nsis` (Windows, the installer runs silently),
+ * `appimage` (replaced in place), `deb` (downloaded and verified; the user runs apt), `manual`
+ * (development builds, macOS, unpacked copies, the browser: the release page).
+ */
+export type UpdateMethod = 'nsis' | 'appimage' | 'deb' | 'manual';
+
+/** A release newer than this app. */
+export interface UpdateRelease {
+  version: string;
+  name: string;
+  /** Release notes (Markdown), capped. */
+  notes: string;
+  /** The release page (`openExternal`), or null. */
+  page: string | null;
+  /** Epoch ms, or null. */
+  publishedAt: number | null;
+  /** The file this install would download, or null (`manual`, or the release does not have it). */
+  file: { name: string; size: number | null } | null;
+}
+
+/** What the updater knows and does; main pushes every change (`onUpdateState`). */
+export interface UpdateState {
+  /** This app's version. */
+  current: string;
+  method: UpdateMethod;
+  phase: 'idle' | 'checking' | 'downloading' | 'verifying' | 'installing';
+  /** While downloading: bytes so far and the total (null: unknown). */
+  progress: { received: number; total: number | null } | null;
+  /** The newest release when it is newer than this app; null when none is known. */
+  available: UpdateRelease | null;
+  /** When a check last got an answer (epoch ms). */
+  checkedAt: number | null;
+  /** Why the last check or install failed, in one sentence; cleared by the next success. */
+  error: string | null;
+  /** `deb`: the downloaded, verified package and the command that installs it. */
+  downloaded: { path: string; command: string } | null;
+  /** Once, after an update: the versions and what happened to the daemon (null: not known yet). */
+  updated: { from: string; to: string; ok: boolean; daemon: string | null } | null;
+  /** Checks run by themselves (a packaged app with Settings' switch on). */
+  automatic: boolean;
+}
+
+/** What `installUpdate` resolves with. Never a rejection. */
+export interface UpdateInstallResult {
+  /** The install started (the app is about to restart), or (`deb`) the package is downloaded and verified. */
+  ok: boolean;
+  /** One line: what happens next, or why nothing did. */
+  message: string;
+}
+
+/** The updater of bridges that have none (the browser preview). */
+export const UPDATES_NOT_AVAILABLE: UpdateState = Object.freeze({
+  current: '',
+  method: 'manual',
+  phase: 'idle',
+  progress: null,
+  available: null,
+  checkedAt: null,
+  error: null,
+  downloaded: null,
+  updated: null,
+  automatic: false,
+}) as UpdateState;
+
 export interface CodadoPreloadApi {
   readonly apiVersion: 1;
   readonly platform: Exclude<Platform, 'browser'>;
@@ -380,6 +461,22 @@ export interface CodadoPreloadApi {
    * out again at the call. Concurrent calls share one restart. Never rejects.
    */
   restartDaemonWithHandoff(): Promise<DaemonRestartResult>;
+
+  /** Settings › Daemon & about › Updates: the updater's state now. Never rejects. */
+  getUpdateState(): Promise<UpdateState>;
+  /** "Check now" (works with automatic checks off). Resolves the state after the check. Never rejects. */
+  checkForUpdates(): Promise<UpdateState>;
+  /**
+   * The user's click: download the release's file for this install, check it against the
+   * release's SHA256SUMS.txt and install it (the app restarts), or (`deb`) leave it verified in
+   * Downloads. Nothing is ever installed without this call. Never rejects.
+   */
+  installUpdate(): Promise<UpdateInstallResult>;
+  /** The "updated" notice was shown: main forgets it. */
+  dismissUpdateNotice(): void;
+  /** Quit and start the app again (after installing a `.deb`). */
+  relaunchApp(): void;
+  onUpdateState(cb: (state: UpdateState) => void): () => void;
 
   window: {
     minimize(): void;

@@ -1,8 +1,10 @@
-import { ChevronsUpDown } from 'lucide-react';
-import { updateConfig, useConfig, useFeature, useModel, useModels } from '@/lib/api';
+import { ChevronsUpDown, FolderPlus, X } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { fetchLspStatus, updateConfig, updateConfigFrom, useConfig, useFeature, useModel, useModels } from '@/lib/api';
+import { getBridge } from '@/lib/bridge';
 import { modelLabel, splitModelRef } from '@/lib/format';
-import { PERMISSION_MODES, type Effort, type PermissionMode } from '@/lib/protocol/types';
-import { Kbd, ProviderTile, RadioCard, Switch, Tag } from '../common';
+import { PERMISSION_MODES, type Effort, type LspStatusResult, type PermissionMode } from '@/lib/protocol/types';
+import { Button, IconButton, Kbd, ProviderTile, RadioCard, Switch, Tag } from '../common';
 import { openModelPicker } from '../app/route';
 import { EffortSegment } from '../composer/EffortSegment';
 import { MODE_MEANING, MODE_TITLE } from '../header/ModePill';
@@ -13,15 +15,16 @@ import { SetRow, SettingsCard, Unsupported, saveSetting } from './SettingsCard';
  * default model (opens the model picker; Enter sets the default) and reasoning effort (only the
  * model's levels). Card Permissions: the default permission mode as four radio cards, and a
  * footnote on "Always allow" rules (they belong to one session; the inspector lists them).
- * Card Desktop control: the switch that gives sessions the `desktop` tool (off by default).
- * Changing a default never touches a running session.
+ * Card Language servers: type-check feedback after edits (docs/LSP_PLAN.md).
+ * Changing a default never touches a running session. Desktop control has its own page
+ * (DesktopSection).
  */
 export function DefaultsSection() {
   return (
     <>
       <ModelCard />
       <PermissionsCard />
-      <DesktopCard />
+      <LspCard />
     </>
   );
 }
@@ -103,26 +106,107 @@ export function PermissionsCard() {
 }
 
 /**
- * `[desktop] enabled`: sessions get the `desktop` tool (screenshots, mouse and keyboard). Which
- * apps are off-limits stays in config.toml (`deny_apps`, `allow_apps`).
+ * `[lsp]`: after an edit, the file's language server checks it and the model sees the errors.
+ * Servers run the project's code, so outside Auto mode they start only in trusted folders (added
+ * here or with "Trust folder" on an edit card). Which server runs, and how, stays in config.toml.
  */
-export function DesktopCard() {
+export function LspCard() {
   const config = useConfig();
-  const canWrite = useFeature('update_config') !== false && !!config;
+  const canWrite = useFeature('update_config') !== false && !!config?.lsp;
+  const [status, setStatus] = useState<LspStatusResult | null>(null);
+  const enabled = config?.lsp?.enabled ?? true;
+  const dirs = config?.lsp?.trusted_dirs ?? [];
+  useEffect(() => {
+    let live = true;
+    fetchLspStatus().then(
+      (s) => live && setStatus(s),
+      () => {},
+    );
+    return () => {
+      live = false;
+    };
+  }, [enabled, dirs.length]);
+  // Changed on the list as the daemon has it now: a folder added to config.toml by hand meanwhile stays.
+  const changeDirs = (change: (current: string[]) => string[] | null) =>
+    void saveSetting('the trusted folders', () =>
+      updateConfigFrom((c) => {
+        const next = change(c.lsp?.trusted_dirs ?? []);
+        return next ? { lsp: { trusted_dirs: next } } : null;
+      }),
+    );
+  const addFolder = async () => {
+    const dir = await getBridge().pickFolder({ title: 'Trust a folder for language servers' });
+    if (dir && !dirs.includes(dir)) changeDirs((current) => (current.includes(dir) ? null : [...current, dir]));
+  };
   return (
-    <SettingsCard id="defaults-desktop" title="Desktop control" description="Let models see and operate the apps on your screen.">
+    <SettingsCard id="defaults-lsp" title="Language servers" description="Type-check a file after the model edits it, so it sees its errors without a build.">
       <SetRow
-        row="desktop-control"
-        label="Desktop control"
-        help="Screenshots, mouse and keyboard on this computer. Asks before each new app unless the session is in Auto, never runs read-only, and never touches terminals, password managers, sign-in prompts or codado. Ctrl+Alt+Esc stops it."
+        row="language-servers"
+        label="Check edits"
+        help="rust-analyzer, typescript-language-server, pyright, gopls or clangd, when installed. A server runs the project's code (build scripts, plugins): in Auto mode it starts in any folder, otherwise only in the folders below."
       >
-        <Switch
-          label="Desktop control"
-          checked={config?.desktop?.enabled ?? false}
-          disabled={!canWrite}
-          onChange={(v) => void saveSetting('desktop control', () => updateConfig({ desktop: { enabled: v } }))}
-        />
+        <Switch label="Check edits" checked={enabled} disabled={!canWrite} onChange={(v) => void saveSetting('language servers', () => updateConfig({ lsp: { enabled: v } }))} />
       </SetRow>
+      <SetRow row="lsp-warnings" label="Warnings too" help="Tell the model about warnings, not only errors. The app shows them either way.">
+        <Switch label="Warnings too" checked={config?.lsp?.warnings ?? false} disabled={!canWrite || !enabled} onChange={(v) => void saveSetting('the warnings setting', () => updateConfig({ lsp: { warnings: v } }))} />
+      </SetRow>
+      <SetRow
+        row="lsp-trusted"
+        label="Trusted folders"
+        help="Language servers may run in these folders and everything below them, and they run the project's code there (build scripts, proc macros, the project's own TypeScript). The agent's own edits in a trusted folder can make that code run, in every mode, Accept edits included. Not your home folder or a drive root."
+        column
+      >
+        {dirs.length ? (
+          <ul className="m-0 flex list-none flex-col gap-1 p-0">
+            {dirs.map((d) => (
+              <li key={d} className="flex items-center gap-2 text-sm">
+                <code className="min-w-0 flex-1 truncate text-fg-2" title={d}>
+                  {d}
+                </code>
+                <IconButton label={`Stop trusting ${d}`} size={24} disabled={!canWrite} onClick={() => changeDirs((current) => current.filter((x) => x !== d))}>
+                  <X size={14} aria-hidden />
+                </IconButton>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="m-0 text-xs text-fg-3">None yet. An edit card offers "Trust folder" when a server could check the file.</p>
+        )}
+        <div>
+          <Button size="sm" variant="ghost" icon={<FolderPlus size={14} aria-hidden />} disabled={!canWrite} onClick={() => void addFolder()}>
+            Add folder…
+          </Button>
+        </div>
+      </SetRow>
+      {status ? (
+        <SetRow row="lsp-servers" label="Installed" help="Found on PATH, or set in config.toml ([lsp.servers.<language>])." column>
+          <ul className="m-0 flex list-none flex-col gap-1.5 p-0">
+            {status.languages.map((l) => {
+              const running = l.servers.filter((s) => s.state !== 'failed').length;
+              const failed = l.servers.find((s) => s.state === 'failed');
+              return (
+                <li key={l.language} className="flex items-baseline gap-2 text-sm">
+                  <span className="w-44 shrink-0 text-fg">{l.label}</span>
+                  {!l.enabled ? (
+                    <Tag tone="dashed">off</Tag>
+                  ) : l.path ? (
+                    <span className="min-w-0 flex-1 truncate text-fg-2" title={l.path}>
+                      {l.server}
+                      {running ? <span className="text-fg-3"> · {running} running</span> : null}
+                      {failed ? <span className="text-danger" title={failed.detail ?? undefined}> · failed</span> : null}
+                    </span>
+                  ) : (
+                    <span className="min-w-0 flex-1 truncate text-fg-3" title={l.install_hint}>
+                      not installed: <code>{l.install_hint}</code>
+                    </span>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </SetRow>
+      ) : null}
+      {!canWrite && config ? <Unsupported>This daemon can't change language servers from the app; they come from config.toml.</Unsupported> : null}
     </SettingsCard>
   );
 }

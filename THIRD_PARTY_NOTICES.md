@@ -14,7 +14,7 @@ Notes:
 - The desktop app is built on Electron (MIT), which bundles Chromium and Node.js; their notices ship
   with the app as `LICENSES.chromium.html` and `LICENSE` in the install folder.
 
-## Rust crates (390: 196 × MIT OR Apache-2.0, 97 × MIT, 15 × Unicode-3.0, 14 × Apache-2.0 OR MIT, 12 × MIT/Apache-2.0, 9 × Unlicense OR MIT, 7 × Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT, 6 × Zlib OR Apache-2.0 OR MIT, 3 × Apache-2.0, 3 × Apache-2.0 OR ISC OR MIT, 2 × BSL-1.0, 2 × MIT OR Zlib OR Apache-2.0, 2 × BSD-3-Clause OR Apache-2.0, 2 × MIT OR Apache-2.0 OR LGPL-2.1-or-later, 2 × ISC, 2 × Unlicense/MIT, 2 × MIT OR Apache-2.0 OR Zlib, 1 × 0BSD OR MIT OR Apache-2.0, 1 × ISC AND (Apache-2.0 OR ISC), 1 × ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0), 1 × (Apache-2.0 OR MIT) AND BSD-3-Clause, 1 × Apache-2.0 / MIT, 1 × Zlib, 1 × MIT AND BSD-3-Clause, 1 × Apache-2.0 OR BSL-1.0, 1 × Apache-2.0 OR GPL-2.0-only, 1 × Apache-2.0/MIT, 1 × BSD-3-Clause, 1 × (MIT OR Apache-2.0) AND Unicode-3.0, 1 × CDLA-Permissive-2.0, 1 × BSD-2-Clause OR Apache-2.0 OR MIT)
+## Rust crates (394: 198 × MIT OR Apache-2.0, 97 × MIT, 15 × Unicode-3.0, 14 × Apache-2.0 OR MIT, 14 × MIT/Apache-2.0, 9 × Unlicense OR MIT, 7 × Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT, 6 × Zlib OR Apache-2.0 OR MIT, 3 × Apache-2.0, 3 × Apache-2.0 OR ISC OR MIT, 2 × BSL-1.0, 2 × MIT OR Zlib OR Apache-2.0, 2 × BSD-3-Clause OR Apache-2.0, 2 × MIT OR Apache-2.0 OR LGPL-2.1-or-later, 2 × ISC, 2 × Unlicense/MIT, 2 × MIT OR Apache-2.0 OR Zlib, 1 × 0BSD OR MIT OR Apache-2.0, 1 × ISC AND (Apache-2.0 OR ISC), 1 × ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0), 1 × (Apache-2.0 OR MIT) AND BSD-3-Clause, 1 × Apache-2.0 / MIT, 1 × Zlib, 1 × MIT AND BSD-3-Clause, 1 × Apache-2.0 OR BSL-1.0, 1 × Apache-2.0 OR GPL-2.0-only, 1 × Apache-2.0/MIT, 1 × BSD-3-Clause, 1 × (MIT OR Apache-2.0) AND Unicode-3.0, 1 × CDLA-Permissive-2.0, 1 × BSD-2-Clause OR Apache-2.0 OR MIT)
 
 | Component | Version | License | Source |
 |---|---|---|---|
@@ -84,7 +84,7 @@ Notes:
 | data-encoding | 2.11.1 | MIT | https://github.com/ia0/data-encoding |
 | deranged | 0.5.9 | MIT OR Apache-2.0 | https://github.com/jhpratt/deranged |
 | derive_more | 2.1.1 | MIT | https://github.com/JelteF/derive_more |
-| digest | 0.10.7 | MIT OR Apache-2.0 | https://github.com/RustCrypto/traits |
+| digest | 0.10.7 | MIT OR Apache-2.0 | https://github.com/RustCrypto/traits (*) |
 | digest | 0.11.3 | MIT OR Apache-2.0 | https://github.com/RustCrypto/traits |
 | either | 1.19.0 | MIT OR Apache-2.0 | https://github.com/rayon-rs/either |
 | encoding_rs | 0.8.42 | (Apache-2.0 OR MIT) AND BSD-3-Clause | https://github.com/hsivonen/encoding_rs (*) |
@@ -129,6 +129,7 @@ Notes:
 | hashlink | 0.12.2 | MIT OR Apache-2.0 | https://github.com/djc/hashlink |
 | heck | 0.5.0 | MIT OR Apache-2.0 | https://github.com/withoutboats/heck |
 | hex | 0.4.3 | MIT OR Apache-2.0 | https://github.com/KokaKiwi/rust-hex |
+| hmac | 0.12.1 | MIT OR Apache-2.0 | https://github.com/RustCrypto/MACs |
 | html2text | 0.17.4 | MIT | https://github.com/jugglerchris/rust-html2text/ |
 | html5ever | 0.40.1 | MIT OR Apache-2.0 | https://github.com/servo/html5ever |
 | http | 1.5.0 | MIT OR Apache-2.0 | https://github.com/hyperium/http (*) |
@@ -223,6 +224,8 @@ Notes:
 | ppv-lite86 | 0.2.21 | MIT OR Apache-2.0 | https://github.com/cryptocorrosion/cryptocorrosion (*) |
 | precomputed-hash | 0.1.1 | MIT | https://github.com/emilio/precomputed-hash |
 | proc-macro2 | 1.0.107 | MIT OR Apache-2.0 | https://github.com/dtolnay/proc-macro2 (*) |
+| psl | 2.1.278 | MIT/Apache-2.0 | https://github.com/addr-rs/psl |
+| psl-types | 2.0.11 | MIT/Apache-2.0 | https://github.com/addr-rs/psl-types |
 | pulldown-cmark | 0.13.6 | MIT | https://github.com/raphlinus/pulldown-cmark |
 | pxfm | 0.1.30 | BSD-3-Clause OR Apache-2.0 | https://github.com/awxkee/pxfm |
 | quantette | 0.6.0 | MIT OR Apache-2.0 | https://github.com/IanManske/quantette |
@@ -272,6 +275,7 @@ Notes:
 | self_cell | 1.3.0 | Apache-2.0 OR GPL-2.0-only | https://github.com/Voultapher/self_cell |
 | serde | 1.0.230 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde (*) |
 | serde_core | 1.0.230 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde (*) |
+| serde_ignored | 0.1.14 | MIT OR Apache-2.0 | https://github.com/dtolnay/serde-ignored |
 | serde_json | 1.0.157 | MIT OR Apache-2.0 | https://github.com/serde-rs/json (*) |
 | serde_path_to_error | 0.1.20 | MIT OR Apache-2.0 | https://github.com/dtolnay/path-to-error |
 | serde_spanned | 1.1.2 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml |

@@ -5,10 +5,13 @@
 //! thin bars framing the controlled window. Their input region is empty (SHAPE), so clicks go
 //! through to whatever is below. X11 cannot keep a window out of screen captures, so the pill
 //! keeps clear of the controlled window (the top of its screen, else the bottom) and the bars sit
-//! just outside it. The hotkey is grabbed on the root window (`GrabKey`, also with Caps Lock and
-//! Num Lock on) only while the indicator shows.
+//! just outside it; captures grey out what of the indicator shows ([`shown_rects`]). The hotkey is
+//! grabbed on the root window (`GrabKey`, also with Caps Lock and Num Lock on) only while the
+//! indicator shows. It shows bright while a call acts and dimmed (grey) while the model thinks
+//! between the calls of a turn (`signal.rs` decides which); dimmed, the frame follows its window,
+//! and leaves it while it is minimized or once it closed.
 //!
-//! While it shows, the thread also counts the user's own input: XInput2 raw events, which name
+//! While a call acts, the thread also counts the user's own input: XInput2 raw events, which name
 //! the device each event came from. Injected input (XTEST, codado's or any other program's)
 //! comes from the server's XTEST devices; everything else is a person at a mouse or keyboard.
 //! Modifier keys alone do not count (they start the stop hotkey), nor does a mouse moving less
@@ -16,8 +19,10 @@
 //! input devices of its own (Xvfb, whose mouse and keyboard never send anything) gives no count,
 //! and the engine goes by the cursor and the idle time.
 
-use super::super::HOTKEY_PRESSES;
+use super::super::backend::Overlay;
 use super::super::geom::Rect;
+use super::super::signal::{self, Follow, WindowNow};
+use super::sys;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -28,14 +33,14 @@ use x11rb::protocol::Event;
 use x11rb::protocol::shape::{self, ConnectionExt as _};
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
-    AtomEnum, Char2b, ClipOrdering, ConfigureWindowAux, ConnectionExt as _, CreateGCAux, CreateWindowAux, EventMask, GrabMode, ModMask, PropMode, Rectangle,
-    StackMode, WindowClass,
+    AtomEnum, ChangeGCAux, ChangeWindowAttributesAux, Char2b, ClipOrdering, ConfigureWindowAux, ConnectionExt as _, CreateGCAux, CreateWindowAux, EventMask,
+    GrabMode, ModMask, PropMode, Rectangle, StackMode, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 enum Cmd {
-    Show { label: String, rect: Option<Rect>, screens: Vec<Rect> },
+    Show { o: Overlay, screens: Vec<Rect> },
     Hide,
 }
 
@@ -47,6 +52,8 @@ static DONE: AtomicU64 = AtomicU64::new(0);
 static HOTKEY_LABEL: Mutex<Option<String>> = Mutex::new(None);
 /// The indicator's windows, which the window list leaves out.
 static WINDOWS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// Where they show now (screen rectangles), which captures grey out.
+static SHOWN: Mutex<Vec<Rect>> = Mutex::new(Vec::new());
 /// The user's own input events counted so far, and whether they are being counted (raw events
 /// selected while the indicator shows, on a server with input devices of its own).
 static USER_INPUTS: AtomicU64 = AtomicU64::new(0);
@@ -60,8 +67,10 @@ const PILL_H: i32 = 30;
 const BAR: i32 = 3;
 const BG: u32 = 0x20_2020;
 const ACCENT: u32 = 0xFF_8C00;
+/// The accent while dimmed (the model thinks).
+const DIM: u32 = 0x80_8080;
 const TEXT: u32 = 0xFF_FFFF;
-/// How long `show` and `hide` wait for the thread (the hotkey grabbed or released).
+/// How long [`wait`] waits for the thread (the hotkey grabbed or released).
 const ACK_WAIT: Duration = Duration::from_millis(300);
 /// How often the thread looks for the hotkey and repaints while the indicator shows.
 const POLL: Duration = Duration::from_millis(15);
@@ -73,16 +82,33 @@ const BURST_GAP: Duration = Duration::from_millis(1000);
 /// Shift, Control, Meta, Alt, Super, Hyper (left and right) and AltGr: modifiers alone.
 const MODIFIER_KEYSYMS: &[u32] = &[0xffe1, 0xffe2, 0xffe3, 0xffe4, 0xffe7, 0xffe8, 0xffe9, 0xffea, 0xffeb, 0xffec, 0xffed, 0xffee, 0xfe03];
 
-/// Shows the indicator (starting its thread the first time) and waits briefly until it shows,
-/// so the hotkey works from the call's first step.
-pub fn show(label: &str, rect: Option<Rect>, screens: Vec<Rect>) {
-    send(Cmd::Show { label: label.to_owned(), rect, screens });
+/// Tells the indicator what to show (starting its thread the first time), without waiting:
+/// returns the command's number for [`wait`].
+pub fn post(o: Option<&Overlay>, screens: Vec<Rect>) -> u64 {
+    match o {
+        Some(o) => send(Cmd::Show { o: o.clone(), screens }),
+        None if TX.get().is_some() => send(Cmd::Hide),
+        None => 0,
+    }
 }
 
-pub fn hide() {
-    if TX.get().is_some() {
-        send(Cmd::Hide);
+/// Waits briefly until the indicator carried out command `n`, so the hotkey works from the
+/// call's first step.
+pub fn wait(n: u64) {
+    let until = Instant::now() + ACK_WAIT;
+    while DONE.load(Ordering::SeqCst) < n && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(2));
     }
+}
+
+/// Hides the indicator (without waiting).
+pub fn hide() {
+    post(None, Vec::new());
+}
+
+/// Where the indicator shows now (screen rectangles).
+pub fn shown_rects() -> Vec<Rect> {
+    SHOWN.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// The stop hotkey as the indicator names it.
@@ -100,20 +126,19 @@ pub fn windows() -> HashSet<u32> {
     WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect()
 }
 
-fn send(cmd: Cmd) {
+fn send(cmd: Cmd) -> u64 {
     let tx = TX.get_or_init(|| {
         let (tx, rx) = channel::<(u64, Cmd)>();
         let _ = std::thread::Builder::new().name("codado-desktop-overlay".into()).spawn(move || run(rx));
         Mutex::new(tx)
     });
+    let tx = tx.lock().unwrap_or_else(|e| e.into_inner());
     let n = SENT.fetch_add(1, Ordering::SeqCst) + 1;
-    if tx.lock().unwrap_or_else(|e| e.into_inner()).send((n, cmd)).is_err() {
-        return;
-    }
-    let until = Instant::now() + ACK_WAIT;
-    while DONE.load(Ordering::SeqCst) < n && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    if tx.send((n, cmd)).is_err() { 0 } else { n }
+}
+
+fn publish(rects: Vec<Rect>) {
+    *SHOWN.lock().unwrap_or_else(|e| e.into_inner()) = rects;
 }
 
 fn run(rx: Receiver<(u64, Cmd)>) {
@@ -134,13 +159,13 @@ fn run(rx: Receiver<(u64, Cmd)>) {
         };
         if let Some((n, cmd)) = msg {
             match cmd {
-                Cmd::Show { label, rect, screens } => {
+                Cmd::Show { o, screens } => {
                     // Connect the first time, and again after the X server went away.
                     for _ in 0..2 {
                         if ind.is_none() {
                             ind = Indicator::new().ok();
                         }
-                        match ind.as_mut().map(|i| i.show(&label, rect, &screens)) {
+                        match ind.as_mut().map(|i| i.show(&o, &screens)) {
                             Some(Ok(())) => break,
                             Some(Err(_)) => ind = None,
                             None => break,
@@ -157,13 +182,17 @@ fn run(rx: Receiver<(u64, Cmd)>) {
                     showing = false;
                 }
             }
-            DONE.store(n, Ordering::SeqCst);
+            if ind.is_none() {
+                publish(Vec::new());
+            }
+            DONE.fetch_max(n, Ordering::SeqCst);
         }
         if let Some(i) = ind.as_mut()
             && i.pump().is_err()
         {
             ind = None;
             showing = false;
+            publish(Vec::new());
         }
     }
 }
@@ -184,9 +213,21 @@ struct Indicator {
     gc_bg: u32,
     gc_text: u32,
     gc_accent: u32,
+    /// The accent's pixel value bright and dimmed, and which shows (`None`: not set yet).
+    accent: (u32, u32),
+    acting: Option<bool>,
     font: Option<Font>,
     text: Vec<Char2b>,
     pill_w: i32,
+    /// Where the pill is, the screens it goes on, and the rectangle the frame is around.
+    pill_at: Rect,
+    screens: Vec<Rect>,
+    framed: Option<Rect>,
+    /// Dimmed: the window the frame follows, when it last looked, and a connection of its own
+    /// to look with (opened on first use).
+    follow: Option<u64>,
+    last_follow: Instant,
+    looker: Option<(sys::X, sys::ProcessNames)>,
     /// The grabbed hotkey: (keycode, Ctrl+Alt mask), and every modifier combination grabbed.
     hotkey: Option<(u8, u16)>,
     grabbed: Vec<u16>,
@@ -332,6 +373,7 @@ impl Indicator {
             Ok(id)
         };
         let (gc_bg, gc_text, gc_accent) = (gc(BG)?, gc(TEXT)?, gc(ACCENT)?);
+        let accent = (pixel(ACCENT), pixel(DIM));
 
         // Which modifier bits Alt and Num Lock are on (usually Mod1 and Mod2).
         let (mut alt_mask, mut num_mask) = (u16::from(ModMask::M1), u16::from(ModMask::M2));
@@ -367,9 +409,17 @@ impl Indicator {
             gc_bg,
             gc_text,
             gc_accent,
+            accent,
+            acting: None,
             font,
             text: Vec::new(),
             pill_w: 260,
+            pill_at: Rect::default(),
+            screens: Vec::new(),
+            framed: None,
+            follow: None,
+            last_follow: Instant::now(),
+            looker: None,
             hotkey: None,
             grabbed: Vec::new(),
             alt_mask,
@@ -498,15 +548,80 @@ impl Indicator {
         Ok(())
     }
 
-    fn show(&mut self, label: &str, rect: Option<Rect>, screens: &[Rect]) -> Res<()> {
+    /// Where the pill goes: centred at the top of the screen the frame is on, or at the bottom
+    /// when the top would cover the framed window (screenshots of it then do not show the pill).
+    fn pill_rect(&self, rect: Option<Rect>) -> Rect {
+        let screen = rect
+            .and_then(|r| self.screens.iter().find(|s| s.contains(r.center())).copied())
+            .or_else(|| self.screens.first().copied())
+            .unwrap_or(Rect::new(0, 0, 1280, 720));
+        let w = self.pill_w.min((screen.w - 40).max(260));
+        let x = screen.x + (screen.w - w) / 2;
+        let top = Rect::new(x, screen.y + 6, w, PILL_H);
+        let bottom = Rect::new(x, screen.bottom() - 6 - PILL_H, w, PILL_H);
+        match rect {
+            Some(r) => {
+                let around = Rect::new(r.x - BAR - 2, r.y - BAR - 2, r.w + 2 * BAR + 4, r.h + 2 * BAR + 4);
+                if !top.intersect(&around).is_empty() && bottom.intersect(&around).is_empty() { bottom } else { top }
+            }
+            None => top,
+        }
+    }
+
+    /// The bars around `r` (none: unmapped).
+    fn bar_rects(r: Option<Rect>) -> Vec<Rect> {
+        match r {
+            Some(r) if !r.is_empty() => vec![
+                Rect::new(r.x - BAR, r.y - BAR, r.w + 2 * BAR, BAR),
+                Rect::new(r.x - BAR, r.bottom(), r.w + 2 * BAR, BAR),
+                Rect::new(r.x - BAR, r.y, BAR, r.h),
+                Rect::new(r.right(), r.y, BAR, r.h),
+            ],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Puts the pill and the frame where they go for `rect`, and tells captures where they are.
+    fn arrange(&mut self, rect: Option<Rect>) -> Res<()> {
+        let pill = self.pill_rect(rect);
+        self.place(self.pill, pill)?;
+        self.pill_at = pill;
+        let bars = Self::bar_rects(rect);
+        if bars.is_empty() {
+            for b in self.bars {
+                self.conn.unmap_window(b)?;
+            }
+        } else {
+            for (w, r) in self.bars.into_iter().zip(&bars) {
+                self.place(w, *r)?;
+            }
+        }
+        self.framed = rect.filter(|r| !r.is_empty());
+        publish(std::iter::once(pill).chain(bars).collect());
+        Ok(())
+    }
+
+    /// Bright (a call acts) or dimmed (the model thinks).
+    fn set_look(&mut self, acting: bool) -> Res<()> {
+        if self.acting == Some(acting) {
+            return Ok(());
+        }
+        let px = if acting { self.accent.0 } else { self.accent.1 };
+        self.conn.change_gc(self.gc_accent, &ChangeGCAux::new().foreground(px))?;
+        for b in self.bars {
+            self.conn.change_window_attributes(b, &ChangeWindowAttributesAux::new().background_pixel(px))?;
+            self.conn.clear_area(false, b, 0, 0, 0, 0)?;
+        }
+        self.acting = Some(acting);
+        Ok(())
+    }
+
+    fn show(&mut self, o: &Overlay, screens: &[Rect]) -> Res<()> {
         if self.hotkey.is_none() {
             self.grab()?;
         }
         let key = HOTKEY_LABEL.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let text = match key {
-            Some(k) => format!("codado is controlling {label}  \u{b7}  {k} stops it"),
-            None => format!("codado is controlling {label}  \u{b7}  move the mouse to stop it"),
-        };
+        let text = signal::pill_text(o, key.as_deref());
         let wide = self.font.as_ref().is_some_and(|f| f.wide);
         self.text = text
             .encode_utf16()
@@ -518,45 +633,45 @@ impl Indicator {
             Some(f) => self.conn.query_text_extents(f.id, &self.text)?.reply()?.overall_width,
             None => 0,
         };
-        let screen = rect
-            .and_then(|r| screens.iter().find(|s| s.contains(r.center())).copied())
-            .or_else(|| screens.first().copied())
-            .unwrap_or(Rect::new(0, 0, 1280, 720));
-        let w = (text_w + 48).clamp(260, (screen.w - 40).max(260));
-        self.pill_w = w;
-        let x = screen.x + (screen.w - w) / 2;
-        let top = Rect::new(x, screen.y + 6, w, PILL_H);
-        let bottom = Rect::new(x, screen.bottom() - 6 - PILL_H, w, PILL_H);
-        // Out of the controlled window's way, so screenshots of it do not show the pill.
-        let pill = match rect {
-            Some(r) => {
-                let around = Rect::new(r.x - BAR - 2, r.y - BAR - 2, r.w + 2 * BAR + 4, r.h + 2 * BAR + 4);
-                if !top.intersect(&around).is_empty() && bottom.intersect(&around).is_empty() { bottom } else { top }
-            }
-            None => top,
-        };
-        self.place(self.pill, pill)?;
-        match rect {
-            Some(r) if !r.is_empty() => {
-                self.place(self.bars[0], Rect::new(r.x - BAR, r.y - BAR, r.w + 2 * BAR, BAR))?;
-                self.place(self.bars[1], Rect::new(r.x - BAR, r.bottom(), r.w + 2 * BAR, BAR))?;
-                self.place(self.bars[2], Rect::new(r.x - BAR, r.y, BAR, r.h))?;
-                self.place(self.bars[3], Rect::new(r.right(), r.y, BAR, r.h))?;
-            }
-            _ => {
-                for b in self.bars {
-                    self.conn.unmap_window(b)?;
-                }
-            }
-        }
+        self.screens = screens.to_vec();
+        self.pill_w = (text_w + 48).max(260);
+        self.set_look(o.acting)?;
+        self.arrange(o.rect)?;
+        self.pill_w = self.pill_at.w;
         self.draw()?;
-        self.watch_input(true)?;
+        // The user's input stops a call only while one acts: moving the mouse while the model
+        // thinks is not taking over.
+        self.watch_input(o.acting)?;
         self.shown = true;
+        self.follow = if o.acting { None } else { o.window };
         self.last_raise = Instant::now();
+        self.last_follow = Instant::now();
         // Round trip: the grab, the windows and the input watch are in place before the call
         // goes on.
         self.conn.get_input_focus()?.reply()?;
         Ok(())
+    }
+
+    /// Dimmed: the frame goes where its window went (and the pill out of its way).
+    fn follow_window(&mut self) -> Res<()> {
+        let Some(id) = self.follow else { return Ok(()) };
+        if self.looker.as_ref().is_none_or(|(x, _)| !x.alive()) {
+            self.looker = sys::X::connect().ok().map(|x| (x, sys::ProcessNames::default()));
+        }
+        let Some((x, names)) = self.looker.as_mut() else { return Ok(()) };
+        let now = match x.list(names, &windows()) {
+            Ok(list) => list.into_iter().find(|w| w.info.id == id).map(|w| WindowNow { rect: w.info.rect, visible: !w.info.minimized }),
+            Err(_) => {
+                self.looker = None;
+                return Ok(());
+            }
+        };
+        match signal::follow(self.framed, now) {
+            Follow::Stay => return Ok(()),
+            Follow::Move(r) => self.arrange(Some(r))?,
+            Follow::Hide => self.arrange(None)?,
+        }
+        self.draw()
     }
 
     fn draw(&self) -> Res<()> {
@@ -574,6 +689,7 @@ impl Indicator {
     }
 
     fn hide(&mut self) -> Res<()> {
+        publish(Vec::new());
         self.conn.unmap_window(self.pill)?;
         for b in self.bars {
             self.conn.unmap_window(b)?;
@@ -581,6 +697,8 @@ impl Indicator {
         self.ungrab()?;
         self.watch_input(false)?;
         self.shown = false;
+        self.follow = None;
+        self.framed = None;
         self.conn.get_input_focus()?.reply()?;
         Ok(())
     }
@@ -618,7 +736,7 @@ impl Indicator {
                         && e.detail == code
                         && u16::from(e.state) & mods == mods
                     {
-                        HOTKEY_PRESSES.fetch_add(1, Ordering::SeqCst);
+                        signal::hotkey_pressed();
                     }
                 }
                 Event::Expose(e) if e.window == self.pill && e.count == 0 => redraw = true,
@@ -643,6 +761,10 @@ impl Indicator {
         if self.shown {
             if redraw {
                 self.draw()?;
+            }
+            if self.follow.is_some() && self.last_follow.elapsed() >= Duration::from_millis(signal::FOLLOW_MS) {
+                self.last_follow = Instant::now();
+                self.follow_window()?;
             }
             if self.last_raise.elapsed() > Duration::from_millis(500) {
                 for w in std::iter::once(self.pill).chain(self.bars) {

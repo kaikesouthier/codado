@@ -547,6 +547,20 @@ pub struct PermissionRequest {
     #[serde(default)]
     pub pattern: Option<String>,
     pub created_at: i64,
+    /// Other things `allow_always` can remember for this call, besides `pattern` (an MCP tool:
+    /// every tool of its server). The client sends the one the user picked as
+    /// `respond_permission.pattern`. Empty for most calls.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub always_options: Vec<AlwaysOption>,
+}
+
+/// A wider "allow always" a permission prompt can offer (see [`PermissionRequest::always_options`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlwaysOption {
+    /// What to send back as `respond_permission.pattern`.
+    pub pattern: String,
+    /// The button's text, e.g. "Always allow every tool of github".
+    pub label: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -31,6 +31,8 @@ pub enum Later {
     LateOwnInput,
     /// An element appears.
     Element(FakeElement),
+    /// Another window takes the foreground (the app closed, another app's window opened).
+    Focus(u64),
 }
 
 pub struct FakeDesktop {
@@ -47,6 +49,8 @@ pub struct FakeDesktop {
     pub elevated: Vec<u32>,
     pub overlays: Vec<Option<Overlay>>,
     pub later: Vec<(u64, Later)>,
+    /// Happens as soon as codado sends this input event (as logged in `events`).
+    pub on_input: Vec<(String, Later)>,
     pub released: Vec<u64>,
     /// `activate` fails to bring windows forward (focus stealing prevention).
     pub refuse_activate: bool,
@@ -74,6 +78,7 @@ impl FakeDesktop {
             elevated: Vec::new(),
             overlays: Vec::new(),
             later: Vec::new(),
+            on_input: Vec::new(),
             released: Vec::new(),
             refuse_activate: false,
             user_inputs: None,
@@ -116,24 +121,40 @@ impl FakeDesktop {
         let (due, rest): (Vec<_>, Vec<_>) = self.later.drain(..).partition(|(t, _)| *t <= now);
         self.later = rest;
         for (t, l) in due {
-            match l {
-                Later::UserMoves(p) => {
-                    self.cursor = p;
-                    self.last_input = t;
-                    if let Some(n) = self.user_inputs.as_mut() {
-                        *n += 1;
-                    }
+            self.happen(t, l);
+        }
+    }
+
+    fn happen(&mut self, t: u64, l: Later) {
+        match l {
+            Later::UserMoves(p) => {
+                self.cursor = p;
+                self.last_input = t;
+                if let Some(n) = self.user_inputs.as_mut() {
+                    *n += 1;
                 }
-                Later::AppWarps(p) => self.cursor = p,
-                Later::LateOwnInput => self.last_input = t + 1,
-                Later::Element(e) => self.elements.push(e),
+            }
+            Later::AppWarps(p) => self.cursor = p,
+            Later::LateOwnInput => self.last_input = t + 1,
+            Later::Element(e) => self.elements.push(e),
+            Later::Focus(id) => {
+                if let Some(i) = self.windows.iter().position(|w| w.info.id == id) {
+                    let w = self.windows.remove(i);
+                    self.windows.insert(0, w);
+                }
+                self.foreground = Some(id);
             }
         }
     }
 
     fn input(&mut self, what: String) {
+        let (due, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.on_input).into_iter().partition(|(e, _)| *e == what);
+        self.on_input = rest;
         self.events.push(what);
         self.last_input = self.now;
+        for (_, l) in due {
+            self.happen(self.now, l);
+        }
     }
 
     fn top_at(&self, p: Point) -> Option<&FakeWindow> {

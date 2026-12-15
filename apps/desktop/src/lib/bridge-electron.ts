@@ -120,6 +120,17 @@ export function createElectronBridge(api: CodadoPreloadApi): Bridge {
     restartDaemon: () => api.restartDaemon(),
     planDaemonRestart: () => api.planDaemonRestart(),
     restartDaemonWithHandoff: () => api.restartDaemonWithHandoff(),
+    updates:
+      typeof api.getUpdateState === 'function'
+        ? {
+            getState: () => api.getUpdateState(),
+            check: () => api.checkForUpdates(),
+            install: () => api.installUpdate(),
+            dismissNotice: () => api.dismissUpdateNotice(),
+            relaunch: () => api.relaunchApp(),
+            onState: (cb) => api.onUpdateState(cb),
+          }
+        : undefined,
     window: {
       minimize: () => api.window.minimize(),
       maximizeToggle: () => api.window.maximizeToggle(),

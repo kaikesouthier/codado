@@ -6,6 +6,7 @@
 //!   codado sessions [--json]                                                     → list sessions
 //!   codado stop [--now]                                                          → stop the daemon
 //!   codado upgrade                                                               → live-replace the running daemon
+//!   codado update [--check] [--json]                                             → is a newer release out?
 //!   codado version [--json]                                                      → version and build commit
 //!   codado providers [list|presets|add|remove|test]                              → model providers
 
@@ -17,6 +18,7 @@ mod logging;
 mod manage;
 mod providers;
 mod term;
+mod update;
 
 use anyhow::Context;
 use clap::Parser;
@@ -39,7 +41,22 @@ fn main() -> ExitCode {
     }
 }
 
+/// Says so on stderr when codado runs inside a packaged Windows app's container: that codado reads
+/// another config.toml and keeps other sessions than one started from an ordinary terminal.
+fn warn_if_in_app_container() {
+    if let Some(package) = codado_core::paths::app_container() {
+        eprintln!("codado: warning: {}", fmt::sanitize_text(&codado_core::paths::app_container_note(&package)));
+    }
+}
+
 fn dispatch(cli: Cli) -> anyhow::Result<ExitCode> {
+    // The status and management commands (the TUI and `run` have their own output to keep clean).
+    if matches!(
+        cli.command,
+        Some(Cmd::Daemon(_) | Cmd::Sessions(_) | Cmd::Stop(_) | Cmd::Upgrade | Cmd::Update(_) | Cmd::Version(_) | Cmd::Providers { .. })
+    ) {
+        warn_if_in_app_container();
+    }
     match cli.command {
         None => tui(cli.tui),
         Some(Cmd::Daemon(args)) if args.detach => {
@@ -69,6 +86,10 @@ fn dispatch(cli: Cli) -> anyhow::Result<ExitCode> {
         Some(Cmd::Upgrade) => {
             let _log = logging::init(LogMode::Cli);
             block_on(manage::upgrade())
+        }
+        Some(Cmd::Update(args)) => {
+            let _log = logging::init(LogMode::Cli);
+            block_on(update::run(&args))
         }
         Some(Cmd::Version(args)) => {
             buildinfo::print(args.json);

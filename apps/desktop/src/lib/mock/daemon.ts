@@ -5,17 +5,27 @@
  * text at a configurable token rate and drive tool calls through their states, including
  * permission requests. Owner: data lane.
  */
-import { compactionFromMeta, defaultWatchSettings, emptyUsageTotals, ProtocolError, watchFromMeta, WatchStatusSchema, withWatch } from '../protocol/schemas';
+import { agentFromMeta, agentOptionsFromMeta, compactionFromMeta, defaultWatchSettings, emptyUsageTotals, fileRewindsFromMeta, ProtocolError, watchFromMeta, WatchStatusSchema, withWatch } from '../protocol/schemas';
 import {
   COMPACTION_META_KEY,
+  FEATURE_ABORT_KEEP_AGENTS,
   FEATURE_CLIENT_MSG_ID,
+  FEATURE_SAFETY_EXACT,
+  FILE_REWINDS_META_KEY,
   isSessionLevelEvent,
   type AbortResult,
   type BuildInfo,
   type Command,
+  type CommandOf,
   type CompactionState,
   type CompactSessionResult,
   type DiscardMessagesResult,
+  type DiscardScope,
+  type FileRewindPreview,
+  type FileRewindRecord,
+  type MessageId,
+  type RewindFile,
+  type RewindFilesResult,
   type ForkSessionResult,
   type MessageDraft,
   type RestoreMessagesResult,
@@ -33,10 +43,24 @@ import {
   type ToolCallPart,
   type JsonValue,
   type SearchEngineStatus,
+  type LspLanguageStatus,
+  type LspStatusResult,
+  type DesktopActivityEntry,
   type WatchStatus,
+  type BrowserLogin,
+  type BrowserStatusResult,
+  type FoundBrowser,
+  type SolverStatus,
+  type BrowserInputEvent,
+  type BrowserViewDialog,
+  type BrowserViewState,
+  type BrowserViewTab,
 } from '../protocol/types';
 import { isHiddenSession } from '../agents';
+import { relativeToCwd } from '../format';
 import { countDiff } from '../tools';
+import { fakeScreenshot } from './png';
+import { isMcpCommand, MockMcp } from './mcp';
 import { buildWorld, MOCK_PRESETS, mkSession, mockId, output, S1_LIVE_CONTINUATION, S1_LIVE_THINKING, type MockSessionState, type MockWorld, type Scenario } from './fixtures';
 
 export interface MockDaemonOptions {
@@ -50,6 +74,8 @@ export interface MockDaemonOptions {
   /** Simulated round-trip latency for responses in ms (default 4). */
   latencyMs?: number;
   now?: number;
+  /** `hello.app_container`: the daemon runs inside a packaged Windows app (Settings › Daemon warns). */
+  appContainer?: string;
 }
 
 class Aborted extends Error {}
@@ -120,6 +146,119 @@ function turnRange(messages: readonly Message[], at: number): [number, number] {
   return [from, to];
 }
 
+/** The mock's diff of an agent's worktree. */
+const MOCK_WORKTREE_PATCH = [
+  'diff --git a/src/retry.rs b/src/retry.rs',
+  'index 1111111..2222222 100644',
+  '--- a/src/retry.rs',
+  '+++ b/src/retry.rs',
+  '@@ -1,4 +1,6 @@',
+  ' pub fn retries() -> u32 {',
+  '-    3',
+  '+    // Configurable since the agent changed it.',
+  '+    std::env::var("RETRIES").ok().and_then(|v| v.parse().ok())',
+  '+        .unwrap_or(3)',
+  ' }',
+  '',
+].join('\n');
+
+// ---- rewinding files (docs/CHECKPOINTS_PLAN.md) ----
+// The mock has no disk: a file's history is the completed `edit`/`write` calls that touched it,
+// their diffs give what a rewind would put back, and a standing rewind makes a file "already as it
+// was". A `.toml` file plays the one a formatter changed after the agent (a conflict).
+
+/** A change the mock "recorded": one completed `edit` / `write` call. */
+interface MockFileChange {
+  path: string;
+  display: string;
+  diff: string | null;
+  created: boolean;
+}
+
+/** A rewind the mock applied: the files it changed, as its own preview showed them (for the undo). */
+interface MockRewind {
+  id: string;
+  sid: SessionId;
+  undone: boolean;
+  files: RewindFile[];
+}
+
+const BINARY_FILE = /\.(png|jpe?g|gif|webp|ico|bin|pdf|zip|woff2?)$/i;
+
+/** The given diffs undone, newest first, as one diff from "now" to "before them". */
+function reverseDiffs(diffs: readonly string[], display: string): string {
+  const out = [`--- ${display}`, `+++ ${display}`];
+  for (const diff of [...diffs].reverse()) {
+    let dels: string[] = [];
+    let adds: string[] = [];
+    const flush = () => {
+      out.push(...dels, ...adds);
+      dels = [];
+      adds = [];
+    };
+    let inHunk = false;
+    for (const l of diff.replace(/\r\n/g, '\n').split('\n')) {
+      if (l.startsWith('@@')) {
+        flush();
+        inHunk = true;
+        out.push(l.replace(/^@@ -(\S+) \+(\S+) @@/, '@@ -$2 +$1 @@'));
+      } else if (!inHunk) continue;
+      else if (l.startsWith('+')) dels.push(`-${l.slice(1)}`);
+      else if (l.startsWith('-')) adds.push(`+${l.slice(1)}`);
+      else {
+        flush();
+        if (l) out.push(l);
+      }
+    }
+    flush();
+  }
+  return `${out.join('\n')}\n`;
+}
+
+/** Bytes of each side of a diff (context counts on both). */
+function diffSides(diff: string): { now: number; after: number } {
+  let now = 0;
+  let after = 0;
+  for (const l of diff.split('\n')) {
+    if (l.startsWith('---') || l.startsWith('+++') || l.startsWith('@@')) continue;
+    const n = l.length; // the sign stands in for the line break
+    if (l.startsWith('-')) now += n;
+    else if (l.startsWith('+')) after += n;
+    else if (l) (now += n), (after += n);
+  }
+  return { now, after };
+}
+
+function absolutePath(cwd: string, rel: string): string {
+  if (/^([A-Za-z]:[\\/]|[\\/])/.test(rel)) return rel;
+  const sep = cwd.includes('\\') ? '\\' : '/';
+  return `${cwd.replace(/[\\/]+$/, '')}${sep}${rel.replace(/[\\/]/g, sep)}`;
+}
+
+/** The completed `edit` / `write` calls and the commands (`shell`) of some messages. */
+function changesIn(messages: readonly Message[], cwd: string): { changes: MockFileChange[]; commands: string[] } {
+  const changes: MockFileChange[] = [];
+  const commands: string[] = [];
+  for (const m of messages) {
+    for (const p of m.parts) {
+      if (p.type !== 'tool_call') continue;
+      let input: Record<string, unknown> = {};
+      try {
+        input = JSON.parse(p.input) as Record<string, unknown>;
+      } catch {
+        /* cut off while streaming */
+      }
+      if (p.name === 'shell' && ['completed', 'error', 'aborted'].includes(p.state) && typeof input.command === 'string') commands.push(input.command);
+      if ((p.name !== 'edit' && p.name !== 'write') || p.state !== 'completed') continue;
+      const md = (p.output?.metadata ?? {}) as { path?: unknown; diff?: unknown; created?: unknown };
+      const rel = typeof md.path === 'string' ? md.path : typeof input.path === 'string' ? input.path : null;
+      if (!rel) continue;
+      changes.push({ path: absolutePath(cwd, rel), display: relativeToCwd(rel, cwd), diff: typeof md.diff === 'string' ? md.diff : null, created: md.created === true });
+    }
+  }
+  return { changes, commands };
+}
+
 export class MockDaemon {
   readonly world: MockWorld;
   /** Which daemon this is: a simulated restart (Settings › Daemon & about) changes all four. */
@@ -129,21 +268,52 @@ export class MockDaemon {
   build: BuildInfo = { commit: '05eba1b2c3d4', commit_time: 1_796_083_200, dirty: false };
   private readonly listeners = new Set<(ev: Event) => void>();
   private readonly searchKeys = new Map<string, string>();
+  /** The `browser` tool's side (Settings › Browser); tests reshape it (no browser found, a slow download). */
+  readonly browser: MockBrowserState = initialBrowserState();
+  /** The browser pane's side (`browser_view` and friends); tests reshape it with `setBrowserView`. */
+  readonly view: MockBrowserView = { dock: false, headless: false, sessions: new Map(), viewing: null, frame: 0, acked: 0, pendingFrame: false, inputs: [], windows: [] };
+  /** What `desktop_activity` answers, newest first; null: a few calls made up from the first sessions. Tests replace it. */
+  desktopLog: DesktopActivityEntry[] | null = null;
+  private mcp: MockMcp | null = null;
   private readonly subscribed = new Set<SessionId>();
   private readonly turns = new Map<SessionId, AbortController>();
   private readonly permissionWaiters = new Map<string, (d: { decision: PermissionDecision; note: string | null }) => void>();
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
-  private readonly opts: Required<Omit<MockDaemonOptions, 'now' | 'scenario'>>;
+  private readonly opts: Required<Omit<MockDaemonOptions, 'now' | 'scenario' | 'appContainer'>>;
   private stopped = false;
   /** Failed attempts per session for the `[scenario:error-…]` prompts (codado-mock semantics: the retry succeeds). */
   private readonly failures = new Map<SessionId, number>();
+  /** Applied file rewinds by id (their undo needs what they changed). */
+  private readonly rewinds = new Map<string, MockRewind>();
 
   constructor(options: MockDaemonOptions = {}) {
     const scenario = (['main', 'empty', 'long', 'idle', 'permission', 'states', 'fresh'].includes(options.scenario ?? '') ? options.scenario : 'main') as Scenario;
     this.world = buildWorld(scenario, options.now ?? Date.now());
     this.startedAt = this.world.now - (3 * 24 + 4) * 3_600_000;
+    this.appContainer = options.appContainer ?? null;
     this.opts = { stream: options.stream ?? true, speed: options.speed ?? 1, tokensPerSecond: options.tokensPerSecond ?? 300, latencyMs: options.latencyMs ?? 4 };
     if (this.opts.stream) this.startBackground();
+  }
+
+  /**
+   * The packaged Windows app the daemon runs inside (`hello.app_container`); tests set it to see
+   * Settings › Daemon warn about it.
+   */
+  appContainer: string | null = null;
+
+  /** `hello.features` as the app's connection reports them; tests take some away (an older daemon). */
+  features: string[] = [FEATURE_CLIENT_MSG_ID, FEATURE_ABORT_KEEP_AGENTS, FEATURE_SAFETY_EXACT];
+
+  /**
+   * config.toml edited by hand: `change` applies to the settings, which move one revision on (a
+   * change the app built earlier is then `stale`). With `announce`, clients hear of it at once (the
+   * real daemon's watcher takes up to a second).
+   */
+  handEditConfig(change: (config: ConfigView) => void, announce = false): void {
+    const w = this.world;
+    change(w.config);
+    w.config.revision = (w.config.revision ?? 0) + 1;
+    if (announce) this.emit({ type: 'config_updated', config: clone(w.config) });
   }
 
   // ------------------------------------------------------------------ plumbing
@@ -166,6 +336,129 @@ export class MockDaemon {
     if (!isSessionLevelEvent(ev) && !(sid && this.subscribed.has(sid))) return;
     const copy = clone(ev);
     for (const cb of this.listeners) cb(copy);
+  }
+
+  /** The browser pane's events go to the viewing connection whatever it subscribed (like the daemon). */
+  private emitView(ev: EventOfView): void {
+    if (this.stopped) return;
+    const copy = clone(ev);
+    for (const cb of this.listeners) cb(copy);
+  }
+
+  private defer(fn: () => void, ms = 0): void {
+    const t = setTimeout(() => {
+      this.timers.delete(t);
+      if (!this.stopped) fn();
+    }, ms);
+    this.timers.add(t);
+  }
+
+  // ------------------------------------------------------------------ the browser pane
+
+  /** `browser_view_state` for a session (what `browser_view` and `browser_window` answer). */
+  browserViewState(sid: SessionId | null): BrowserViewState {
+    const v = this.view;
+    const s = sid ? v.sessions.get(sid) : undefined;
+    const want = v.viewing && v.viewing.session === sid ? v.viewing.tab : null;
+    const viewing = want && s?.tabs.some((t) => t.name === want) ? want : (s?.current ?? null);
+    return {
+      session_id: sid,
+      running: !!s && s.tabs.length > 0,
+      tabs: clone(s?.tabs ?? []),
+      current: s?.current ?? null,
+      viewing,
+      headless: v.headless,
+      docked: v.dock && !!s && !s.popped,
+      popped: !!s?.popped,
+      busy: !!s?.busy,
+      handoff: !!s?.handoff,
+      dialog: s?.dialog ? clone(s.dialog) : null,
+    };
+  }
+
+  /**
+   * Change a session's browser as the agent would (tabs, the current tab, busy, a hand-off, a
+   * dialog); the viewing connection gets the new state and a fresh frame. Tests and the
+   * `[scenario:browser]` turn use it.
+   */
+  setBrowserView(sid: SessionId, patch: Partial<MockBrowserViewSession>): void {
+    const cur = this.view.sessions.get(sid) ?? { tabs: [], current: null, popped: false, busy: false, handoff: false, dialog: null };
+    this.view.sessions.set(sid, { ...cur, ...clone(patch) });
+    this.viewChanged(sid);
+  }
+
+  /** Send the viewer a frame now (tests): one in flight, like the daemon. */
+  sendBrowserFrame(): void {
+    this.view.pendingFrame = true;
+    this.pumpFrame();
+  }
+
+  private viewChanged(sid: SessionId, frame = true): void {
+    const v = this.view.viewing;
+    if (!v || v.session !== sid) return;
+    this.emitView({ type: 'browser_view_state', state: this.browserViewState(sid) });
+    if (frame) this.sendBrowserFrame();
+  }
+
+  private pumpFrame(): void {
+    const v = this.view;
+    const at = v.viewing;
+    if (!at || !v.pendingFrame || v.frame > v.acked) return;
+    const state = this.browserViewState(at.session);
+    const tab = state.tabs.find((t) => t.name === state.viewing);
+    // A popped-out window shows itself (no frames), unless the browser has no windows.
+    if (!tab || (state.popped && !state.headless)) return;
+    v.pendingFrame = false;
+    v.frame += 1;
+    const width = at.width || 1280;
+    const height = at.height || 800;
+    // A quarter-size picture: the pane scales it up (the real daemon sends the device pixels).
+    const png = fakeScreenshot(Math.max(8, Math.round(width / 4)), Math.max(8, Math.round(height / 4)), tab.url.length + v.frame);
+    this.emitView({ type: 'browser_frame', session_id: at.session, tab: tab.name, frame: v.frame, data: base64(png), width, height });
+  }
+
+  private browserInput(sid: SessionId, tab: string | null, input: BrowserInputEvent): void {
+    this.view.inputs.push({ session: sid, tab, input: clone(input) });
+    const s = this.view.sessions.get(sid);
+    if (!s) return;
+    const name = tab ?? this.browserViewState(sid).viewing;
+    switch (input.kind) {
+      case 'navigate': {
+        if (!/^https?:\/\//i.test(input.url)) throw new ProtocolError({ code: 'browser', message: 'only http and https addresses open in the browser' });
+        const host = URL.canParse(input.url) ? new URL(input.url).hostname : input.url;
+        s.tabs = s.tabs.map((t) => (t.name === name ? { ...t, url: input.url, title: host } : t));
+        this.viewChanged(sid);
+        break;
+      }
+      case 'dialog':
+        s.dialog = null;
+        this.viewChanged(sid);
+        break;
+      case 'back':
+      case 'forward':
+      case 'reload':
+        this.defer(() => this.sendBrowserFrame(), 20);
+        break;
+      default:
+        break;
+    }
+  }
+
+  /** `[scenario:browser]`: one `browser` call that opens a page (the pane opens by itself). */
+  private async browserStep(st: MockSessionState, m: Message, turnStart: number, signal: AbortSignal): Promise<void> {
+    const sid = st.session.id;
+    const url = 'https://example.com/';
+    const call: ToolCallPart = { type: 'tool_call', call_id: mockId('call'), name: 'browser', input: JSON.stringify({ actions: [{ action: 'navigate', url }] }), state: 'running', title: `navigate ${url}`, output: null, started_at: Date.now(), ended_at: null };
+    const i = this.startPart(st, m, call);
+    this.activity(st, 'tool', { tool: 'browser', title: call.title!, step: 1, turnStartedAt: turnStart });
+    const tabs: BrowserViewTab[] = this.view.sessions.get(sid)?.tabs.length ? this.view.sessions.get(sid)!.tabs : [{ name: 't1', title: 'Example Domain', url, private: false }];
+    this.setBrowserView(sid, { tabs, current: tabs[0]!.name, busy: true });
+    try {
+      await this.sleep(700, signal);
+    } finally {
+      this.setBrowserView(sid, { busy: false });
+    }
+    this.updatePart(st, m, i, { ...call, state: 'completed', ended_at: Date.now(), output: output(`Opened ${url} in t1: "Example Domain".`, {}) });
   }
 
   private sleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -500,6 +793,7 @@ export class MockDaemon {
     const tThink = Date.now();
     await this.streamInto(st, m, ri, 'reasoning', thinking, signal);
     this.updatePart(st, m, ri, { ...(m.parts[ri] as Extract<Part, { type: 'reasoning' }>), duration_ms: Date.now() - tThink });
+    if (/\[scenario:browser\]/.test(prompt)) await this.browserStep(st, m, turnStart, signal);
 
     const read: ToolCallPart = { type: 'tool_call', call_id: mockId('call'), name: 'read', input: JSON.stringify({ path: 'apps/desktop/src/lib/api.ts' }), state: 'running', title: 'apps/desktop/src/lib/api.ts', output: null, started_at: Date.now(), ended_at: null };
     const rdi = this.startPart(st, m, read);
@@ -552,6 +846,30 @@ export class MockDaemon {
     this.finishMessage(st, m, 'stop');
   }
 
+  /**
+   * `desktop_activity`: `desktopLog` when a test set one, otherwise a few calls in the first two
+   * listed sessions (Notepad done, the whole screen refused, Paint stopped by the hotkey, a terminal
+   * taken over), newest first.
+   */
+  desktopActivity(): DesktopActivityEntry[] {
+    if (this.desktopLog) return clone(this.desktopLog);
+    const ids = [...this.world.sessions.values()]
+      .map((st) => st.session)
+      .filter((s) => !s.parent_id && !isHiddenSession(s))
+      .sort((x, y) => y.updated_at - x.updated_at)
+      .map((s) => s.id);
+    const a = ids[0];
+    if (!a) return [];
+    const b = ids[1] ?? a;
+    const now = Date.now();
+    return [
+      { session_id: a, app: 'notepad.exe', at: now - 40_000, duration_ms: 2_300, actions: 4, outcome: 'done' },
+      { session_id: a, app: null, at: now - 95_000, duration_ms: 120, actions: 0, outcome: 'refused' },
+      { session_id: b, app: 'mspaint.exe', at: now - 26 * 60_000, duration_ms: 7_800, actions: 12, outcome: 'stopped' },
+      { session_id: b, app: 'WindowsTerminal.exe', at: now - 3 * 3_600_000, duration_ms: 1_400, actions: 2, outcome: 'taken_over' },
+    ];
+  }
+
   // ------------------------------------------------------------------ commands
 
   async handle<C extends Command>(cmd: C): Promise<CommandResults[C['type']]> {
@@ -600,11 +918,188 @@ export class MockDaemon {
     return returned;
   }
 
+  /** Takes messages out of the context (`discard_messages`; the caller refused a running session). */
+  private discard(st: MockSessionState, mid: MessageId, scope: DiscardScope, allowSummaryReset: boolean): DiscardMessagesResult {
+    const at = st.messages.findIndex((m) => m.id === mid);
+    if (at < 0) throw new ProtocolError({ code: 'not_found', message: `message ${mid} not found` });
+    if (st.messages[at]!.discarded) throw new ProtocolError({ code: 'invalid', message: 'this message was already removed' });
+    const [from, to] = scope === 'from_here' ? [at, st.messages.length] : turnRange(st.messages, at);
+    // `answer`: the model's messages of the turn only; the user's stay.
+    const chosen = st.messages.slice(from, to).filter((m) => !m.discarded && (scope !== 'answer' || m.role === 'assistant'));
+    if (!chosen.length) throw new ProtocolError({ code: 'invalid', message: 'this turn has no answer to remove' });
+    const c = compactionFromMeta(st.session.meta);
+    const summaryReset = !!c && chosen.some((m) => m.seq < c.first_kept_seq);
+    if (summaryReset && !allowSummaryReset) throw new ProtocolError({ code: 'invalid', message: 'this part of the chat is in the compaction summary' });
+    if (summaryReset) delete (st.session.meta as Record<string, unknown>).compaction;
+    const removedAt = Date.now();
+    for (const m of chosen) {
+      m.discarded = true;
+      m.removed_at = removedAt;
+    }
+    const ids = chosen.map((m) => m.id);
+    this.emit({ type: 'messages_discarded', session_id: st.session.id, message_ids: ids, removed_at: removedAt });
+    this.upsert(st);
+    const first = chosen.find((m) => m.role === 'user');
+    return {
+      message_ids: ids,
+      removed_at: removedAt,
+      changed_files: filesChangedIn(chosen),
+      summary_reset: summaryReset,
+      draft: first ? draftOf(first) : null,
+      context_tokens: st.session.usage.last_context_tokens,
+    };
+  }
+
+  /** The session's agents that are running (a rewind waits for them, like the daemon). */
+  private runningAgents(sid: SessionId): SessionId[] {
+    return this.agentsBelow(sid).filter((id) => {
+      const s = this.world.sessions.get(id)?.session;
+      return this.turns.has(id) || s?.status === 'running' || s?.status === 'awaiting_permission';
+    });
+  }
+
+  /** Paths a standing (not undone) rewind of this session put back: they are as they were now. */
+  private rewoundPaths(sid: SessionId): Set<string> {
+    const out = new Set<string>();
+    for (const r of this.rewinds.values()) if (r.sid === sid && !r.undone) for (const f of r.files) out.add(f.path);
+    return out;
+  }
+
+  /** `preview_file_rewind`: the session's changes from the message on, its agents' since its time; or the undo of a rewind. */
+  private filePreview(st: MockSessionState, target: { message_id?: MessageId; rewind_id?: string }): FileRewindPreview {
+    if (!!target.message_id === !!target.rewind_id) throw new ProtocolError({ code: 'invalid', message: 'name exactly one of message_id and rewind_id' });
+    if (target.rewind_id) {
+      const r = this.rewinds.get(target.rewind_id);
+      if (!r || r.sid !== st.session.id) throw new ProtocolError({ code: 'not_found', message: `rewind ${target.rewind_id} not found` });
+      if (r.undone) throw new ProtocolError({ code: 'invalid', message: 'that rewind was undone already' });
+      const files = r.files.map(
+        (f): RewindFile => ({
+          ...f,
+          action: f.size_now == null ? 'delete' : 'restore',
+          state: 'ready',
+          reason: null,
+          diff: f.diff ? reverseDiffs([f.diff], f.display) : null,
+          added: f.removed,
+          removed: f.added,
+          size_now: f.size_after,
+          size_after: f.size_now,
+          changed_between: false,
+          sessions: [st.session.id],
+          changes: 1,
+        }),
+      );
+      return { files, commands: [], command_count: 0, agents: 0, truncated: false };
+    }
+    const at = st.messages.findIndex((m) => m.id === target.message_id);
+    if (at < 0) throw new ProtocolError({ code: 'not_found', message: `message ${target.message_id} not found` });
+    const since = st.messages[at]!.created_at;
+    const own = changesIn(st.messages.slice(at), st.session.cwd);
+    const changes = own.changes.map((c) => ({ ...c, sid: st.session.id }));
+    const commands = own.commands.map((command) => ({ session_id: st.session.id, command }));
+    let agents = 0;
+    for (const id of this.agentsBelow(st.session.id)) {
+      const a = this.world.sessions.get(id);
+      if (!a) continue;
+      const theirs = changesIn(
+        a.messages.filter((m) => m.created_at >= since),
+        a.session.cwd,
+      );
+      if (theirs.changes.length || theirs.commands.length) agents++;
+      changes.push(...theirs.changes.map((c) => ({ ...c, sid: id })));
+      commands.push(...theirs.commands.map((command) => ({ session_id: id, command })));
+    }
+    const rewound = this.rewoundPaths(st.session.id);
+    const byPath = new Map<string, typeof changes>();
+    for (const c of changes) byPath.set(c.path, [...(byPath.get(c.path) ?? []), c]);
+    const files = [...byPath.values()].map((list): RewindFile => {
+      const first = list[0]!;
+      const binary = BINARY_FILE.test(first.path);
+      const diffs = list.flatMap((c) => (c.diff ? [c.diff] : []));
+      const diff = binary || !diffs.length ? null : reverseDiffs(diffs, first.display);
+      const sides = diff ? diffSides(diff) : { now: binary ? 2048 : 0, after: binary ? 1536 : 0 };
+      const stat = diff ? countDiff(diff) : { added: 0, removed: 0 };
+      const base = {
+        path: first.path,
+        display: first.display,
+        reason: null,
+        diff,
+        added: stat.added,
+        removed: stat.removed,
+        binary,
+        size_now: sides.now,
+        size_after: first.created ? null : sides.after,
+        changed_between: false,
+        sessions: [...new Set(list.map((c) => c.sid))],
+        changes: list.length,
+      };
+      if (rewound.has(first.path)) return { ...base, action: 'none', state: 'unchanged', diff: null, added: 0, removed: 0, size_now: base.size_after, size_after: base.size_after };
+      if (!binary && !diffs.length) return { ...base, action: 'none', state: 'unavailable', reason: 'its earlier content was not kept' };
+      const action = first.created ? 'delete' : 'restore';
+      // A formatter ran over it after the agent: the mock's conflict, changed between edits too.
+      if (/\.toml$/i.test(first.path)) return { ...base, action, state: 'conflict', reason: "changed since the agent's last change", changed_between: true };
+      return { ...base, action, state: 'ready' };
+    });
+    return { files, commands: commands.slice(0, 20), command_count: commands.length, agents, truncated: false };
+  }
+
+  /** `rewind_files`: the preview's plan, with the user's overwrite and skip; recorded in `meta.file_rewinds` for its undo. */
+  private rewindFiles(cmd: CommandOf<'rewind_files'>): RewindFilesResult {
+    const st = this.state(cmd.session_id);
+    this.refuseHistoryChange(st);
+    if (this.runningAgents(st.session.id).length) throw new ProtocolError({ code: 'invalid', message: 'an agent of this session is still running; stop it first' });
+    if (cmd.conversation && !cmd.message_id) throw new ProtocolError({ code: 'invalid', message: 'the conversation rewinds to a message: name message_id' });
+    const preview = this.filePreview(st, cmd);
+    // The conversation's refusals come before any file is touched.
+    const discarded = cmd.conversation ? this.discard(st, cmd.message_id!, 'from_here', !!cmd.allow_summary_reset) : null;
+    const overwrite = new Set(cmd.overwrite ?? []);
+    const skip = new Set(cmd.skip ?? []);
+    const result: RewindFilesResult = { rewind_id: null, restored: [], deleted: [], kept: [], failed: [], discarded };
+    const changed: RewindFile[] = [];
+    for (const f of preview.files) {
+      if (f.state === 'unchanged') continue;
+      const go = (f.state === 'ready' && !skip.has(f.path)) || (f.state === 'conflict' && overwrite.has(f.path));
+      if (!go || (f.action !== 'restore' && f.action !== 'delete')) {
+        result.kept.push(f.path);
+        continue;
+      }
+      (f.action === 'delete' ? result.deleted : result.restored).push(f.path);
+      changed.push(f);
+    }
+    if (changed.length) {
+      const id = mockId('rwd');
+      const now = Date.now();
+      this.rewinds.set(id, { id, sid: st.session.id, undone: false, files: changed });
+      let list: FileRewindRecord[] = [...fileRewindsFromMeta(st.session.meta)];
+      if (cmd.rewind_id) {
+        const undone = this.rewinds.get(cmd.rewind_id);
+        if (undone) undone.undone = true;
+        list = list.map((r) => (r.id === cmd.rewind_id ? { ...r, undone_at: now } : r));
+      }
+      list = [{ id, message_id: cmd.message_id ?? null, undoes: cmd.rewind_id ?? null, at: now, files: changed.length, undone_at: null }, ...list].slice(0, 20);
+      // On the wire as Rust writes it: absent rather than null.
+      const wire = list.map((r) => Object.fromEntries(Object.entries(r).filter(([, v]) => v !== null)) as unknown as JsonValue);
+      const meta: Record<string, JsonValue> = st.session.meta && typeof st.session.meta === 'object' && !Array.isArray(st.session.meta) ? { ...st.session.meta } : {};
+      meta[FILE_REWINDS_META_KEY] = wire;
+      st.session.meta = meta;
+      result.rewind_id = id;
+    }
+    this.upsert(st);
+    return result;
+  }
+
   private dispatch(cmd: Command): unknown {
     const w = this.world;
+    if (isMcpCommand(cmd)) return (this.mcp ??= new MockMcp((ev) => this.emit(ev), w.now)).handle(cmd);
     switch (cmd.type) {
       case 'hello':
-        return { protocol_version: 1, daemon_version: this.version, pid: this.pid, features: [FEATURE_CLIENT_MSG_ID], build: this.build };
+        return {
+          protocol_version: 1,
+          daemon_version: this.version,
+          pid: this.pid,
+          features: [FEATURE_CLIENT_MSG_ID],
+          build: this.build,
+          ...(this.appContainer ? { app_container: this.appContainer } : {}),
+        };
       case 'list_sessions':
         return [...w.sessions.values()].map((s) => clone(s.session));
       case 'create_session': {
@@ -716,7 +1211,9 @@ export class MockDaemon {
           this.emit({ type: 'permission_resolved', session_id: st.session.id, request_id: req.id, decision: cmd.decision });
           if (cmd.decision === 'allow_always' && req.pattern) {
             const rules = w.allowRules.get(st.session.id) ?? [];
-            rules.push({ id: mockId('rule'), tool: req.tool, pattern: req.pattern, created_at: Date.now() });
+            // A broader choice the request offered (an MCP server's every tool), else its own pattern.
+            const wide = req.always_options?.find((o) => o.pattern === cmd.pattern);
+            rules.push({ id: mockId('rule'), tool: wide ? wide.pattern : req.tool, pattern: wide ? '*' : req.pattern, created_at: Date.now() });
             w.allowRules.set(st.session.id, rules);
           }
           const waiter = this.permissionWaiters.get(req.id);
@@ -760,10 +1257,17 @@ export class MockDaemon {
       case 'get_config':
         return { config: clone(w.config) };
       case 'update_config': {
+        // Built from settings a hand edit has changed since: refused, so it never writes over them.
+        if (cmd.base_revision != null && cmd.base_revision !== (w.config.revision ?? 0))
+          throw new ProtocolError({ code: 'stale', message: 'the settings changed since this change was made; read them again and retry' });
         // The daemon's allowlist (crates/codado-daemon/src/settings.rs `check_patch`).
         const p = cmd.patch as Record<string, unknown>;
-        const allowed = new Set(['ui', 'default_model', 'default_effort', 'permission_mode', 'resume_on_start', 'providers', 'search']);
+        const allowed = new Set(['ui', 'default_model', 'default_effort', 'permission_mode', 'resume_on_start', 'providers', 'search', 'desktop', 'browser', 'safety', 'lsp']);
         for (const k of Object.keys(p)) if (!allowed.has(k)) throw new ProtocolError({ code: 'forbidden_field', message: `${k} cannot be changed from a client; edit config.toml by hand` });
+        checkDesktopPatch(p.desktop);
+        checkBrowserPatch(p.browser);
+        for (const f of Object.keys((p.lsp ?? {}) as Record<string, unknown>))
+          if (!['enabled', 'warnings', 'trusted_dirs'].includes(f)) throw new ProtocolError({ code: 'forbidden_field', message: `lsp.${f} cannot be changed from a client` });
         for (const [id, entry] of Object.entries((p.providers ?? {}) as Record<string, Record<string, unknown> | null>)) {
           if (!w.config.providers[id]) throw new ProtocolError({ code: 'forbidden_field', message: `provider ${id} is not configured` });
           for (const f of Object.keys(entry ?? {}))
@@ -771,6 +1275,14 @@ export class MockDaemon {
         }
         if (typeof p.default_model === 'string' && !w.config.providers[p.default_model.split('/')[0]!]) throw new ProtocolError({ code: 'invalid', message: 'default_model must name a configured provider' });
         w.config = mergePatch(clone(w.config) as unknown as JsonValue, cmd.patch as unknown as JsonValue, DEFAULT_CONFIG_FIELDS as unknown as JsonValue) as unknown as ConfigView;
+        w.config.revision = (w.config.revision ?? 0) + 1;
+        this.emit({ type: 'config_updated', config: clone(w.config) });
+        return { config: clone(w.config) };
+      }
+      case 'dismiss_config_notice': {
+        const notices = w.config.notices ?? [];
+        if (!notices.some((n) => n.id === cmd.id)) throw new ProtocolError({ code: 'not_found', message: `there is no notice \`${cmd.id}\`` });
+        w.config.notices = notices.filter((n) => n.id !== cmd.id);
         this.emit({ type: 'config_updated', config: clone(w.config) });
         return { config: clone(w.config) };
       }
@@ -798,6 +1310,10 @@ export class MockDaemon {
       }
       case 'list_search_engines':
         return { engines: mockSearchEngines(w.config, this.searchKeys) };
+      case 'lsp_status':
+        return mockLspStatus(w.config);
+      case 'desktop_activity':
+        return { entries: this.desktopActivity() };
       case 'set_search_key': {
         const known = mockSearchEngines(w.config, this.searchKeys).find((e) => e.id === cmd.engine);
         if (!known) throw new ProtocolError({ code: 'invalid', message: `\`${cmd.engine}\` is not a search engine` });
@@ -814,6 +1330,94 @@ export class MockDaemon {
         if (!e) throw new ProtocolError({ code: 'invalid', message: `\`${cmd.engine}\` is not a search engine` });
         if (e.needs_key && !e.has_api_key) return { ok: false, latency_ms: null, results: null, error: `${e.label} has no API key yet.` };
         return this.searchKeys.get(cmd.engine)?.startsWith('bad') ? { ok: false, latency_ms: null, results: null, error: `${e.label} rejected its API key.` } : { ok: true, latency_ms: 412, results: 10, error: null };
+      }
+      case 'browser_status':
+        return mockBrowserStatus(this.browser);
+      case 'install_browser': {
+        const b = this.browser;
+        if (!b.canInstall) throw new ProtocolError({ code: 'invalid', message: 'no Chrome for Testing build for this platform' });
+        return this.sleep(b.installMs).then(() => {
+          b.installed ??= { name: 'Chrome for Testing', path: 'C:\\Users\\alice\\AppData\\Local\\codado\\browser\\chrome-win64\\chrome.exe', source: 'codado' };
+          return mockBrowserStatus(b);
+        });
+      }
+      case 'clear_browser_profile':
+        this.browser.running = false;
+        this.browser.profileBytes = 0;
+        return mockBrowserStatus(this.browser);
+      case 'set_solver_key': {
+        const s = MOCK_SOLVERS.find((x) => x.id === cmd.service);
+        if (!s) throw new ProtocolError({ code: 'invalid', message: `\`${String(cmd.service)}\` is not a captcha-solving service` });
+        if (cmd.key != null && !/^[\x21-\x7e]{8,512}$/.test(cmd.key)) throw new ProtocolError({ code: 'invalid', message: 'keys are 8–512 printable characters without spaces' });
+        if (cmd.key) this.browser.keys.set(s.id, cmd.key);
+        else this.browser.keys.delete(s.id);
+        return { service: s.id, has_api_key: !!cmd.key, api_key_hint: cmd.key ? `…${cmd.key.slice(-4)}` : null };
+      }
+      case 'test_solver': {
+        const s = MOCK_SOLVERS.find((x) => x.id === cmd.service);
+        if (!s) throw new ProtocolError({ code: 'invalid', message: `\`${String(cmd.service)}\` is not a captcha-solving service` });
+        const key = this.browser.keys.get(s.id);
+        if (!key) return { ok: false, balance_usd: null, error: `${s.label} has no API key yet.` };
+        return key.startsWith('bad') ? { ok: false, balance_usd: null, error: `${s.label} rejected its API key (ERROR_KEY_DOES_NOT_EXIST).` } : { ok: true, balance_usd: 4.12, error: null };
+      }
+      case 'set_browser_login': {
+        const name = typeof cmd.name === 'string' ? cmd.name.trim() : '';
+        const site = mockSite(typeof cmd.site === 'string' ? cmd.site : '');
+        if (!name) throw new ProtocolError({ code: 'invalid', message: 'a saved login needs a name' });
+        if (!site) throw new ProtocolError({ code: 'invalid', message: 'a saved login needs a site, such as github.com' });
+        const at = this.browser.logins.findIndex((l) => l.name === name);
+        const before = at >= 0 ? this.browser.logins[at]! : null;
+        const password = cmd.password ?? before?.password;
+        if (!password) throw new ProtocolError({ code: 'invalid', message: 'a new login needs a password' });
+        const login = { name, site, username: typeof cmd.username === 'string' ? cmd.username : '', created_at: before?.created_at ?? Date.now(), generated: cmd.password == null && !!before?.generated, password };
+        if (at >= 0) this.browser.logins[at] = login;
+        else this.browser.logins.push(login);
+        return { logins: mockLogins(this.browser) };
+      }
+      case 'remove_browser_login': {
+        const at = this.browser.logins.findIndex((l) => l.name === cmd.name);
+        if (at < 0) throw new ProtocolError({ code: 'not_found', message: `no saved login named ${String(cmd.name)}` });
+        this.browser.logins.splice(at, 1);
+        return { logins: mockLogins(this.browser) };
+      }
+      case 'reveal_browser_login': {
+        const l = this.browser.logins.find((x) => x.name === cmd.name);
+        if (!l) throw new ProtocolError({ code: 'not_found', message: `no saved login named ${String(cmd.name)}` });
+        return { name: l.name, username: l.username, password: l.password };
+      }
+      case 'browser_client':
+        this.view.dock = cmd.dock ?? false;
+        return {};
+      case 'browser_view': {
+        const sid = cmd.session_id ?? null;
+        const state = this.browserViewState(sid);
+        if (!sid) {
+          this.view.viewing = null;
+          this.view.pendingFrame = false;
+          return state;
+        }
+        const before = this.view.viewing;
+        this.view.viewing = { session: sid, tab: cmd.tab ?? null, width: cmd.width ?? null, height: cmd.height ?? null, scale: cmd.scale ?? null };
+        if (!before || before.session !== sid) this.view.acked = this.view.frame; // a new view: nothing in flight
+        const viewed = this.browserViewState(sid);
+        // After the answer, like the daemon's screencast.
+        this.defer(() => this.sendBrowserFrame());
+        return viewed;
+      }
+      case 'browser_view_ack':
+        this.view.acked = Math.max(this.view.acked, cmd.frame);
+        this.pumpFrame();
+        return {};
+      case 'browser_input':
+        this.browserInput(cmd.session_id, cmd.tab ?? null, cmd.input);
+        return {};
+      case 'browser_window': {
+        this.view.windows.push({ session: cmd.session_id, popped: cmd.popped });
+        const cur = this.view.sessions.get(cmd.session_id);
+        if (cur) cur.popped = cmd.popped;
+        const state = this.browserViewState(cmd.session_id);
+        this.viewChanged(cmd.session_id);
+        return state;
       }
       case 'search_sessions': {
         const q = cmd.query.toLowerCase();
@@ -1088,35 +1692,12 @@ export class MockDaemon {
       case 'discard_messages': {
         const st = this.state(cmd.session_id);
         this.refuseHistoryChange(st);
-        const at = st.messages.findIndex((m) => m.id === cmd.message_id);
-        if (at < 0) throw new ProtocolError({ code: 'not_found', message: `message ${cmd.message_id} not found` });
-        if (st.messages[at]!.discarded) throw new ProtocolError({ code: 'invalid', message: 'this message was already removed' });
-        const [from, to] = cmd.scope === 'from_here' ? [at, st.messages.length] : turnRange(st.messages, at);
-        // `answer`: the model's messages of the turn only; the user's stay.
-        const chosen = st.messages.slice(from, to).filter((m) => !m.discarded && (cmd.scope !== 'answer' || m.role === 'assistant'));
-        if (!chosen.length) throw new ProtocolError({ code: 'invalid', message: 'this turn has no answer to remove' });
-        const c = compactionFromMeta(st.session.meta);
-        const summaryReset = !!c && chosen.some((m) => m.seq < c.first_kept_seq);
-        if (summaryReset && !cmd.allow_summary_reset) throw new ProtocolError({ code: 'invalid', message: 'this part of the chat is in the compaction summary' });
-        if (summaryReset) delete (st.session.meta as Record<string, unknown>).compaction;
-        const removedAt = Date.now();
-        for (const m of chosen) {
-          m.discarded = true;
-          m.removed_at = removedAt;
-        }
-        const ids = chosen.map((m) => m.id);
-        this.emit({ type: 'messages_discarded', session_id: st.session.id, message_ids: ids, removed_at: removedAt });
-        this.upsert(st);
-        const first = chosen.find((m) => m.role === 'user');
-        return {
-          message_ids: ids,
-          removed_at: removedAt,
-          changed_files: filesChangedIn(chosen),
-          summary_reset: summaryReset,
-          draft: first ? draftOf(first) : null,
-          context_tokens: st.session.usage.last_context_tokens,
-        } satisfies DiscardMessagesResult;
+        return this.discard(st, cmd.message_id, cmd.scope, !!cmd.allow_summary_reset);
       }
+      case 'preview_file_rewind':
+        return this.filePreview(this.state(cmd.session_id), cmd);
+      case 'rewind_files':
+        return this.rewindFiles(cmd);
       case 'restore_messages': {
         const st = this.state(cmd.session_id);
         this.refuseHistoryChange(st);
@@ -1161,6 +1742,56 @@ export class MockDaemon {
         this.startMessage(st, 'user', [{ type: 'text', text: `<draft>\n${cmd.draft}\n</draft>` }], 'user', null);
         void this.runTurn(id, (s, sig) => this.helperTurn(s, cmd.draft, sig));
         return { helper_id: id, model, session: clone(st.session) };
+      }
+      case 'agent_worktree_diff': {
+        const st = this.state(cmd.session_id);
+        const wt = agentFromMeta(st.session.meta)?.worktree;
+        if (!wt) throw new ProtocolError({ code: 'invalid', message: `${cmd.session_id} is not an agent with a git worktree` });
+        const done = wt.state === 'merged' || wt.state === 'discarded';
+        return {
+          worktree: wt,
+          commits: done ? 0 : 1,
+          files: done ? [] : [{ path: 'src/retry.rs', status: 'modified', additions: 3, deletions: 1, binary: false }],
+          uncommitted: 0,
+          patch: done ? '' : MOCK_WORKTREE_PATCH,
+          truncated: false,
+        };
+      }
+      case 'resolve_agent_worktree': {
+        const st = this.state(cmd.session_id);
+        const agent = agentFromMeta(st.session.meta);
+        const wt = agent?.worktree;
+        if (!agent || !wt) throw new ProtocolError({ code: 'invalid', message: `agent ${cmd.session_id} has no git worktree` });
+        if (cmd.action !== 'keep' && (st.session.status === 'running' || st.session.status === 'awaiting_permission')) {
+          throw new ProtocolError({ code: 'invalid', message: `agent ${cmd.session_id} is still running; wait for it or stop it first` });
+        }
+        const next = { merge: 'merged', keep: 'kept', discard: 'discarded' } as const;
+        const outcome = cmd.action === 'merge' ? (wt.carried ? 'applied' : 'merged') : next[cmd.action];
+        const meta = st.session.meta && typeof st.session.meta === 'object' && !Array.isArray(st.session.meta) ? { ...st.session.meta } : {};
+        meta.agent = { ...agent, worktree: { ...wt, state: next[cmd.action], resolved_at: Date.now() } } as unknown as JsonValue;
+        st.session.meta = meta;
+        this.upsert(st);
+        const message = { merge: `Merged ${wt.branch} into ${wt.lead_branch ?? 'your checkout'}.`, keep: `Kept branch ${wt.branch}.`, discard: `Discarded branch ${wt.branch}.` }[cmd.action];
+        return { outcome, message, conflicts: [], commit: cmd.action === 'merge' && !wt.carried ? 'f00dfeed' : null };
+      }
+      case 'set_agent_options': {
+        const st = this.state(cmd.session_id);
+        const prev = agentOptionsFromMeta(st.session.meta);
+        const opts = { worktrees: cmd.worktrees ?? prev.worktrees, manager: cmd.manager ?? prev.manager };
+        const meta = st.session.meta && typeof st.session.meta === 'object' && !Array.isArray(st.session.meta) ? { ...st.session.meta } : {};
+        meta.agent_options = opts;
+        st.session.meta = meta;
+        this.upsert(st);
+        return opts;
+      }
+      case 'get_agent_group': {
+        let root = this.state(cmd.session_id).session;
+        for (let i = 0; i < 100 && root.parent_id && agentFromMeta(root.meta); i++) {
+          const parent = w.sessions.get(root.parent_id);
+          if (!parent) break;
+          root = parent.session;
+        }
+        return { root: root.id, board: [], links: [] };
       }
       case 'close_prompt_helper': {
         const st = this.state(cmd.helper_id);
@@ -1300,6 +1931,171 @@ function mockSearchEngines(config: ConfigView, keys: ReadonlyMap<string, string>
     });
 }
 
+type EventOfView = Extract<Event, { type: 'browser_frame' | 'browser_view_state' }>;
+
+/** One session's browser as the pane sees it. */
+export interface MockBrowserViewSession {
+  tabs: BrowserViewTab[];
+  current: string | null;
+  popped: boolean;
+  busy: boolean;
+  handoff: boolean;
+  dialog: BrowserViewDialog | null;
+}
+
+/** The browser pane's side of the mock (one connection: the app). */
+export interface MockBrowserView {
+  /** The connection's `browser_client` claim. */
+  dock: boolean;
+  /** `[browser] headless`: no windows to pop out (frames still come). */
+  headless: boolean;
+  sessions: Map<SessionId, MockBrowserViewSession>;
+  /** The connection's live view (`browser_view`). */
+  viewing: { session: SessionId; tab: string | null; width: number | null; height: number | null; scale: number | null } | null;
+  /** The last frame sent, the last one acknowledged, and whether a new picture is due. */
+  frame: number;
+  acked: number;
+  pendingFrame: boolean;
+  /** Every `browser_input` and `browser_window`, in order (tests). */
+  inputs: Array<{ session: SessionId; tab: string | null; input: BrowserInputEvent }>;
+  windows: Array<{ session: SessionId; popped: boolean }>;
+}
+
+function base64(bytes: Uint8Array): string {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+/** The mock's `browser` tool state: what `browser_status` reports, plus the saved passwords. */
+export interface MockBrowserState {
+  /** Browsers "installed" on the machine, by preference. */
+  found: FoundBrowser[];
+  /** Chrome for Testing, once `install_browser` ran. */
+  installed: FoundBrowser | null;
+  canInstall: boolean;
+  running: boolean;
+  profileBytes: number;
+  spentTodayUsd: number;
+  /** Solving-service keys by service id. */
+  keys: Map<string, string>;
+  logins: Array<BrowserLogin & { password: string }>;
+  /** How long `install_browser` takes, in ms (divided by `speed`). */
+  installMs: number;
+}
+
+function initialBrowserState(): MockBrowserState {
+  return {
+    found: [{ name: 'Edge', path: 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe', source: 'installed' }],
+    installed: null,
+    canInstall: true,
+    running: false,
+    profileBytes: 48_234_496,
+    spentTodayUsd: 0.0029,
+    keys: new Map(),
+    logins: [
+      { name: 'github', site: 'github.com', username: 'alice@example.com', created_at: Date.UTC(2026, 11, 2, 9, 30), generated: false, password: 'mock-password-not-real-1' },
+      { name: 'tidepool-staging', site: 'tidepool.dev', username: 'alice+agent@example.com', created_at: Date.UTC(2026, 11, 12, 16, 5), generated: true, password: 'Gx7-mock-generated-Qp2' },
+    ],
+    installMs: 1_200,
+  };
+}
+
+/** What `browser_status` lists per service (codado-tools `captcha/prices.rs`). */
+const MOCK_SOLVERS: ReadonlyArray<Omit<SolverStatus, 'has_api_key' | 'api_key_hint'>> = [
+  { id: '2captcha', label: '2Captcha', key_var: 'TWOCAPTCHA_API_KEY', key_url: 'https://2captcha.com/enterpage', note: 'reCAPTCHA $1–2.99, Turnstile $1.45 per 1,000; reports the real cost; refunds failures.' },
+  { id: 'capmonster', label: 'CapMonster Cloud', key_var: 'CAPMONSTER_API_KEY', key_url: 'https://capmonster.cloud/', note: 'reCAPTCHA $0.60–0.90, Turnstile $1.30 per 1,000; AI only.' },
+];
+
+function mockLogins(b: MockBrowserState): BrowserLogin[] {
+  return b.logins.map(({ name, site, username, created_at, generated }) => ({ name, site, username, created_at, generated }));
+}
+
+function mockBrowserStatus(b: MockBrowserState): BrowserStatusResult {
+  const found = clone(b.installed ? [...b.found, b.installed] : b.found);
+  return {
+    browser: found[0] ?? null,
+    found,
+    running: b.running,
+    profile_bytes: b.profileBytes,
+    can_install: b.canInstall,
+    solvers: MOCK_SOLVERS.map((s) => {
+      const key = b.keys.get(s.id);
+      return { ...s, has_api_key: !!key, api_key_hint: key ? `…${key.slice(-4)}` : null };
+    }),
+    spent_today_usd: b.spentTodayUsd,
+    logins: mockLogins(b),
+  };
+}
+
+/** `https://www.GitHub.com/login` → `github.com` (the daemon keeps the registrable domain). */
+function mockSite(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/^[a-z][a-z0-9+.-]*:\/\//, '')
+    .replace(/[/?#:].*$/, '')
+    .replace(/^www\./, '');
+}
+
+/** The daemon's `[browser]` rules for `update_config` (settings.rs): never `path`, values in range. */
+/** `[desktop]` as clients may change it (crates/codado-daemon/src/settings.rs `check_desktop_patch`). */
+function checkDesktopPatch(patch: unknown): void {
+  if (patch == null) return;
+  for (const [f, v] of Object.entries(patch as Record<string, unknown>)) {
+    if (!['enabled', 'signal', 'whole_screen', 'allow_apps', 'deny_apps'].includes(f)) throw new ProtocolError({ code: 'forbidden_field', message: `\`desktop.${f}\` cannot be changed from a client; edit config.toml by hand` });
+    if (v === null) continue;
+    if ((f === 'enabled' || f === 'whole_screen') && typeof v !== 'boolean') throw new ProtocolError({ code: 'invalid', message: `\`desktop.${f}\` is true or false` });
+    if (f === 'signal' && v !== 'turn' && v !== 'call') throw new ProtocolError({ code: 'invalid', message: '`desktop.signal` is "turn" or "call"' });
+    if (f === 'allow_apps' || f === 'deny_apps') {
+      if (!Array.isArray(v)) throw new ProtocolError({ code: 'invalid', message: `\`desktop.${f}\` is a list of app names` });
+      if (v.length > 64) throw new ProtocolError({ code: 'invalid', message: `\`desktop.${f}\` holds at most 64 apps` });
+      for (const app of v) {
+        const name = typeof app === 'string' ? app.trim() : '';
+        const plain = !!name && new TextEncoder().encode(name).length <= 64 && !/[/\\:*?\p{Cc}]/u.test(name);
+        if (!plain) throw new ProtocolError({ code: 'invalid', message: `\`desktop.${f}\` takes app names like \`notepad\` or \`notepad.exe\` (no paths, no wildcards); ${JSON.stringify(app)} is not one` });
+      }
+    }
+  }
+}
+
+function checkBrowserPatch(patch: unknown): void {
+  if (patch == null) return;
+  for (const [f, v] of Object.entries(patch as Record<string, unknown>)) {
+    if (!['enabled', 'headless', 'idle_minutes', 'solver', 'daily_cap_usd'].includes(f)) throw new ProtocolError({ code: 'forbidden_field', message: `browser.${f} cannot be changed from a client` });
+    if (v === null) continue;
+    if (f === 'idle_minutes' && !(Number.isInteger(v) && (v as number) >= 1 && (v as number) <= 1440)) throw new ProtocolError({ code: 'invalid', message: 'browser.idle_minutes is 1 to 1440' });
+    if (f === 'solver' && !['', '2captcha', 'capmonster'].includes(v as string)) throw new ProtocolError({ code: 'invalid', message: 'browser.solver is "", "2captcha" or "capmonster"' });
+    if (f === 'daily_cap_usd' && !(typeof v === 'number' && v >= 0 && v <= 100)) throw new ProtocolError({ code: 'invalid', message: 'browser.daily_cap_usd is 0 to 100' });
+  }
+}
+
+/** What `lsp_status` answers: rust-analyzer found and running in the codado project, the others not installed. */
+function mockLspStatus(config: ConfigView): LspStatusResult {
+  const lang = (language: string, label: string, server: string, command: string[], install_hint: string, path: string | null = null): LspLanguageStatus => ({
+    language,
+    label,
+    enabled: config.lsp?.servers[language]?.enabled ?? true,
+    server,
+    command,
+    path,
+    install_hint,
+    servers: [],
+  });
+  const rust = lang('rust', 'Rust', 'rust-analyzer', ['rust-analyzer'], 'rustup component add rust-analyzer', 'C:\\Users\\alice\\.cargo\\bin\\rust-analyzer.exe');
+  rust.servers = [{ root: 'C:\\Users\\alice\\Documents\\codado', state: 'running', pid: 4242, started_at: Date.now() - 600_000, detail: null, open_files: 3 }];
+  return {
+    enabled: config.lsp?.enabled ?? true,
+    languages: [
+      rust,
+      lang('typescript', 'TypeScript and JavaScript', 'typescript-language-server', ['typescript-language-server', '--stdio'], 'npm install -g typescript-language-server typescript'),
+      lang('python', 'Python', 'pyright', ['pyright-langserver', '--stdio'], 'npm install -g pyright (or: pip install basedpyright)'),
+      lang('go', 'Go', 'gopls', ['gopls'], 'go install golang.org/x/tools/gopls@latest'),
+      lang('c', 'C and C++', 'clangd', ['clangd', '--background-index=false', '--log=error'], 'install clangd (it comes with LLVM)'),
+    ],
+  };
+}
+
 const DEFAULT_CONFIG_FIELDS = {
   default_model: 'deepseek/deepseek-flash',
   default_effort: 'high',
@@ -1307,6 +2103,9 @@ const DEFAULT_CONFIG_FIELDS = {
   resume_on_start: true,
   ui: { collapse_reasoning: true, fps: 60, mouse: true, inline_images: true, theme: 'dark', font_size: 14, notifications: true },
   search: { mode: 'all', order: ['serper', 'deepseek', 'brave', 'tavily', 'exa', 'searxng'], disabled: ['duckduckgo'], max_results: 8, cache_minutes: 15, searxng_url: '' },
+  desktop: { enabled: false, deny_apps: [], allow_apps: [], signal: 'turn', whole_screen: true },
+  browser: { enabled: false, headless: false, path: '', idle_minutes: 10, solver: '', daily_cap_usd: 1 },
+  safety: { download_run: 'ask', install: 'ask', new_dependency: 'note', persistence: 'ask', weakening: 'ask', credentials: 'ask', hidden: 'ask', auto_waits: false, tighten_after_untrusted: true, allow: [] },
 };
 
 /** RFC 7396 merge-patch; `null` resets to `defaults` (the daemon rewrites config.toml without the key). */

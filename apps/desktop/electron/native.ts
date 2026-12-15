@@ -15,6 +15,8 @@ import {
   type PickedFile,
   type PickFilesOptions,
   type TitleBarOverlayColors,
+  type UpdateInstallResult,
+  type UpdateState,
   type WindowState,
 } from '../src/lib/ipc-contract';
 import type { AttachmentMeta } from '../src/lib/protocol/types';
@@ -45,6 +47,15 @@ export interface NativeContext {
   planDaemonRestart(): Promise<DaemonRestartPlan>;
   /** Settings' "Restart daemon": the live hand-off onto the plan's binary (worked out again). */
   restartDaemonWithHandoff(): Promise<DaemonRestartResult>;
+  /** Settings › Daemon & about › Updates (electron/updater.ts). */
+  updates?: {
+    getState(): UpdateState;
+    check(): Promise<UpdateState>;
+    install(): Promise<UpdateInstallResult>;
+    dismissNotice(): void;
+    /** Quit and start the app again. */
+    relaunch(): void;
+  };
   /**
    * `readImage`: the cwds of the daemon's sessions (main asks the daemon; the page's claim is
    * checked against it), null when unknown. Without it only the attachment store is readable.
@@ -371,6 +382,22 @@ export function registerNativeHandlers(ctx: NativeContext): void {
     });
     return handingOff;
   });
+
+  // -- updates (docs/UPDATES_PLAN.md): installing happens only through updateInstall ----------
+  const updates = ctx.updates;
+  if (updates) {
+    handle(SHELL_IPC.updateGetState, () => updates.getState());
+    handle(SHELL_IPC.updateCheck, () => updates.check());
+    handle(SHELL_IPC.updateInstall, async (): Promise<UpdateInstallResult> => {
+      try {
+        return await updates.install();
+      } catch (e) {
+        return { ok: false, message: message(e) };
+      }
+    });
+    on(SHELL_IPC.updateDismissNotice, () => updates.dismissNotice());
+    on(SHELL_IPC.relaunchApp, () => updates.relaunch());
+  }
 
   // -- window ---------------------------------------------------------------------------------
   /** Last caption colors per window, re-applied when the zoom (and so the header's DIP height) changes. */

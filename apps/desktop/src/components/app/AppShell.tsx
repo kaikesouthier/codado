@@ -1,4 +1,7 @@
 import { useActiveSessionId, useAppSettings, useSplitSessionId } from '@/lib/api';
+import { BrowserPane } from '../browser/BrowserPane';
+import { Button } from '../common';
+import { toggleBrowserPane, useBrowserAutoOpen, useBrowserPaneOpen } from '../browser/paneState';
 import { HomeView } from '../empty/HomeView';
 import { Header } from '../header/Header';
 import { Inspector } from '../inspector/Inspector';
@@ -41,6 +44,10 @@ export function AppShell() {
   const rail = settings.sidebarCollapsed || bp === 'narrow';
   const showSession = view === 'session' && activeId !== null;
   const focused = showSession ? (splitId && pane === 'split' ? splitId : activeId) : null;
+  // The browser pane (Settings › Browser › "Show the browser": In the app) follows the focused session.
+  const browserOpen = useBrowserPaneOpen();
+  useBrowserAutoOpen(focused);
+  const showBrowser = !!focused && browserOpen && settings.browserPane !== 'window';
 
   return (
     <div className="relative grid h-full grid-cols-[auto_minmax(0,1fr)] grid-rows-[minmax(0,1fr)_var(--statusbar-h)] bg-app text-fg">
@@ -57,6 +64,27 @@ export function AppShell() {
             <ConnectionBanner />
             <div className="relative flex min-h-0 flex-1">
               {showSession ? <SplitView main={activeId} split={splitId} /> : <HomeView />}
+              {showBrowser ? (
+                <ErrorBoundary
+                  name="browser"
+                  resetKey={focused}
+                  fallback={(_e, reset) => (
+                    <aside aria-label="Browser" className="flex w-80 shrink-0 flex-col items-center justify-center gap-3 border-l border-border-subtle bg-app p-6 text-center text-sm text-fg-2">
+                      The browser pane stopped working.
+                      <span className="flex gap-2">
+                        <Button size="sm" onClick={reset}>
+                          Try again
+                        </Button>
+                        <Button size="sm" variant="ghost" onClick={() => toggleBrowserPane(false)}>
+                          Close
+                        </Button>
+                      </span>
+                    </aside>
+                  )}
+                >
+                  <BrowserPane sessionId={focused} reserve={inspector.docked ? 400 + 304 : 400} onClose={() => toggleBrowserPane(false)} />
+                </ErrorBoundary>
+              ) : null}
               {focused && inspector.docked ? <Inspector sessionId={focused} mode="docked" /> : null}
               {focused && inspector.sheet ? <Inspector sessionId={focused} mode="sheet" /> : null}
             </div>

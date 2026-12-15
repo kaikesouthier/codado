@@ -13,6 +13,7 @@ import {
   useWorkspaceInfo,
 } from '@/lib/api';
 import { displayPath, formatElapsed, relativeToCwd } from '@/lib/format';
+import { own } from '@/lib/own';
 import type { PermissionDecision, PermissionRequest } from '@/lib/protocol/types';
 import { parseAskUser, parseToolInput, splitSubagentTitle, type AskUserSpec } from '@/lib/tools';
 import { useUiValue } from '@/lib/uiState';
@@ -84,6 +85,7 @@ const WHAT: Record<string, string> = {
   web_search: 'search the web',
   git: 'run a git command',
   desktop: 'operate apps on your screen',
+  browser: 'use the browser',
 };
 
 function insideCwd(path: string, cwd: string | undefined): boolean {
@@ -101,7 +103,7 @@ export function describePermission(rawReq: PermissionRequest, input: Record<stri
   const lines = req.detail.replace(/\r\n/g, '\n').split('\n');
   const base: PermissionView = {
     heading: `${req.title}?`,
-    what: WHAT[req.tool] ?? `use ${req.tool}`,
+    what: own(WHAT, req.tool) ?? `use ${req.tool}`,
     detail: null,
     well: req.detail || null,
     diff: null,
@@ -113,14 +115,20 @@ export function describePermission(rawReq: PermissionRequest, input: Record<stri
     question: null,
   };
   if (req.tool === 'shell') {
-    const cmd: string[] = [];
+    // The daemon ends the detail with where the command runs (`(in <folder>)`), after
+    // `(background job)` for a background job (shell.rs `permission`). Only those last lines
+    // count: a line of the command that reads `(in …)` is part of the command, never the folder.
+    const cmd = [...lines];
     let cwd: string | null = typeof input?.workdir === 'string' ? input.workdir : null;
     let background = input?.background === true;
-    for (const l of lines) {
-      const inDir = /^\(in (.+)\)$/.exec(l);
-      if (inDir) cwd = inDir[1]!;
-      else if (l === '(background job)') background = true;
-      else cmd.push(l);
+    const where = /^\(in (.+)\)$/.exec(cmd[cmd.length - 1] ?? '');
+    if (where) {
+      cwd = where[1]!;
+      cmd.pop();
+      if (cmd[cmd.length - 1] === '(background job)') {
+        background = true;
+        cmd.pop();
+      }
     }
     const timeout = typeof input?.timeout_ms === 'number' ? input.timeout_ms : null;
     return { ...base, heading: 'Run a shell command?', what: 'run a shell command', well: cmd.join('\n').trim() || req.title.replace(/^Run:\s*/, ''), prompt: true, cwd: cwd ?? sessionCwd ?? null, timeoutMs: timeout, background };
@@ -146,6 +154,8 @@ export function describePermission(rawReq: PermissionRequest, input: Record<stri
     const notes = lines.slice(1).map((l) => l.replace(/^\((.*)\)$/, '$1'));
     return { ...base, heading: 'Fetch a web page?', what: 'fetch a web page', well: lines[0] ?? req.title.replace(/^Fetch\s+/, ''), detail: notes.join(' · ') || null };
   }
+  const mcp = /^mcp__(.+?)__(.+)$/.exec(req.tool);
+  if (mcp) return { ...base, what: `use ${mcp[2]} of the MCP server ${mcp[1]}` };
   if (req.tool === 'ask_user') {
     const ask = parseAskUser(req, input);
     return { ...base, heading: ask.question, what: 'ask you a question', detail: null, well: null, question: ask.question };
@@ -235,12 +245,12 @@ export function PermissionCard({ request, variant, sessionTitle, agent = null, o
     if (ev.type === 'permission_resolved' && ev.request_id === request.id && !busy) noteClosedElsewhere(request, ev.decision, ask ? ask.question : view.heading);
   });
 
-  const respond = async (decision: PermissionDecision, noteText?: string) => {
+  const respond = async (decision: PermissionDecision, noteText?: string, pattern?: string) => {
     if (busy) return;
     setBusy(decision);
     setError(null);
     try {
-      await respondPermission(request.id, decision, noteText?.trim() || undefined);
+      await respondPermission(request.id, decision, noteText?.trim() || undefined, ...(pattern ? [pattern] : []));
       if (ask) setAnswer('');
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -512,13 +522,29 @@ export function PermissionCard({ request, variant, sessionTitle, agent = null, o
               Allow once
             </Button>
           ) : null}
-          {request.pattern && !ask ? (
+          {request.pattern && !ask && request.pattern === '*' && request.tool.startsWith('mcp__') ? (
+            // An MCP tool: "always" means this tool with any arguments.
+            <Tooltip content={<span className="font-mono">{request.tool}</span>} side="top">
+              <Button variant="secondary" kbd={k('A')} disabled={!!busy} onClick={() => void respond('allow_always')} aria-label={`Always allow ${request.tool}`}>
+                Always allow this tool
+              </Button>
+            </Tooltip>
+          ) : request.pattern && !ask ? (
             <Tooltip content={<span className="font-mono">{request.pattern}</span>} side="top">
               <Button variant="secondary" kbd={k('A')} disabled={!!busy} onClick={() => void respond('allow_always')} aria-label={`Always allow ${request.pattern}`}>
                 Always allow <code className="tx-perm-pattern">{middleEllipsis(request.pattern, narrow ? 20 : 32)}</code>
               </Button>
             </Tooltip>
           ) : null}
+          {!ask
+            ? (request.always_options ?? []).map((o) => (
+                <Tooltip key={o.pattern} content={<span className="font-mono">{o.pattern}</span>} side="top">
+                  <Button variant="secondary" disabled={!!busy} onClick={() => void respond('allow_always', undefined, o.pattern)}>
+                    {o.label}
+                  </Button>
+                </Tooltip>
+              ))
+            : null}
           {ask ? (
             <Tooltip content="The agent goes on without an answer" side="top">
               <Button variant="ghost" kbd={k('D')} disabled={!!busy} onClick={dismiss}>

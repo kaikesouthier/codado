@@ -314,6 +314,7 @@ fn build(name: &str) -> Option<App> {
                 detail: detail.into(),
                 pattern: Some("crates/codado-provider/src/profile.rs".into()),
                 created_at: NOW - 5_000,
+                always_options: Vec::new(),
             };
             let msgs = vec![
                 msg(&id, 0, Role::User, vec![text("Add a GLM profile: tool_stream must be on and thinking cannot be disabled.")]),
@@ -336,6 +337,7 @@ fn build(name: &str) -> Option<App> {
                 detail: "cargo bench -p codado-store".into(),
                 pattern: Some("cargo bench".into()),
                 created_at: NOW - 60_000,
+                always_options: Vec::new(),
             };
             ev(&mut app, Event::PermissionRequested { session_id: sid("other"), request: other_req });
         }
@@ -387,6 +389,7 @@ fn build(name: &str) -> Option<App> {
                     detail: "cargo test".into(),
                     pattern: None,
                     created_at: NOW,
+                    always_options: Vec::new(),
                 },
             });
             let mut g = sessions[6].clone();

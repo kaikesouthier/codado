@@ -3,6 +3,7 @@ import type { KeyboardEvent } from 'react';
 import { useConnection, useDaemonRestartPlan, useProviders } from '@/lib/api';
 import { getBridge } from '@/lib/bridge';
 import { setUiValue, useUiValue } from '@/lib/uiState';
+import { useUpdateState } from '@/lib/updates';
 import { BrandMark, Kbd, cx } from '../common';
 import { SETTINGS_SECTION_KEY, setMainView, useSettingsSection, type SettingsSection } from '../app/route';
 import { keyRejected } from '../models/catalog';
@@ -23,9 +24,10 @@ export const SETTINGS_FOCUS_TITLE_KEY = 'app:settings-focus-title';
 
 /**
  * Settings nav in the sidebar column (DESIGN.md §6.19): Back to sessions · Esc, then two groups
- * named for who a setting applies to: Every client (Providers, Web search, Session defaults,
- * Daemon & about) and This app (Appearance, Notifications, Keyboard). One trailing hint at most:
- * Providers "1 issue", Daemon & about "Not connected" or "Update ready". While a search runs, pages
+ * named for who a setting applies to: Every client (Providers, Web search, Browser, Desktop
+ * control, MCP servers, Session defaults, Safety, Daemon & about) and This app (Appearance,
+ * Notifications, Keyboard). One trailing hint at most:
+ * Providers "1 issue", Daemon & about "Not connected", "Update ready" or "Update available". While a search runs, pages
  * without a match dim and no item is current. Up / Down move between items.
  */
 export function SettingsNav() {
@@ -35,6 +37,7 @@ export function SettingsNav() {
   const providers = useProviders();
   const { status } = useConnection();
   const plan = useDaemonRestartPlan();
+  const update = useUpdateState();
   const bridge = getBridge();
   const issues = (providers ?? []).filter((p) => keyRejected(p) || (p.has_api_key && p.connected === false)).length;
   const searching = !!matches;
@@ -43,6 +46,7 @@ export function SettingsNav() {
     if (id === 'providers' && issues) return <span className="tnum text-2xs font-medium text-danger">{issues === 1 ? '1 issue' : `${issues} issues`}</span>;
     if (id === 'daemon' && status !== 'connected') return <span className="text-2xs font-medium text-danger">Not connected</span>;
     if (id === 'daemon' && plan?.kind === 'newer') return <span title={`codado ${restartTargetLabel(plan)} is installed`} className="tnum text-2xs font-medium text-accent-text">Update ready</span>;
+    if (id === 'daemon' && update?.available) return <span title={`codado ${update.available.version} is released`} className="tnum text-2xs font-medium text-accent-text">Update available</span>;
     return null;
   };
 

@@ -2,6 +2,7 @@ import { CircleAlert, FileText, File as FileIcon, RotateCw, X } from 'lucide-rea
 import { memo } from 'react';
 import type { AttachmentDraft } from '@/lib/api';
 import { formatBytes, formatTokens } from '@/lib/format';
+import { own } from '@/lib/own';
 import { cx } from '../common';
 
 const LANG: Record<string, string> = {
@@ -63,7 +64,7 @@ export function chipMeta(d: AttachmentDraft): string {
   const tok = d.tokens > 0 ? `≈${formatTokens(d.tokens)} tok` : null;
   if (d.kind === 'image') return [d.width && d.height ? `${d.width}×${d.height}` : formatBytes(d.size), tok].filter(Boolean).join(' · ');
   const ext = extOf(d.name);
-  const type = LANG[ext] ?? (ext ? ext.toUpperCase() : d.kind === 'text' ? 'Text' : 'File');
+  const type = own(LANG, ext) ?? (ext ? ext.toUpperCase() : d.kind === 'text' ? 'Text' : 'File');
   return [type, formatBytes(d.size), tok].filter(Boolean).join(' · ');
 }
 

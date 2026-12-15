@@ -92,6 +92,14 @@ impl App {
                     overlays::render_help(area, buf, scroll);
                     None
                 }
+                Overlay::Text { title, lines, scroll } => {
+                    overlays::render_text(area, buf, title, lines, scroll);
+                    None
+                }
+                Overlay::Confirm { title, lines, yes, scroll, .. } => {
+                    overlays::render_confirm(area, buf, title, lines, yes, scroll);
+                    None
+                }
                 Overlay::Image(v) => {
                     v.render(area, buf);
                     None

@@ -24,7 +24,7 @@
  */
 import WebSocket from 'ws';
 import { INITIAL_CONNECTION_INFO, type ConnectionInfo, type ConnectionStatus, type PortDownMessage } from '../src/lib/ipc-contract';
-import { PROTOCOL_VERSION, type DaemonInfo, type DaemonPublicInfo, type ErrorInfo, type HelloResult, type ShutdownMode } from '../src/lib/protocol/types';
+import { PROTOCOL_VERSION, type DaemonInfo, type DaemonPublicInfo, type ErrorInfo, type HelloResult, type ScreenPoint, type ShutdownMode } from '../src/lib/protocol/types';
 import { asBuildInfo } from './build-info';
 import { Backoff, sleep } from './backoff';
 import { errorResponseFrame, FrameBatcher, isEventFrame, parseOutgoing, rewriteOutgoingId, rewriteResponseId, sniffResponse, type PortDown, type Scheduler } from './framing';
@@ -65,6 +65,19 @@ export interface DaemonLinkOptions {
   log?: (message: string) => void;
   /** Called after every successful handshake with what the daemon reported (main's upgrade check). */
   onConnected?: (daemon: DaemonPublicInfo) => void;
+  /**
+   * This client's `browser_client` claim (does the app show browser pages in a pane, and a point
+   * on its monitor), read at every handshake: the claim lasts for the connection, so it is sent
+   * after every hello, before the connection is announced (a renderer's `browser_view` comes
+   * after it). Null: send none. An older daemon's refusal is ignored.
+   */
+  browserClient?: () => BrowserClientClaim | null;
+}
+
+/** The `browser_client` command's fields. */
+export interface BrowserClientClaim {
+  dock: boolean;
+  home?: ScreenPoint | null;
 }
 
 interface OwnResponse {
@@ -83,6 +96,10 @@ interface Socket {
   /** False during the handshake: events are held until the connection is announced. */
   gateOpen: boolean;
   held: string[];
+  /** The `browser_client` claim last sent on this socket (JSON), so an unchanged one is not sent again. */
+  browserClaim: string | null;
+  /** The renderer asked this connection for a `browser_view` (frames flow until it stops it). */
+  rendererView?: boolean;
 }
 
 const MAX_ROUTES = 20_000;
@@ -130,7 +147,8 @@ export class DaemonLink {
   private forceSpawn = false;
   /** `sessionCwds()` cache, per socket. */
   private cwdCache: { sock: Socket; at: number; cwds: readonly string[]; inflight: Promise<readonly string[] | null> | null } | null = null;
-  private readonly o: Required<Omit<DaemonLinkOptions, 'ensure' | 'discover' | 'log' | 'onConnected'>> & Pick<DaemonLinkOptions, 'ensure' | 'discover' | 'log' | 'onConnected'>;
+  private readonly o: Required<Omit<DaemonLinkOptions, 'ensure' | 'discover' | 'log' | 'onConnected' | 'browserClient'>> &
+    Pick<DaemonLinkOptions, 'ensure' | 'discover' | 'log' | 'onConnected' | 'browserClient'>;
 
   constructor(options: DaemonLinkOptions) {
     this.o = {
@@ -166,6 +184,35 @@ export class DaemonLink {
   /** Sessions that will be re-subscribed after a reconnect (tests, diagnostics). */
   get trackedSubscriptions(): string[] {
     return [...this.subscriptions];
+  }
+
+  /**
+   * The `browser_client` claim changed (the app moved to another monitor, the user changed where
+   * the browser shows): send it now when connected and different from what this connection last
+   * sent. Not connected: the next handshake sends the then-current claim anyway.
+   */
+  updateBrowserClient(): void {
+    const sock = this.sock;
+    if (!sock || !sock.gateOpen || sock.ws.readyState !== WebSocket.OPEN) return;
+    const claim = this.readBrowserClaim();
+    if (!claim) return;
+    const text = JSON.stringify(claim);
+    if (text === sock.browserClaim) return;
+    sock.browserClaim = text;
+    void this.ownRequest(sock, { type: 'browser_client', ...claim }, 5_000).then((r) => {
+      if (r.ok) return;
+      if (sock.browserClaim === text) sock.browserClaim = null; // try again next time
+      if (r.error?.code !== 'disconnected') this.o.log?.(`browser_client: ${r.error?.message ?? 'refused'}`);
+    });
+  }
+
+  private readBrowserClaim(): BrowserClientClaim | null {
+    try {
+      return this.o.browserClient?.() ?? null;
+    } catch (e) {
+      this.o.log?.(`browser_client: ${describe(e)}`);
+      return null;
+    }
   }
 
   /** Start connecting (idempotent). Called at app start so the socket is up before the window. */
@@ -212,6 +259,7 @@ export class DaemonLink {
     });
     port.start();
     if (previous || this.subscriptions.size > 0) this.dropSubscriptions();
+    if (previous) this.dropBrowserView();
     batcher.control({ t: 'status', status: this.status, info: this.info });
     this.start();
   }
@@ -389,7 +437,7 @@ export class DaemonLink {
         followRedirects: false,
         skipUTF8Validation: true,
       });
-      const sock: Socket = { ws, info, gateOpen: false, held: [] };
+      const sock: Socket = { ws, info, gateOpen: false, held: [], browserClaim: null };
       this.sock = sock;
       let settled = false;
       let resolveClosed!: (v: { code: number; reason: string }) => void;
@@ -487,9 +535,19 @@ export class DaemonLink {
           if (typeof h.protocol_version === 'number' && h.protocol_version !== PROTOCOL_VERSION) {
             this.o.log?.(`daemon speaks protocol ${h.protocol_version}, the app ${PROTOCOL_VERSION}; some features may not work`);
           }
-          // Pipelined (the daemon answers in order); one round trip however many there are.
+          // Pipelined (the daemon answers in order); one round trip however many there are. The
+          // browser claim goes first: it lasts for the connection, and the renderer's `browser_view`
+          // (sent once the connection is announced) must find it.
+          const claim = this.readBrowserClaim();
+          const claimed = claim ? this.ownRequest(sock, { type: 'browser_client', ...claim }, left()) : null;
           const sids = [...this.subscriptions];
           const results = await Promise.all(sids.map((sid) => this.ownRequest(sock, { type: 'subscribe', session_id: sid }, left())));
+          if (claim && claimed) {
+            const r = await claimed;
+            if (r.ok) sock.browserClaim = JSON.stringify(claim);
+            else if (r.error?.code === 'disconnected' || r.error?.code === 'timeout') throw new Error(r.error.message);
+            else this.o.log?.(`browser_client: ${r.error?.message ?? 'refused'}`); // an older daemon
+          }
           results.forEach((r, i) => {
             if (r.ok) return;
             if (r.error?.code === 'disconnected' || r.error?.code === 'timeout') throw new Error(r.error.message);
@@ -524,6 +582,7 @@ export class DaemonLink {
       features: Array.isArray(hello.features) ? hello.features.filter((f): f is string => typeof f === 'string') : [],
       build: asBuildInfo(hello.build),
       exe: typeof hello.exe === 'string' && hello.exe ? hello.exe : null,
+      app_container: typeof hello.app_container === 'string' && hello.app_container ? hello.app_container : null,
     };
     this.setStatus('connected', { attempt: 0, since: null, error: null, upgrading: false, daemon });
     this.o.onConnected?.(daemon);
@@ -630,6 +689,7 @@ export class DaemonLink {
       }
     }
     this.routes.set(wire, { kind: 'renderer', gen: this.portGen, rid: head.id, type: head.type, sessionId: head.sessionId });
+    if (head.type === 'browser_view') sock.rendererView = true;
     if (head.sessionId) {
       if (head.type === 'subscribe') this.subscriptions.add(head.sessionId);
       else this.subscriptions.delete(head.sessionId);
@@ -678,6 +738,14 @@ export class DaemonLink {
     this.subscriptions.clear();
     if (!sock || !sock.gateOpen) return;
     for (const sid of sids) void this.ownRequest(sock, { type: 'unsubscribe', session_id: sid }, 5_000);
+  }
+
+  /** A reloaded renderer never stopped the browser view its predecessor started: stop it. */
+  private dropBrowserView(): void {
+    const sock = this.sock;
+    if (!sock?.rendererView) return;
+    sock.rendererView = false;
+    if (sock.gateOpen) void this.ownRequest(sock, { type: 'browser_view', session_id: null }, 5_000);
   }
 }
 

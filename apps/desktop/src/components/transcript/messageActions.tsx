@@ -13,7 +13,7 @@ import { ConfirmDialog } from '../common/ConfirmDialog';
 import { openSession } from '../app/route';
 import { pushToast } from '../app/toastStore';
 
-const UNSUPPORTED = 'The running daemon does not support this yet. Restart it to update.';
+export const UNSUPPORTED = 'The running daemon does not support this yet. Restart it to update.';
 
 function failed(title: string, e: unknown): void {
   pushToast({ kind: 'error', title, body: e instanceof Error ? e.message : String(e), ttl: 8000 });
@@ -24,7 +24,7 @@ function focusMessageBox(): void {
 }
 
 /** Puts a message back into a session's composer, without overwriting what is being typed. */
-function fillComposer(sid: SessionId, draft: MessageDraft): void {
+export function fillComposer(sid: SessionId, draft: MessageDraft): void {
   const key = `draft:${sid}`;
   if (!getUiValue<string>(key, '').trim()) setUiValue(key, draft.text);
   restoreAttachmentMetas(sid, draft.attachments);
@@ -32,7 +32,7 @@ function fillComposer(sid: SessionId, draft: MessageDraft): void {
 }
 
 /** A running turn stops first, and what was queued goes back to the composer. */
-async function stopIfRunning(sid: SessionId): Promise<void> {
+export async function stopIfRunning(sid: SessionId): Promise<void> {
   const session = getSessionMeta(sid);
   if (!session || !isRunningStatus(session.status)) return;
   const returned = await abort(sid);

@@ -699,7 +699,8 @@ overlay sheet below.
 ### 6.17 Status bar
 
 24 px, full width, 11 px text-3, tabular, items are 20 px hoverable buttons: ● daemon 0.4.2 · up 3d
-4h (click → Settings › Daemon) · ● 4 running · ● 1 needs you (warn, click = Ctrl J) · ● 1 error
+4h (click → Settings › Daemon) · ● update 0.6.0 (accent: a newer release; click → Settings › Daemon &
+about › Updates) · ● 4 running · ● 1 needs you (warn, click = Ctrl J) · ● 1 error
 (danger, filters the sidebar) · spacer · today $11.86 · provider health ("deepseek 182 ms", "z.ai
 rate limited", "openrouter key rejected") · SSH host. Dots are 6 px. Low contrast by design; it
 informs without competing.
@@ -718,8 +719,8 @@ Full page in the main area; the sidebar becomes the settings nav: Back to sessio
 groups named for who a setting applies to. **Every client** (saved by the daemon in config.toml; the
 desktop app, the TUI and the CLI all use it): Providers, Web search, Session defaults, Daemon & about.
 **This app** (saved on this computer): Appearance, Notifications, Keyboard. A nav item carries one
-trailing hint at most: Providers "1 issue" (danger); Daemon & about "Not connected" (danger) or
-"Update ready" (accent, a newer codado is installed). No nav footer. Up / Down move between items.
+trailing hint at most: Providers "1 issue" (danger); Daemon & about "Not connected" (danger),
+"Update ready" (accent, a newer codado is installed) or "Update available" (accent, a newer release). No nav footer. Up / Down move between items.
 
 **One page per nav item, single column.** The nav label, the page title and the section id are one
 thing; there is no scroll spy. Header bar: "Settings", the save status ("Saving…" / "All changes
@@ -755,8 +756,8 @@ row. Pages without a match dim in the nav. Esc clears; Down moves into the resul
   Changing a default never touches a running session.
 - **Daemon & about**: card Daemon: Status (connected · pid · uptime · address), Restart daemon
   (below), Resume interrupted turns (switch: after a restart or a crash, running turns continue on
-  their own; off, they wait), Config file (path + Open config file). Card About: app version, platform,
-  daemon version (with its commit) and protocol.
+  their own; off, they wait), Config file (path + Open config file). Card Updates (below). Card About:
+  app version, platform, daemon version (with its commit) and protocol.
   **Restart daemon** is a live hand-off, the same as `codado upgrade`: a new daemon asks the running
   one to hand off; running turns pause and continue on it (or stop and wait when Resume interrupted
   turns is off); background jobs that sessions started are stopped. The row says before the click
@@ -772,6 +773,19 @@ row. Pages without a match dim in the nav. Esc clears; Down moves into the resul
   with the reason when not connected, in the browser preview, or with no codado to restart with.
   Asks first (neutral ConfirmDialog) only while sessions or background jobs run: "Restart the daemon
   with 3 sessions running?" with what happens to them and the version it comes back on.
+  **Updates** (docs/UPDATES_PLAN.md; saved on this computer): row Updates, its help the state in one
+  line ("You're on the latest version, 0.5.1 · checked 5m ago", "codado 0.6.0 is available · released
+  Dec 14. You have 0.5.1.", "Downloading codado 0.6.0 · 42 % · 44 MB", "Checking the release's
+  signature and the download…"), tag "Update available". With a release: a sunken box (its name,
+  date, the file for this computer and its size, ghost "Release notes"), a progress bar while it
+  downloads, the primary button for this kind of install ("Install 0.6.0 and restart" on Windows and
+  for an AppImage, "Download 0.6.0" for a `.deb`, "Open the release page" for a copy that can't update
+  itself) and one sentence on what the click does; secondary "Check now". A `.deb` ends in a sunken box
+  with the `apt` command, Copy command, Show in folder and "Restart codado". Failures in a danger-soft
+  box (role alert) with the reason. Row Check for updates automatically (switch, default on: at
+  start-up and every 6 hours). Nothing installs without the click. After an update the new version
+  shows a toast "Updated to codado 0.6.0" with what happened to the daemon, once; an install that did
+  not happen is an error toast.
 - **Appearance**: card Theme: preview cards (Ink, Paper, Match system; the card for what is on screen
   is checked). Card Text: Reading font (Serif / Sans), Reading size, Code size, Interface size (sliders
   with px or % readouts), Density (Comfortable / Compact). Card Window and motion: Reduce motion, Use

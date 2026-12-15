@@ -396,7 +396,7 @@ pub(crate) fn tail_chars(s: &str, max_chars: usize) -> &str {
 
 /// Fits `text` into `max_chars` by keeping its head and tail around an omission marker.
 /// Returns the text unchanged when it fits.
-pub(crate) fn truncate_middle(text: &str, max_chars: usize, note: &str) -> (String, bool) {
+pub fn truncate_middle(text: &str, max_chars: usize, note: &str) -> (String, bool) {
     let total = text.chars().count();
     if total <= max_chars {
         return (text.to_owned(), false);

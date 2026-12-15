@@ -165,6 +165,12 @@ impl SessionView {
             | Event::JobStarted { .. }
             | Event::JobExited { .. }
             | Event::ConfigUpdated { .. }
+            | Event::BrowserFrame { .. }
+            | Event::BrowserViewState { .. }
+            // A notification: the call's own output carries the report.
+            | Event::SafetyHit { .. }
+            | Event::McpStatus { .. }
+            | Event::AgentLink { .. }
             | Event::Unknown => Applied::Nothing,
         }
     }

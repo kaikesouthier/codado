@@ -5,11 +5,11 @@
 use crate::compact::Compacted;
 use crate::converter::MediaCache;
 use crate::forks;
-use crate::hub::{HubError, HubInner, HubResult};
+use crate::hub::{HubError, HubInner, HubResult, RewindRequest};
 use crate::session::{self, SessionShared};
 use crate::turn::{self, StopReason, TurnCtl, TurnKind, TurnOutcome};
 use codado_core::protocol::{
-    DiscardMessagesResult, DiscardScope, EraseMessagesResult, RestoreMessagesResult,
+    DiscardMessagesResult, DiscardScope, EraseMessagesResult, RestoreMessagesResult, RewindFilesResult,
 };
 use codado_core::protocol::{AllowRule, CompactSessionResult, Event, NoticeLevel, SendResult, SessionSnapshot, ShutdownMode};
 use codado_core::{Delivery, Effort, MessageId, MessageOrigin, ModelRef, PermissionMode, QueuedMessage, SessionId, SessionStatus};
@@ -62,6 +62,10 @@ pub(crate) enum ActorCmd {
     AgentReport { agent: SessionId, text: String, wake: bool },
     /// The session's parent became at least this strict: an agent may not stay looser.
     CapMode { mode: PermissionMode },
+    /// The user pressed the desktop tool's stop hotkey while this session's turn had the
+    /// indicator up between its desktop calls: the turn stops, as when the hotkey stops a call
+    /// (`run_call`'s `stop_turn`).
+    DesktopStop,
     /// Runs a closure on the live state, serialized with the other commands (see
     /// `HubInner::with_state`). Dropping it unrun means "not available".
     Edit(StateEdit),
@@ -86,6 +90,8 @@ pub(crate) enum ActorCmd {
     Restore { message_ids: Vec<MessageId>, allow_summary_reset: bool, reply: oneshot::Sender<HubResult<RestoreMessagesResult>> },
     /// Erases removed messages for good (`erase_messages`).
     Erase { message_ids: Vec<MessageId>, reply: oneshot::Sender<HubResult<EraseMessagesResult>> },
+    /// Rewinds the files the session and its agents changed (`rewind_files`, crate::checkpoints).
+    RewindFiles { request: RewindRequest, reply: oneshot::Sender<HubResult<RewindFilesResult>> },
     /// Reads the live state without copying it (daemon modules: the watchguard's digest). The
     /// closure answers through its own channel; dropping it unanswered means "not available".
     Inspect(Box<dyn FnOnce(&session::SessionState) + Send>),
@@ -118,6 +124,7 @@ impl ActorCmd {
             ActorCmd::Discard { reply, .. } => drop(reply.send(Err(err()))),
             ActorCmd::Restore { reply, .. } => drop(reply.send(Err(err()))),
             ActorCmd::Erase { reply, .. } => drop(reply.send(Err(err()))),
+            ActorCmd::RewindFiles { reply, .. } => drop(reply.send(Err(err()))),
             ActorCmd::SetModel { reply, .. }
             | ActorCmd::SetMode { reply, .. }
             | ActorCmd::Rename { reply, .. }
@@ -129,6 +136,7 @@ impl ActorCmd {
             | ActorCmd::Notify { .. }
             | ActorCmd::AgentReport { .. }
             | ActorCmd::CapMode { .. }
+            | ActorCmd::DesktopStop
             | ActorCmd::Edit(_)
             | ActorCmd::Inspect(_) => {}
             ActorCmd::Shutdown { reply, .. } => drop(reply.send(())),
@@ -209,7 +217,14 @@ impl Actor {
                             return;
                         }
                     }
-                    None => break,
+                    None => {
+                        // Nothing can reach the session any more; a turn still running ends
+                        // unwatched, so its desktop indicator goes now.
+                        if self.turn.take().is_some() {
+                            codado_tools::desktop::turn_ended(&self.shared.id);
+                        }
+                        break;
+                    }
                 },
                 _ = self.shared.persist.notified() => self.persist().await,
                 _ = sleep_until(grace_at), if grace_at.is_some() => {
@@ -278,6 +293,8 @@ impl Actor {
         if self.turn.take().is_none() {
             return;
         }
+        // The desktop indicator a call of this turn left up (dimmed) goes with the turn.
+        codado_tools::desktop::turn_ended(&self.shared.id);
         // The idle clock starts when the session goes idle, not at the last command: otherwise
         // every turn longer than the idle timeout would unload the session the moment it ends.
         self.last_activity = Instant::now();
@@ -586,6 +603,10 @@ impl Actor {
             }
             headers
         };
+        if !headers.is_empty() {
+            // The discarded answers' desktop images are no longer sent (see `forget_images`).
+            codado_tools::desktop::forget_images(&self.shared.id);
+        }
         // Stored before the new turn appends anything, so a restart never sends them again.
         for header in &headers {
             if let Err(e) = self.shared.store.update_message_header(header).await {
@@ -617,6 +638,18 @@ impl Actor {
     /// `discard_messages` (docs/FORKS_PLAN.md): marks the messages discarded, tells the model about
     /// work that was not undone, stops the agents of removed `task` calls, measures the context again.
     async fn discard(&mut self, message_id: MessageId, scope: DiscardScope, allow_summary_reset: bool) -> HubResult<DiscardMessagesResult> {
+        self.discard_with(message_id, scope, allow_summary_reset, None).await
+    }
+
+    /// `discard`; with `rewound`, the removal came with a rewind of the files, which says which
+    /// changed files it covered: the note and `changed_files` name only the others.
+    async fn discard_with(
+        &mut self,
+        message_id: MessageId,
+        scope: DiscardScope,
+        allow_summary_reset: bool,
+        rewound: Option<&(dyn Fn(&str) -> bool + Sync)>,
+    ) -> HubResult<DiscardMessagesResult> {
         self.refuse_history_change()?;
         let removed_at = codado_core::now_ms();
         let (result, headers, session, calls) = {
@@ -627,8 +660,14 @@ impl Actor {
             if summary_reset && !allow_summary_reset {
                 return Err(HubError::Invalid(forks::SUMMARY_RESET_NEEDED.into()));
             }
-            let changed_files = crate::compact::modified_paths(&g.messages[range.clone()]);
-            let note = forks::queued_removal_note(&g.messages[range.clone()], removed_at);
+            let mut changed_files = crate::compact::modified_paths(&g.messages[range.clone()]);
+            let note = match rewound {
+                Some(covered) => {
+                    changed_files.retain(|f| !covered(f));
+                    forks::queued_rewound_removal_note(&g.messages[range.clone()], removed_at, covered)
+                }
+                None => forks::queued_removal_note(&g.messages[range.clone()], removed_at),
+            };
             let calls = forks::task_calls(&g.messages[range.clone()]);
             let draft = indices.iter().find_map(|&i| forks::draft_of(&g.messages[i]));
             let mut headers = Vec::with_capacity(indices.len());
@@ -660,6 +699,10 @@ impl Actor {
             let result = DiscardMessagesResult { message_ids, removed_at, changed_files, summary_reset, draft, context_tokens };
             (result, headers, g.session.clone(), calls)
         };
+        // The images of the removed messages are no longer sent: a desktop call sends a full image
+        // of its app again rather than a part of one the model may no longer have (also for
+        // `agent_manage` clear and a rewind of the conversation, which remove messages this way).
+        codado_tools::desktop::forget_images(&self.shared.id);
         self.store_history_change(&headers, &session).await;
         if !calls.is_empty() {
             self.hub.spawn_background(crate::agents::silence_agents(self.hub.clone(), self.shared.id.clone(), calls));
@@ -743,6 +786,52 @@ impl Actor {
             }
         }
         Ok(EraseMessagesResult { message_ids })
+    }
+
+    /// `rewind_files` (docs/CHECKPOINTS_PLAN.md): puts the files back as the plan says, records the
+    /// rewind for undo and queues the note for the model; with `conversation`, the message and
+    /// everything after it then leave the context (checked before any file is touched).
+    async fn rewind_files(&mut self, req: RewindRequest) -> HubResult<RewindFilesResult> {
+        self.refuse_history_change()?;
+        crate::checkpoints::refuse_running_agents(&self.hub, &self.shared.id)?;
+        let anchor = {
+            let g = self.shared.lock();
+            let anchor = crate::checkpoints::anchor(&g, req.message_id.as_ref(), req.rewind_id.as_deref())?;
+            if req.conversation {
+                let Some(id) = &req.message_id else {
+                    return Err(HubError::Invalid("rewinding the conversation needs a message_id".into()));
+                };
+                let range = forks::removal_range(&g.messages, id, DiscardScope::FromHere)?;
+                let indices = forks::removed_indices(&g.messages, range, DiscardScope::FromHere);
+                let summary_reset = forks::touches_summary(&g.session.meta, indices.iter().map(|&i| g.messages[i].seq));
+                if summary_reset && !req.allow_summary_reset {
+                    return Err(HubError::Invalid(forks::SUMMARY_RESET_NEEDED.into()));
+                }
+            }
+            anchor
+        };
+        let rewind_id = crate::checkpoints::new_rewind_id();
+        let applied = crate::checkpoints::apply(&self.hub, &anchor, &req.overwrite, &req.skip, &rewind_id).await?;
+        if applied.result.rewind_id.is_some() {
+            let session = {
+                let mut g = self.shared.lock();
+                crate::checkpoints::book(&mut g, &anchor, &rewind_id, &applied);
+                g.session.clone()
+            };
+            if let Err(e) = self.shared.store.upsert_session(&session).await {
+                tracing::error!(session = %self.shared.id, "cannot persist the session: {e}");
+            }
+        }
+        let mut result = applied.result;
+        if req.conversation
+            && let Some(message_id) = req.message_id
+        {
+            let (covered, cwd) = (applied.covered, anchor.cwd);
+            let rewound = move |p: &str| crate::checkpoints::covers(&covered, &cwd, p);
+            result.discarded =
+                Some(self.discard_with(message_id, DiscardScope::FromHere, req.allow_summary_reset, Some(&rewound)).await?);
+        }
+        Ok(result)
     }
 
     /// Stored before the command answers, so a restart never sends removed messages again.
@@ -892,6 +981,12 @@ impl Actor {
                 self.apply_mode(mode).await;
                 let _ = reply.send(Ok(()));
             }
+            ActorCmd::DesktopStop => {
+                if let Some(t) = &self.turn {
+                    t.ctl.stop(StopReason::Abort);
+                    self.notice(NoticeLevel::Info, "Stopped: the desktop stop hotkey was pressed. Desktop control stays paused until you send a message.".to_owned());
+                }
+            }
             ActorCmd::CapMode { mode } => {
                 let current = self.shared.lock().session.permission_mode;
                 if crate::agents::strictness(mode) > crate::agents::strictness(current) {
@@ -960,6 +1055,8 @@ impl Actor {
                     if tokio::time::timeout(Duration::from_secs(10), &mut join).await.is_err() {
                         join.abort();
                     }
+                    // Ended without `on_turn_end`: the desktop indicator it left goes too.
+                    codado_tools::desktop::turn_ended(&self.shared.id);
                 }
                 // Ended before the rows go: its last write would store the session again.
                 if let Some(RunningCompaction { cancel, mut join, reply }) = self.compaction.take() {
@@ -1057,6 +1154,10 @@ impl Actor {
             }
             ActorCmd::Erase { message_ids, reply } => {
                 let result = self.erase(message_ids).await;
+                let _ = reply.send(result);
+            }
+            ActorCmd::RewindFiles { request, reply } => {
+                let result = self.rewind_files(request).await;
                 let _ = reply.send(result);
             }
             ActorCmd::Shutdown { mode, reply } => {

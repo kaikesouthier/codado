@@ -1122,6 +1122,9 @@ pub(crate) async fn compact_session(
         g.emit(Event::Notice { session_id: Some(shared.id.clone()), level, message });
         (g.session.clone(), breakdown)
     };
+    // The images the summary replaced are gone from what the model sees: a desktop call sends a
+    // full image of its app again rather than a part of one the model no longer has.
+    codado_tools::desktop::forget_images(&shared.id);
 
     if let Err(e) = shared.store.upsert_session(&session).await {
         tracing::error!(session = %shared.id, "cannot persist compacted session: {e}");

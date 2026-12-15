@@ -5,9 +5,11 @@ pub mod blob;
 pub mod chat;
 pub mod config;
 pub mod ids;
+pub mod mcp;
 pub mod model;
 pub mod paths;
 pub mod protocol;
+pub mod safety;
 pub mod shellrule;
 pub mod state;
 

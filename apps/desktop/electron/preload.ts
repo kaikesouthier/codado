@@ -5,7 +5,7 @@
  * Lane "shell".
  */
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
-import { DAEMON_PORT_MESSAGE, IPC, type AppCommand, type AppSettings, type CodadoPreloadApi, type DaemonRestartPlan, type DaemonRestartResult, type PreloadBootInfo, type RestartDaemonResult, type WindowState } from '../src/lib/ipc-contract';
+import { DAEMON_PORT_MESSAGE, IPC, type AppCommand, type AppSettings, type CodadoPreloadApi, type DaemonRestartPlan, type DaemonRestartResult, type PreloadBootInfo, type RestartDaemonResult, type UpdateInstallResult, type UpdateState, type WindowState } from '../src/lib/ipc-contract';
 import { SHELL_IPC } from './channels';
 import { toUploadPayload } from './upload-bytes';
 
@@ -115,6 +115,13 @@ function buildApi(boot: PreloadBootInfo): ShellApi {
     restartDaemon: () => invoke<RestartDaemonResult>(SHELL_IPC.restartDaemon),
     planDaemonRestart: () => invoke<DaemonRestartPlan>(SHELL_IPC.planDaemonRestart),
     restartDaemonWithHandoff: () => invoke<DaemonRestartResult>(SHELL_IPC.restartDaemonWithHandoff),
+
+    getUpdateState: () => invoke<UpdateState>(SHELL_IPC.updateGetState),
+    checkForUpdates: () => invoke<UpdateState>(SHELL_IPC.updateCheck),
+    installUpdate: () => invoke<UpdateInstallResult>(SHELL_IPC.updateInstall),
+    dismissUpdateNotice: () => ipcRenderer.send(SHELL_IPC.updateDismissNotice),
+    relaunchApp: () => ipcRenderer.send(SHELL_IPC.relaunchApp),
+    onUpdateState: (cb) => on<UpdateState>(SHELL_IPC.updateState, cb),
 
     window: {
       minimize: () => ipcRenderer.send(IPC.windowMinimize),

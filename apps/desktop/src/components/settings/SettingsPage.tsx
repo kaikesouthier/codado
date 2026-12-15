@@ -7,11 +7,16 @@ import { Button, IconButton, Kbd, Spinner } from '../common';
 import { SETTINGS_REQUEST_KEY, openSettings, setMainView, useSettingsSection, type SettingsRequest, type SettingsSection } from '../app/route';
 import { WindowControls } from '../app/WindowControls';
 import { AppearanceSection } from './AppearanceSection';
+import { BrowserSection } from './BrowserSection';
+import { ConfigNotices } from './ConfigNotices';
 import { DaemonSection } from './DaemonSection';
 import { DefaultsSection } from './DefaultsSection';
+import { DesktopSection } from './DesktopSection';
 import { KeyboardSection, SHORTCUTS } from './KeyboardSection';
+import { McpSection, useMcpServerNames } from './McpSection';
 import { NotificationsSection } from './NotificationsSection';
 import { ProvidersSection } from './ProvidersSection';
+import { SafetySection } from './SafetySection';
 import { SearchSection, useSearchEngineNames } from './SearchSection';
 import { PageHead, ScopeTag, useSaveState } from './SettingsCard';
 import { SETTINGS_FOCUS_TITLE_KEY, SETTINGS_MATCHES_KEY } from './SettingsNav';
@@ -22,7 +27,11 @@ export { matchesSettings } from './settingsIndex';
 const PAGES: Record<SettingsSection, ComponentType> = {
   providers: ProvidersSection,
   search: SearchSection,
+  browser: BrowserSection,
+  desktop: DesktopSection,
+  mcp: McpSection,
   defaults: DefaultsSection,
+  safety: SafetySection,
   daemon: DaemonSection,
   appearance: AppearanceSection,
   notifications: NotificationsSection,
@@ -49,6 +58,7 @@ function useSearchRows(): SettingsRowEntry[] {
   const config = useConfig();
   const providers = useProviders();
   const engines = useSearchEngineNames();
+  const mcpServers = useMcpServerNames();
   return useMemo(() => {
     const ids = new Set([...Object.keys(config?.providers ?? {}), ...(providers ?? []).map((p) => p.id)]);
     const dynamic: SettingsRowEntry[] = [];
@@ -57,12 +67,13 @@ function useSearchRows(): SettingsRowEntry[] {
       dynamic.push({ section: 'providers', row: `provider-${id}`, label: providerTile(id).label, help: (c?.base_url ?? '').replace(/^https?:\/\//, '') || 'Model provider', keywords: `${id} api key provider` });
     }
     for (const e of engines) dynamic.push({ section: 'search', row: `engine-${e.id}`, label: e.name, help: 'Web search engine', keywords: `${e.id} api key search engine` });
+    for (const name of mcpServers) dynamic.push({ section: 'mcp', row: `mcp-${name}`, label: name, help: 'MCP server', keywords: `${name} mcp server tools` });
     SHORTCUTS.forEach((g) =>
       g.rows.forEach(([keys, action], i) => dynamic.push({ section: 'keyboard', row: `shortcut-${g.scope.toLowerCase()}-${i}`, label: action, help: `${g.scope} · ${keys}`, keywords: `shortcut key hotkey ${keys.replace(/\+/g, ' ')}` })),
     );
     const order = new Map(SETTINGS_ROWS.map((r, i) => [r.section, i]));
     return [...SETTINGS_ROWS, ...dynamic].sort((a, b) => (order.get(a.section) ?? 0) - (order.get(b.section) ?? 0));
-  }, [config, providers, engines]);
+  }, [config, providers, engines, mcpServers]);
 }
 
 /**
@@ -199,6 +210,7 @@ export function SettingsPage() {
             <div key={section} id={`settings-page-${section}`} data-settings-page={section}>
               <PageHead title={page.label} purpose={page.purpose} scope={page.scope} headingRef={titleRef} />
               <div className="grid gap-4">
+                <ConfigNotices />
                 <Page />
               </div>
             </div>

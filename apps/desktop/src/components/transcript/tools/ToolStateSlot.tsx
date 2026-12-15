@@ -7,11 +7,13 @@ import {
   Brush,
   CircleAlert,
   CircleStop,
+  Compass,
   FileText,
   Files,
   Earth,
   FolderTree,
   GitBranch,
+  GitMerge,
   Globe,
   Hourglass,
   ImageIcon,
@@ -21,6 +23,7 @@ import {
   PencilLine,
   Search,
   Send,
+  StickyNote,
   ShieldAlert,
   SquareTerminal,
   Trash2,
@@ -29,6 +32,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { useConfig, useNow } from '@/lib/api';
+import { own } from '@/lib/own';
 import type { ToolCallPart, ToolState } from '@/lib/protocol/types';
 import { toolDurationMs, toolTimeoutMs } from '@/lib/tools';
 import { Spinner } from '../../common';
@@ -57,11 +61,14 @@ const ICONS: Record<string, LucideIcon> = {
   agent_stop: BotOff,
   agent_manage: Brush,
   agent_delete: Trash2,
+  browser: Compass,
+  agent_merge: GitMerge,
+  agent_board: StickyNote,
 };
 
 export function toolIcon(name: string, image = false): LucideIcon {
   if (image) return ImageIcon;
-  return ICONS[name] ?? SquareTerminal;
+  return own(ICONS, name) ?? SquareTerminal;
 }
 
 function RunningToolSpinner({ part }: { part: ToolCallPart }) {

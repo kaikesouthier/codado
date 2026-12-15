@@ -8,7 +8,8 @@ use super::geom::{Frame, Point, Rect, fit};
 use super::keys::{Chord, Key, Named, parse_keys};
 use super::pixels::{Pixels, Thumb};
 use super::safety;
-use codado_core::config::DesktopConfig;
+use crate::ctx::ImageTally;
+use codado_core::config::{DesktopConfig, DesktopSignal};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -20,6 +21,9 @@ pub struct Policy {
     pub vision: bool,
     /// The stop hotkey as the indicator shows it ("Ctrl+Alt+Esc"), if one is registered.
     pub hotkey: Option<String>,
+    /// The images of the conversation the model is sent, as the call started (the daemon counts
+    /// them): what decides whether a full image is still there for a crop to refer to.
+    pub images: ImageTally,
 }
 
 /// Why a call stopped before its end on someone else's initiative.
@@ -49,10 +53,40 @@ pub struct SessionState {
     /// The frame of the latest image of each target (`app:notepad`, `screen:0`): coordinates in
     /// the next call are pixels of that image.
     pub frames: HashMap<String, Frame>,
+    /// The picture of each target the model has: its latest full image, with the changed parts
+    /// sent since (see [`Seen`]).
+    pub seen: HashMap<String, Seen>,
     /// Element references: number → (backend handle, target key).
     pub refs: HashMap<u32, (u64, String)>,
     pub next_ref: u32,
 }
+
+/// The model's picture of a target: what the end of an acting call compares the screen with, to
+/// send only the part that changed (docs/DESKTOP_CONTROL_PLAN.md §2).
+#[derive(Clone, Debug)]
+pub struct Seen {
+    /// The frame of the latest full image (a crop never replaces it).
+    pub frame: Frame,
+    /// A thumbnail of the picture (the full image, with the crops sent since patched in).
+    pub thumb: Thumb,
+    /// The windows over the target's area then, top first: a window not among them that shows
+    /// now is new in front.
+    pub stack: Vec<u64>,
+    /// The conversation's images as the call that took the full image started.
+    pub at: ImageTally,
+}
+
+/// A crop refers to the full image, so it is sent only while the full image is surely among the
+/// images the model's requests carry: the daemon's converter sends the latest 20 images within
+/// 20 MiB of base64 (`MAX_REQUEST_IMAGES`, `REQUEST_IMAGE_BUDGET`). Every image since the call
+/// that took the full image counts, whatever tool attached it (the full image, zooms, crops,
+/// other tools' images), the crop included: at most half of each limit, so the full image also
+/// outlasts the next several images.
+pub const CROP_IMAGES: u64 = 10;
+/// See [`CROP_IMAGES`].
+pub const CROP_IMAGE_BYTES: u64 = 10 << 20;
+/// Image pixels around the changed area in a crop.
+pub const CROP_MARGIN: i32 = 48;
 
 impl SessionState {
     /// Every element handle the session holds (released when the session forgets them).
@@ -79,6 +113,11 @@ pub struct Outcome {
     pub is_error: bool,
     pub stopped: Option<Stop>,
     pub metadata: Value,
+    /// A rule refused the call before it did anything (an off-limits app, whole-screen control
+    /// off, desktop control paused).
+    pub refused: bool,
+    /// Actions that ran (or were attempted).
+    pub actions_run: u32,
 }
 
 /// Poll interval of the settle wait.
@@ -98,6 +137,11 @@ const CURSOR_TOLERANCE: i32 = 3;
 /// Elements fetched from the accessibility tree before filtering.
 const ELEMENT_FETCH: usize = 4_000;
 const WAIT_FOR_POLL_MS: u64 = 150;
+/// Typed text goes out in chunks of at most this many characters (and a chunk ends after each
+/// Enter and Tab), with the window in front checked before each one.
+const TYPE_CHUNK: usize = 32;
+/// After an Enter or Tab, how long the app gets to move the focus before the next chunk's check.
+const CHUNK_SETTLE_MS: u64 = 60;
 
 enum Line {
     Text(String),
@@ -149,16 +193,23 @@ struct Run<'a, B: Backend + ?Sized> {
     /// from codado's).
     user_baseline: Option<u64>,
     shown_overlay: bool,
+    /// The end-of-call image is this part of the full image: [x, y, width, height].
+    crop: Option<[u32; 4]>,
 }
 
 /// Runs a call. `stop` is polled between steps and while waiting.
 pub fn run<B: Backend + ?Sized>(b: &mut B, batch: &Batch, st: &mut SessionState, policy: &Policy, stop: &dyn Fn() -> Option<Stop>) -> Outcome {
     if batch.only_lists_apps() {
-        return list_apps(b, policy);
+        return list_apps(b, batch, policy);
+    }
+    if batch.app.is_none() && !policy.config.whole_screen {
+        let apps = b.windows().ok().map(|w| usable_apps(&w, &policy.config));
+        return refused(whole_screen_off(apps.as_deref()));
     }
     let t = match resolve(b, batch, policy) {
         Ok(t) => t,
-        Err(e) => return error_outcome(format!("Error: {e}")),
+        Err(Refusal::Blocked(e)) => return refused(format!("Error: {e}")),
+        Err(Refusal::Error(e)) => return error_outcome(format!("Error: {e}")),
     };
     let frame = st.frames.get(&t.key).copied().unwrap_or_else(|| Frame::for_area(t.area));
     let cursor = b.cursor();
@@ -181,15 +232,46 @@ pub fn run<B: Backend + ?Sized>(b: &mut B, batch: &Batch, st: &mut SessionState,
         input_baseline,
         user_baseline: None,
         shown_overlay: false,
+        crop: None,
     };
     run.go()
 }
 
 fn error_outcome(text: String) -> Outcome {
-    Outcome { metadata: json!({ "error": true }), text, shots: Vec::new(), is_error: true, stopped: None }
+    Outcome { metadata: json!({ "error": true }), text, shots: Vec::new(), is_error: true, stopped: None, refused: false, actions_run: 0 }
 }
 
-fn list_apps<B: Backend + ?Sized>(b: &mut B, policy: &Policy) -> Outcome {
+/// A call a rule refused before it did anything.
+pub fn refused(text: String) -> Outcome {
+    Outcome { metadata: json!({ "error": true, "refused": true }), refused: true, ..error_outcome(text) }
+}
+
+/// The apps with open windows the tool may operate, sorted.
+pub fn usable_apps(windows: &[WindowInfo], config: &DesktopConfig) -> Vec<String> {
+    let mut apps: Vec<String> = windows
+        .iter()
+        .filter(|w| !w.transparent && !w.app.is_empty() && safety::window_blocked(w, config).is_none())
+        .map(|w| w.app.clone())
+        .collect();
+    apps.sort_unstable();
+    apps.dedup();
+    apps
+}
+
+/// The refusal of a call without `app` while whole-screen control is off (`apps`: the apps it may
+/// name instead, when they could be listed).
+pub fn whole_screen_off(apps: Option<&[String]>) -> String {
+    let which = match apps {
+        Some([]) => "No app has a visible window now.".to_owned(),
+        Some(apps) => format!("Apps with open windows: {}.", apps.join(", ")),
+        None => "List them with {\"actions\": [{\"action\": \"apps\"}]}.".to_owned(),
+    };
+    format!(
+        "Error: whole-screen control is off in Settings › Desktop control, so every call names the app it works in with `app` (its executable name without .exe). {which} Do not retry without `app`; if no single app will do, ask the user."
+    )
+}
+
+fn list_apps<B: Backend + ?Sized>(b: &mut B, batch: &Batch, policy: &Policy) -> Outcome {
     let windows = match b.windows() {
         Ok(w) => w,
         Err(e) => return error_outcome(format!("Error: {e}")),
@@ -219,11 +301,26 @@ fn list_apps<B: Backend + ?Sized>(b: &mut B, policy: &Policy) -> Outcome {
     } else {
         format!("Apps with open windows (pass one as `app`):\n{}", list.join("\n"))
     };
-    Outcome { text, shots: Vec::new(), is_error: false, stopped: None, metadata: json!({ "apps": apps.iter().map(|a| &a.0).collect::<Vec<_>>() }) }
+    let metadata = json!({ "apps": apps.iter().map(|a| &a.0).collect::<Vec<_>>() });
+    Outcome { text, shots: Vec::new(), is_error: false, stopped: None, metadata, refused: false, actions_run: batch.actions.len() as u32 }
+}
+
+/// Why a call cannot start.
+enum Refusal {
+    /// A rule: the app is off-limits, or cannot be given input.
+    Blocked(String),
+    Error(String),
+}
+
+impl From<String> for Refusal {
+    fn from(e: String) -> Self {
+        Refusal::Error(e)
+    }
 }
 
 fn windows_of<'w>(all: &'w [WindowInfo], app: &str, window: Option<&str>) -> Vec<&'w WindowInfo> {
-    let mine: Vec<&WindowInfo> = all.iter().filter(|w| w.app == app && !w.transparent).collect();
+    // codado's own browser is not one of the app's windows (the user's own copy of it is).
+    let mine: Vec<&WindowInfo> = all.iter().filter(|w| w.app == app && !w.transparent && !safety::codado_browser(w)).collect();
     match window.map(str::to_lowercase) {
         // Titled windows must match; untitled ones (menus, tooltips, popups) belong to whichever
         // window is in use.
@@ -237,40 +334,43 @@ fn union_area(windows: &[&WindowInfo], screens: &[Rect]) -> Rect {
     windows.iter().filter(|w| !w.minimized).fold(Rect::default(), |a, w| a.union(&w.rect)).intersect(&desk)
 }
 
-fn resolve<B: Backend + ?Sized>(b: &mut B, batch: &Batch, policy: &Policy) -> Result<Resolved, String> {
+fn resolve<B: Backend + ?Sized>(b: &mut B, batch: &Batch, policy: &Policy) -> Result<Resolved, Refusal> {
     let screens = b.screens()?;
     if screens.is_empty() {
-        return Err("no display found".to_owned());
+        return Err(Refusal::Error("no display found".to_owned()));
     }
     let Some(app) = &batch.app else {
         let Some(area) = screens.get(batch.monitor).copied() else {
-            return Err(format!("there is no monitor {} (this desktop has {}; 0 is the primary one)", batch.monitor, screens.len()));
+            return Err(Refusal::Error(format!("there is no monitor {} (this desktop has {}; 0 is the primary one)", batch.monitor, screens.len())));
         };
         let label = if screens.len() == 1 { "your screen".to_owned() } else { format!("monitor {}", batch.monitor) };
         return Ok(Resolved { key: format!("screen:{}", batch.monitor), label, windows: Vec::new(), main: None, area });
     };
     let all = b.windows()?;
     if let Some(why) = safety::blocked(app, None, &policy.config) {
-        return Err(format!("codado does not operate `{app}`: {why}."));
+        return Err(Refusal::Blocked(format!("codado does not operate `{app}`: {why}.")));
     }
     let mine = windows_of(&all, app, batch.window.as_deref());
+    if mine.is_empty() && all.iter().any(|w| w.app == *app && safety::codado_browser(w)) {
+        return Err(Refusal::Blocked(format!("codado does not operate `{app}` here: its open windows are codado's own browser. The agent uses that through the browser tool, and a page handed to the user is theirs to finish.")));
+    }
     if mine.is_empty() {
         let any = windows_of(&all, app, None);
         if let (Some(f), false) = (&batch.window, any.is_empty()) {
             let titles: Vec<String> = any.iter().filter(|w| !w.title.is_empty()).map(|w| format!("\"{}\"", short(&w.title, 60))).collect();
-            return Err(format!("no window of `{app}` has a title containing \"{f}\". Its windows: {}.", titles.join(", ")));
+            return Err(Refusal::Error(format!("no window of `{app}` has a title containing \"{f}\". Its windows: {}.", titles.join(", "))));
         }
         let mut apps: Vec<&str> = all.iter().filter(|w| !w.transparent && !w.app.is_empty()).map(|w| w.app.as_str()).collect();
         apps.sort_unstable();
         apps.dedup();
-        return Err(format!(
+        return Err(Refusal::Error(format!(
             "no window of `{app}` is open. Apps with windows: {}. Start the app with the shell tool if needed, and pass its executable name without .exe.",
             apps.join(", ")
-        ));
+        )));
     }
     for w in &mine {
-        if let Some(why) = safety::blocked(&w.app, Some(&w.title), &policy.config) {
-            return Err(format!("codado does not operate `{app}`: {why}."));
+        if let Some(why) = safety::window_blocked(w, &policy.config) {
+            return Err(Refusal::Blocked(format!("codado does not operate `{app}`: {why}.")));
         }
     }
     let fg = b.foreground();
@@ -283,13 +383,84 @@ fn resolve<B: Backend + ?Sized>(b: &mut B, batch: &Batch, policy: &Policy) -> Re
         .map(|w| (**w).clone())
         .unwrap_or_else(|| mine[0].clone());
     if b.elevated(main.pid) {
-        return Err(format!(
+        return Err(Refusal::Blocked(format!(
             "`{app}` runs with administrator rights, so Windows does not let codado send it input. Run it without elevation, or do this step yourself."
-        ));
+        )));
     }
     let area = union_area(&mine, &screens);
     let label = if main.title.is_empty() { app.clone() } else { format!("{app} \u{201c}{}\u{201d}", short(&main.title, 50)) };
     Ok(Resolved { key: format!("app:{app}"), label, windows: mine.into_iter().cloned().collect(), main: Some(main), area })
+}
+
+/// What the end of an acting call sends of the target, the model having `seen` it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part {
+    /// Nothing changed: no image.
+    Nothing,
+    /// Only this part of the full image: [x, y, width, height] in its pixels.
+    Crop([u32; 4]),
+}
+
+/// The part of the target worth sending (see [`Part`]), or `None` for the full image: the target
+/// moved or was resized (another frame), a window came in front, the change is large or
+/// scattered, or the full image may no longer reach the model ([`full_image_kept`]). `images`:
+/// the conversation's images as the call started; `this_call`: the images the call attached so
+/// far.
+fn changed_part(seen: &Seen, frame: Frame, now: &Thumb, stack: &[u64], images: ImageTally, this_call: ImageTally) -> Option<Part> {
+    if seen.frame != frame || stack.iter().any(|id| !seen.stack.contains(id)) || !full_image_kept(seen.at, images, this_call) {
+        return None;
+    }
+    // Every changed sample counts, however few: a ticked box, a picked radio button or one typed
+    // character changes only a few, and a model told "nothing changed" would act again.
+    let Some(changed) = seen.thumb.changed_bounds(now) else {
+        return Some(Part::Nothing);
+    };
+    let (x, y, w, h) = frame.rect_to_image(&changed);
+    let (iw, ih) = (frame.img_w as i32, frame.img_h as i32);
+    let (x0, y0) = ((x - CROP_MARGIN).clamp(0, iw), (y - CROP_MARGIN).clamp(0, ih));
+    let (x1, y1) = ((x + w + CROP_MARGIN).clamp(0, iw), (y + h + CROP_MARGIN).clamp(0, ih));
+    let (cw, ch) = (x1 - x0, y1 - y0);
+    if cw <= 0 || ch <= 0 || i64::from(cw) * i64::from(ch) * 2 > i64::from(iw) * i64::from(ih) {
+        return None;
+    }
+    Some(Part::Crop([x0 as u32, y0 as u32, cw as u32, ch as u32]))
+}
+
+/// Whether a full image taken by a call that started when the conversation had `at` images is
+/// surely still sent to the model with one more image (the crop), the conversation having `now`
+/// images and this call having attached `this_call` (see [`CROP_IMAGES`]). Fewer images than then:
+/// the conversation was cut (the daemon also forgets the picture then, see `forget_images`).
+fn full_image_kept(at: ImageTally, now: ImageTally, this_call: ImageTally) -> bool {
+    if now.count < at.count || now.bytes < at.bytes {
+        return false;
+    }
+    let count = now.count - at.count + this_call.count + 1;
+    let bytes = now.bytes - at.bytes + this_call.bytes;
+    count <= CROP_IMAGES && bytes <= CROP_IMAGE_BYTES
+}
+
+/// Splits typed text into the chunks sent one at a time: a chunk ends after a line break or a
+/// Tab (they press Enter and Tab), or after `TYPE_CHUNK` characters; `\r\n` stays together.
+fn typing_chunks(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut count = 0;
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        count += 1;
+        let next = chars.peek().map(|(_, n)| *n);
+        let breaks = c == '\n' || c == '\t' || (c == '\r' && next != Some('\n'));
+        if breaks || (count >= TYPE_CHUNK && !(c == '\r' && next == Some('\n'))) {
+            let end = i + c.len_utf8();
+            out.push(&text[start..end]);
+            start = end;
+            count = 0;
+        }
+    }
+    if start < text.len() {
+        out.push(&text[start..]);
+    }
+    out
 }
 
 /// Whether an element is worth listing.
@@ -351,9 +522,7 @@ impl<B: Backend + ?Sized> Run<'_, B> {
                 }
             }
         }
-        if self.shown_overlay {
-            self.b.overlay(None);
-        }
+        self.end_overlay(stopped);
         if let Some(s) = stopped {
             return self.stopped(s);
         }
@@ -361,7 +530,9 @@ impl<B: Backend + ?Sized> Run<'_, B> {
             self.report_changes(before);
         }
         if self.batch.screenshot {
-            match self.screenshot("screenshot") {
+            // After actions, the part that changed is enough (unless the call asked for a
+            // screenshot itself).
+            match self.screenshot("screenshot", acts && !self.batch.full_screenshot) {
                 Ok(note) => self.lines.push(Line::Text(note)),
                 Err(e) => {
                     self.lines.push(Line::Text(format!("Screenshot failed: {e}")));
@@ -377,8 +548,10 @@ impl<B: Backend + ?Sized> Run<'_, B> {
             "actions": self.actions_meta,
             "image": { "width": self.next_frame.img_w, "height": self.next_frame.img_h, "scale": (self.next_frame.scale() * 1000.0).round() / 1000.0 },
             "screenshots": self.shots.len(),
+            "crop": self.crop.map(|[x, y, w, h]| json!({ "x": x, "y": y, "width": w, "height": h })),
         });
-        Outcome { text, shots: std::mem::take(&mut self.shots), is_error: failed, stopped: None, metadata }
+        let actions_run = self.actions_meta.len() as u32;
+        Outcome { text, shots: std::mem::take(&mut self.shots), is_error: failed, stopped: None, metadata, refused: false, actions_run }
     }
 
     fn stopped(&mut self, s: Stop) -> Outcome {
@@ -407,6 +580,8 @@ impl<B: Backend + ?Sized> Run<'_, B> {
             is_error: true,
             stopped: Some(s),
             metadata: json!({ "app": self.batch.app, "target": self.t.label, "actions": self.actions_meta, "stopped": s.as_str() }),
+            refused: false,
+            actions_run: self.actions_meta.len() as u32,
         }
     }
 
@@ -532,7 +707,7 @@ impl<B: Backend + ?Sized> Run<'_, B> {
             if fg != fg_before
                 && let Some(w) = now.iter().find(|w| Some(w.id) == fg)
             {
-                if safety::blocked(&w.app, Some(&w.title), &self.policy.config).is_some() {
+                if safety::window_blocked(w, &self.policy.config).is_some() {
                     parts.push(format!("{} is now in front (codado does not operate it)", w.app));
                 } else if !w.title.is_empty() {
                     parts.push(format!("in front: \u{201c}{}\u{201d}{}", short(&w.title, 60), self.app_suffix(w)));
@@ -583,6 +758,8 @@ impl<B: Backend + ?Sized> Run<'_, B> {
     }
 
     /// Captures an area; for an app, everything that is not one of its windows is painted grey.
+    /// On the whole screen, the windows codado does not operate (codado itself, credential
+    /// prompts, password managers, terminals...) are painted grey.
     fn capture_masked(&mut self, area: Rect, order: &[WindowInfo]) -> Result<Pixels, String> {
         let mut px = self.b.capture(area)?;
         if let Some(app) = &self.batch.app {
@@ -596,11 +773,23 @@ impl<B: Backend + ?Sized> Run<'_, B> {
                 })
                 .collect();
             px.mask_to(&z);
+        } else {
+            let all = self.b.windows()?;
+            let visible = all.iter().filter(|w| !w.transparent && !w.minimized);
+            let mut z: Vec<(Rect, bool)> = visible.map(|w| (w.rect, safety::window_blocked(w, &self.policy.config).is_none())).collect();
+            if z.iter().any(|(_, ok)| !ok) {
+                // The desktop itself (no window) stays visible.
+                z.push((area, true));
+                px.mask_to(&z);
+            }
         }
         Ok(px)
     }
 
-    fn screenshot(&mut self, name: &str) -> Result<String, String> {
+    /// An image of the target. `changed_only`: when the model already has a full image of it in
+    /// the same frame and no window came in front since, only the part that changed since that
+    /// image is attached (nothing when nothing changed); a full image otherwise.
+    fn screenshot(&mut self, name: &str, changed_only: bool) -> Result<String, String> {
         let (area, order) = self.current_area()?;
         let frame = Frame::for_area(area);
         self.next_frame = frame;
@@ -611,14 +800,74 @@ impl<B: Backend + ?Sized> Run<'_, B> {
             ));
         }
         let px = self.capture_masked(area, &order)?;
+        let thumb = px.thumb();
+        let stack = self.stack(area, &order);
+        let what = if self.batch.app.is_some() { "other apps greyed out" } else { "windows codado does not operate greyed out" };
+        let key = self.t.key.clone();
+        let mut this_call = ImageTally::default();
+        for s in &self.shots {
+            this_call.add(s.png.len() as u64);
+        }
+        let part = if changed_only {
+            self.st.seen.get(&key).and_then(|seen| changed_part(seen, frame, &thumb, &stack, self.policy.images, this_call))
+        } else {
+            None
+        };
+        match part {
+            Some(Part::Nothing) => {
+                return Ok(format!(
+                    "No screenshot: nothing visible changed since the latest {}x{} image of {}. Coordinates in later calls stay pixels of that image.",
+                    frame.img_w, frame.img_h, self.t.label
+                ));
+            }
+            Some(Part::Crop([x, y, w, h])) => {
+                let png = px.png_part(frame.img_w, frame.img_h, [x, y, w, h])?;
+                self.shots.push(Shot { png, width: w, height: h, name: format!("desktop-{name}-{}.png", self.shots.len() + 1) });
+                self.crop = Some([x, y, w, h]);
+                if let Some(seen) = self.st.seen.get_mut(&key) {
+                    // The model's picture now has the crop in it: every sample the crop shows,
+                    // up to its very edges (a crop at the image's edge included).
+                    seen.thumb.patch(&thumb, &frame.image_span_to_screen([x, y, w, h]));
+                    seen.stack = stack;
+                }
+                return Ok(format!(
+                    "Screenshot attached: only the part of {} that changed since the latest full image ({what}): {w}x{h} pixels, from ({x}, {y}) to ({}, {}) of the {}x{} image. Coordinates in later calls stay pixels of the full {}x{} image: a point (a, b) of this part is ({x} + a, {y} + b) there.",
+                    self.t.label,
+                    x + w,
+                    y + h,
+                    frame.img_w,
+                    frame.img_h,
+                    frame.img_w,
+                    frame.img_h
+                ));
+            }
+            None => {}
+        }
         let png = px.png(frame.img_w, frame.img_h)?;
         let scale = if frame.scale() < 0.999 { format!(", scaled {:.2}× from {}x{} screen pixels", frame.scale(), area.w, area.h) } else { String::new() };
-        let what = if self.batch.app.is_some() { format!("{} (other apps greyed out)", self.t.label) } else { self.t.label.clone() };
         self.shots.push(Shot { png, width: frame.img_w, height: frame.img_h, name: format!("desktop-{name}-{}.png", self.shots.len() + 1) });
+        self.crop = None;
+        self.st.seen.insert(key, Seen { frame, thumb, stack, at: self.policy.images });
         Ok(format!(
-            "Screenshot attached: {what}, {}x{}{scale}. Coordinates in later calls are pixels of this image.",
-            frame.img_w, frame.img_h
+            "Screenshot attached: {} ({what}), {}x{}{scale}. Coordinates in later calls are pixels of this image.",
+            self.t.label, frame.img_w, frame.img_h
         ))
+    }
+
+    /// The windows over the target's area, top first: for an app, down to its lowest window (what
+    /// is below never shows); on the whole screen, all.
+    fn stack(&mut self, area: Rect, order: &[WindowInfo]) -> Vec<u64> {
+        let all = if order.is_empty() { self.b.windows().unwrap_or_default() } else { order.to_vec() };
+        let over: Vec<&WindowInfo> = all.iter().filter(|w| !w.transparent && !w.minimized && !w.rect.intersect(&area).is_empty()).collect();
+        let end = match &self.batch.app {
+            Some(app) => {
+                let filter = self.batch.window.as_deref().map(str::to_lowercase);
+                let mine = |w: &WindowInfo| w.app == *app && filter.as_ref().is_none_or(|f| w.title.is_empty() || w.title.to_lowercase().contains(f));
+                over.iter().rposition(|w| mine(w)).map_or(0, |i| i + 1)
+            }
+            None => over.len(),
+        };
+        over[..end].iter().map(|w| w.id).collect()
     }
 
     fn zoom(&mut self, region: [f64; 4]) -> Result<String, String> {
@@ -710,7 +959,7 @@ impl<B: Backend + ?Sized> Run<'_, B> {
                 return Err(format!("no window of `{app}` is open any more"));
             }
             for w in &mine {
-                if let Some(why) = safety::blocked(&w.app, Some(&w.title), &self.policy.config) {
+                if let Some(why) = safety::window_blocked(w, &self.policy.config) {
                     return Err(format!("codado does not operate this window: {why}"));
                 }
             }
@@ -725,7 +974,7 @@ impl<B: Backend + ?Sized> Run<'_, B> {
         let fg = self.b.foreground();
         if self.batch.app.is_none() {
             if let Some(w) = all.iter().find(|w| Some(w.id) == fg)
-                && let Some(why) = safety::blocked(&w.app, Some(&w.title), &self.policy.config)
+                && let Some(why) = safety::window_blocked(w, &self.policy.config)
             {
                 return Err(Fail::Error(format!("the window in front is {} and codado does not operate it: {why}", w.app)));
             }
@@ -745,6 +994,30 @@ impl<B: Backend + ?Sized> Run<'_, B> {
         }
         self.t.main = Some(main);
         self.show_overlay();
+        Ok(())
+    }
+
+    /// Between the chords and typed chunks of one action: the window in front must still be one
+    /// the call may type into (a window of the app; on the whole screen, one codado operates).
+    /// Nothing is brought forward here: a window that took the focus during the action (the app
+    /// closed, another app's dialog, codado itself) stops it.
+    fn guard_front(&mut self) -> Result<(), Fail> {
+        let all = self.refresh_windows()?;
+        let fg = self.b.foreground();
+        let front = all.iter().find(|w| Some(w.id) == fg);
+        if let Some(w) = front
+            && let Some(why) = safety::window_blocked(w, &self.policy.config)
+        {
+            return Err(Fail::Error(format!("stopped: the window in front is now {} and codado does not operate it: {why}", w.app)));
+        }
+        if let Some(app) = &self.batch.app
+            && !front.is_some_and(|w| w.app == *app)
+        {
+            return Err(Fail::Error(format!(
+                "stopped: {} is no longer in front (another window took the focus during the action); take a screenshot to see what happened",
+                self.t.label
+            )));
+        }
         Ok(())
     }
 
@@ -777,12 +1050,33 @@ impl<B: Backend + ?Sized> Run<'_, B> {
                 }))
             }
             None => match info {
-                Some(w) => match safety::blocked(&w.app, Some(&w.title), &self.policy.config) {
+                Some(w) => match safety::window_blocked(w, &self.policy.config) {
                     Some(why) => Err(Fail::Error(format!("that point is on {}, which codado does not operate: {why}", w.app))),
                     None => Ok(()),
                 },
                 None => Ok(()),
             },
+        }
+    }
+
+    /// Checks where a drag ends: on the app or bare desktop space (for an app), or anywhere but a
+    /// window codado does not operate (on the whole screen).
+    fn guard_drop(&mut self, p: Point) -> Result<(), Fail> {
+        let screens = self.b.screens()?;
+        if !screens.iter().any(|s| s.contains(p)) {
+            return Err(Fail::Error("the drag ends outside every screen".to_owned()));
+        }
+        let all = self.refresh_windows()?;
+        let Some(w) = self.b.window_at(p).and_then(|id| all.iter().find(|w| w.id == id)) else { return Ok(()) };
+        if let Some(why) = safety::window_blocked(w, &self.policy.config) {
+            return Err(Fail::Error(format!("the drag would end on {}, which codado does not operate: {why}", w.app)));
+        }
+        match &self.batch.app {
+            Some(app) if w.app != *app => {
+                let (ix, iy) = self.frame.to_image(p);
+                Err(Fail::Error(format!("the drag would end at ({ix}, {iy}) on {} \u{201c}{}\u{201d}, not {app}", w.app, short(&w.title, 40))))
+            }
+            _ => Ok(()),
         }
     }
 
@@ -805,22 +1099,52 @@ impl<B: Backend + ?Sized> Run<'_, B> {
         if registered || (c.has(Named::Ctrl) && c.has(Named::Alt) && c.key == Some(Key::Named(Named::Escape))) {
             return Err(format!("{} is codado's stop hotkey", c.label()));
         }
-        if self.batch.app.is_some() && c.is_system() {
-            return Err(format!("{} acts outside {} (system shortcut), so codado does not send it while operating one app", c.label(), self.t.label));
+        if c.is_system() {
+            return Err(format!(
+                "{} is a system shortcut (it switches, closes or opens windows beyond {}), so codado does not send it; use the app's own menus and buttons, or click the window you want",
+                c.label(),
+                self.t.label
+            ));
         }
         Ok(())
     }
 
-    fn show_overlay(&mut self) {
-        let rect = self.t.main.as_ref().map(|w| w.rect);
-        let label = match &self.t.main {
+    /// What the indicator shows of the target: the main window's title and frame (as it is now,
+    /// when `fresh`), or the screen.
+    fn indicator(&mut self, acting: bool, fresh: bool) -> Overlay {
+        let main = match (&self.t.main, fresh) {
+            (Some(w), true) => self.b.windows().ok().and_then(|all| all.into_iter().find(|x| x.id == w.id)),
+            (main, _) => main.clone(),
+        };
+        let label = match &main {
             Some(w) if !w.title.is_empty() => short(&w.title, 50),
             _ => self.t.label.clone(),
         };
-        self.b.overlay(Some(Overlay { label, rect }));
+        let rect = main.as_ref().filter(|w| !w.minimized && !w.rect.is_empty()).map(|w| w.rect);
+        Overlay { label, rect, window: main.map(|w| w.id), acting }
+    }
+
+    fn show_overlay(&mut self) {
+        let o = self.indicator(true, false);
+        self.b.overlay(Some(o));
         self.shown_overlay = true;
         if self.user_baseline.is_none() {
             self.user_baseline = self.b.user_inputs();
+        }
+    }
+
+    /// The indicator once the actions are over. `signal = "turn"`: dimmed until the turn ends
+    /// (the model may act again), whether or not this call acted; `"call"`: hidden. A stop (the
+    /// hotkey, the Stop button) hides it at once: the turn is ending.
+    fn end_overlay(&mut self, stopped: Option<Stop>) {
+        // A call that never looked at the stop (it had no actions) asks now: its turn may have
+        // ended while it waited for the worker, and a dimmed indicator would outlive it.
+        let stopping = matches!(stopped.or_else(|| (self.stop)()), Some(Stop::Hotkey | Stop::Cancelled));
+        if self.policy.config.signal == DesktopSignal::Turn && !stopping {
+            let o = self.indicator(false, true);
+            self.b.overlay(Some(o));
+        } else if self.shown_overlay || stopping {
+            self.b.overlay(None);
         }
     }
 
@@ -906,7 +1230,7 @@ impl<B: Backend + ?Sized> Run<'_, B> {
 
     fn action(&mut self, a: &Action, settle: bool) -> Result<String, Fail> {
         let note = match a {
-            Action::Screenshot => self.screenshot("step")?,
+            Action::Screenshot => self.screenshot("step", false)?,
             Action::Zoom { region } => self.zoom(*region)?,
             Action::Elements { query, max } => self.elements(query.clone(), *max)?,
             Action::Windows => self.windows()?,
@@ -950,6 +1274,7 @@ impl<B: Backend + ?Sized> Run<'_, B> {
                 let p0 = self.point(from)?;
                 let p1 = self.point(to)?;
                 self.guard_point(p0)?;
+                self.guard_drop(p1)?;
                 self.drag(p0, p1)?;
                 self.mark_input();
                 String::new()
@@ -979,8 +1304,18 @@ impl<B: Backend + ?Sized> Run<'_, B> {
             Action::Type { text } => {
                 self.ensure_front()?;
                 self.guard_text()?;
-                self.b.text(text)?;
-                self.mark_input();
+                let mut after_break = false;
+                for (i, chunk) in typing_chunks(text).into_iter().enumerate() {
+                    if i > 0 {
+                        // Enter or Tab may have moved the focus (another window, a password field).
+                        self.b.sleep_ms(if after_break { CHUNK_SETTLE_MS } else { 12 });
+                        self.guard_front()?;
+                        self.guard_text()?;
+                    }
+                    self.b.text(chunk)?;
+                    self.mark_input();
+                    after_break = chunk.ends_with(['\n', '\r', '\t']);
+                }
                 String::new()
             }
             Action::Key { chords, repeat } => {
@@ -991,8 +1326,17 @@ impl<B: Backend + ?Sized> Run<'_, B> {
                 if chords.iter().any(Chord::enters_text) {
                     self.guard_text()?;
                 }
+                let mut first = true;
                 for _ in 0..*repeat {
                     for c in chords {
+                        if !first {
+                            // The last chord may have closed or switched the window.
+                            self.guard_front()?;
+                            if c.enters_text() {
+                                self.guard_text()?;
+                            }
+                        }
+                        first = false;
                         self.chord(c)?;
                         self.b.sleep_ms(12);
                     }
@@ -1099,7 +1443,7 @@ impl<B: Backend + ?Sized> Run<'_, B> {
                 let Some(w) = all.iter().find(|w| Some(w.id) == fg) else {
                     return Err(Fail::Error("no window is in front".to_owned()));
                 };
-                if let Some(why) = safety::blocked(&w.app, Some(&w.title), &self.policy.config) {
+                if let Some(why) = safety::window_blocked(w, &self.policy.config) {
                     return Err(Fail::Error(format!("the window in front is {}, which codado does not operate: {why}", w.app)));
                 }
                 vec![w.id]
@@ -1159,7 +1503,7 @@ impl<B: Backend + ?Sized> Run<'_, B> {
         for w in list {
             let front = if Some(w.id) == fg { ", in front" } else { "" };
             let min = if w.minimized { ", minimized" } else { "" };
-            let blocked = safety::blocked(&w.app, Some(&w.title), &self.policy.config).is_some();
+            let blocked = safety::window_blocked(w, &self.policy.config).is_some();
             let (x, y, ww, hh) = self.frame.rect_to_image(&w.rect);
             let title = if blocked { "(off-limits)".to_owned() } else if w.title.is_empty() { "(untitled popup)".to_owned() } else { format!("\u{201c}{}\u{201d}", short(&w.title, 70)) };
             let app = if self.batch.app.is_none() { format!(" [{}]", w.app) } else { String::new() };

@@ -1,14 +1,15 @@
-import { Bot, ChevronDown, EyeOff, GitFork, Info, Layers, MoreHorizontal, Pencil, Shield, Undo2, type LucideIcon } from 'lucide-react';
+import { Bot, ChevronDown, EyeOff, FileClock, GitFork, History, Info, Layers, MoreHorizontal, Pencil, Redo2, Shield, Undo2, type LucideIcon } from 'lucide-react';
 import { memo, useMemo, useState, type ReactNode } from 'react';
-import { useFeature, useMessage, useSession } from '@/lib/api';
+import { useFeature, useFileRewinds, useMessage, useSession } from '@/lib/api';
 import { isRunningStatus } from '@/lib/derive';
 import { formatClock } from '@/lib/format';
 import type { AttachmentMeta, Message, MessageId, SessionId } from '@/lib/protocol/types';
 import { setUiValue, useUiValue } from '@/lib/uiState';
-import { Lightbox, Menu, cx } from '../common';
+import { Lightbox, Menu, cx, type MenuItem } from '../common';
 import { AttachmentThumb } from './AttachmentThumb';
 import { CopyButton } from './CopyButton';
 import { FileChip } from './FileChip';
+import { plural, startFileRewind, undoableRewind } from './fileRewind';
 import { ForkChips } from './ForkBanner';
 import { forkToComposer, removeTurn, rewindTo, useSummaryGuard } from './messageActions';
 import { MessageEditor } from './MessageEditor';
@@ -67,6 +68,46 @@ function SessionOrigin({ info }: { info: OriginInfo }) {
   );
 }
 
+/**
+ * Runs once the menu has closed and handed focus back to its trigger: a dialog opened first would
+ * see that focus move as "outside" and close.
+ */
+const afterMenu = (run: () => void) => void setTimeout(run, 0);
+
+/** "Rewind files to here", "Rewind conversation and files" and, while that rewind stands, its undo (docs/CHECKPOINTS_PLAN.md). */
+function fileRewindItems(
+  sid: SessionId,
+  m: Message,
+  running: boolean,
+  undoable: { id: string; files: number } | null,
+  guard: (seq: number, run: (allowSummaryReset: boolean) => void) => void,
+): MenuItem[] {
+  const items: MenuItem[] = [
+    {
+      label: running ? 'Stop and rewind files to here' : 'Rewind files to here',
+      icon: <FileClock size={14} />,
+      description: 'Files the agent changed from here on go back to how they were. The conversation stays.',
+      onSelect: () => afterMenu(() => void startFileRewind(sid, { messageId: m.id })),
+    },
+    {
+      label: running ? 'Stop and rewind conversation and files' : 'Rewind conversation and files',
+      icon: <History size={14} />,
+      description: 'The files go back too, and this message and everything after it leave the context.',
+      onSelect: () => guard(m.seq, (allowSummaryReset) => afterMenu(() => void startFileRewind(sid, { messageId: m.id }, { conversation: true, allowSummaryReset }))),
+    },
+  ];
+  if (undoable) {
+    const id = undoable.id;
+    items.push({
+      label: running ? 'Stop and undo file rewind' : 'Undo file rewind',
+      icon: <Redo2 size={14} />,
+      description: `Puts back the ${plural(undoable.files, 'file')} that rewind changed.`,
+      onSelect: () => afterMenu(() => void startFileRewind(sid, { rewindId: id })),
+    });
+  }
+  return items;
+}
+
 export interface UserMessageProps {
   sessionId: SessionId;
   messageId: MessageId;
@@ -88,7 +129,11 @@ export const UserMessage = memo(function UserMessage({ sessionId, messageId, las
   const [editing, setEditing] = useUiValue(`tx:user-edit:${messageId}`, false);
   const canFork = useFeature('fork_session') !== false;
   const canRemove = useFeature('discard_messages') !== false;
+  // A daemon without removing (older) cannot rewind files either.
+  const canRewindFiles = useFeature('preview_file_rewind') !== false && canRemove;
   const running = isRunningStatus(useSession(sessionId)?.status);
+  const rewinds = useFileRewinds(canRewindFiles ? sessionId : null);
+  const undoable = useMemo(() => undoableRewind(rewinds, messageId), [rewinds, messageId]);
   const { guard, dialog } = useSummaryGuard(sessionId);
   const forkMids = useMemo(() => [messageId], [messageId]);
   const { images, files, text } = useMemo(() => {
@@ -172,6 +217,7 @@ export const UserMessage = memo(function UserMessage({ sessionId, messageId, las
                     description: 'This turn leaves the context; later turns stay. You can restore it.',
                     onSelect: () => guard(m.seq, (allowSummaryReset) => void removeTurn(sessionId, m.id, allowSummaryReset)),
                   },
+                  ...(canRewindFiles ? ['separator' as const, ...fileRewindItems(sessionId, m, running, undoable, guard)] : []),
                 ]}
               />
             ) : null}

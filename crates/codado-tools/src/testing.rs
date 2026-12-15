@@ -115,5 +115,8 @@ pub fn test_ctx(cwd: &Path) -> ToolCtx {
         policy: Arc::new(crate::ToolPolicy::default()),
         subagent: None,
         user_note: None,
+        mode: codado_core::PermissionMode::default(),
+        history: None,
+        images: crate::ImageTally::default(),
     }
 }

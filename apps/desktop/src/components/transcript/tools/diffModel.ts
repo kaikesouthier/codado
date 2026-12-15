@@ -6,6 +6,7 @@
 import { diffWordsWithSpace } from 'diff';
 import type { HighlightToken } from '@/lib/highlight';
 import { parseUnifiedDiff } from '@/lib/tools';
+import { own } from '@/lib/own';
 
 export type Mark = [start: number, end: number];
 
@@ -214,5 +215,5 @@ export function langFromPath(path: string | null | undefined): string {
   const base = path.replace(/\\/g, '/').split('/').pop() ?? '';
   if (/^dockerfile/i.test(base)) return 'docker';
   const ext = base.includes('.') ? base.slice(base.lastIndexOf('.') + 1).toLowerCase() : '';
-  return EXT_LANG[ext] ?? 'text';
+  return own(EXT_LANG, ext) ?? 'text';
 }

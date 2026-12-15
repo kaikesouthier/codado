@@ -5,6 +5,7 @@
 use crate::StoreError;
 use crate::blobs::{BlobPins, Unlinked, unlink_blob};
 use crate::checkpoint::Checkpointer;
+use crate::file_changes::{self, FileChangeRecord};
 use crate::gc::{self, BlobGcReport};
 use crate::purge::{self, PurgeQueue};
 use crate::schema::WRITER_BUSY_TIMEOUT;
@@ -131,6 +132,18 @@ pub(crate) enum Op {
         /// `Store::open` queues sets it; an explicit `collect_blobs` call does not.
         only_if_due: bool,
     },
+    /// Records changes to files (see `file_changes.rs`). With a budget, the oldest kept content of
+    /// each session written to is dropped beyond it, and its blobs deleted once nothing else names
+    /// them. Rows of a session that is gone are skipped.
+    RecordFileChanges {
+        rows: Vec<FileChangeRecord>,
+        budget: Option<u64>,
+    },
+    /// Drops the file history recorded before `before_ms`, and the blobs nothing else names.
+    PruneFileChanges {
+        before_ms: i64,
+        removed: Arc<Mutex<u64>>,
+    },
     /// Truncates the WAL, vacuums and truncates again. Cannot run inside a transaction, so the
     /// writer runs it alone (see [`Op::is_exclusive`]).
     Scrub,
@@ -141,6 +154,12 @@ pub(crate) enum Op {
     /// Answers once every deleted session's rows are gone (see `purge`). The run loop keeps the
     /// reply until then; it never reaches a batch.
     AwaitPurge,
+    /// Sets (or with `None` removes) one row of the `meta` table: small daemon state that is no
+    /// session's (see `Store::set_meta`).
+    SetMeta {
+        key: String,
+        value: Option<String>,
+    },
 }
 
 impl Op {
@@ -154,25 +173,31 @@ impl Op {
             Op::InsertAttachment { .. } => "insert_attachment",
             Op::InsertSessionTree { .. } => "insert_session_tree",
             Op::EraseMessage { .. } => "erase_message",
+            Op::RecordFileChanges { .. } => "record_file_changes",
+            Op::PruneFileChanges { .. } => "prune_file_changes",
             Op::Flush => "flush",
             Op::CollectBlobs { .. } => "collect_blobs",
             Op::Scrub => "scrub",
             Op::IndexSearch => "index_search",
             Op::AwaitPurge => "await_purge",
+            Op::SetMeta { .. } => "set_meta",
         }
     }
 
     /// Maintenance that is not a write command: not counted in [`crate::StoreStats`], so the
     /// counters keep describing the callers' writes.
     pub(crate) fn silent(&self) -> bool {
-        matches!(self, Op::CollectBlobs { .. } | Op::Scrub | Op::IndexSearch | Op::AwaitPurge)
+        matches!(self, Op::CollectBlobs { .. } | Op::PruneFileChanges { .. } | Op::Scrub | Op::IndexSearch | Op::AwaitPurge | Op::SetMeta { .. })
     }
 
     /// Ops after which the batch is committed before anything else is applied. A deletion
     /// decides what is unreferenced while it runs and unlinks after the commit, so no later write
     /// may slip a new reference in between.
     fn ends_batch(&self) -> bool {
-        matches!(self, Op::DeleteSession { .. } | Op::EraseMessage { .. } | Op::CollectBlobs { .. })
+        matches!(
+            self,
+            Op::DeleteSession { .. } | Op::EraseMessage { .. } | Op::CollectBlobs { .. } | Op::PruneFileChanges { .. }
+        )
     }
 
     /// Ops that cannot run inside a transaction and so never share a batch.
@@ -195,7 +220,15 @@ impl Op {
                 session.payload_len() + messages.iter().map(Op::payload_len).sum::<usize>()
             }
             Op::EraseMessage { data, .. } => data.len(),
-            Op::DeleteSession { .. } | Op::Flush | Op::CollectBlobs { .. } | Op::Scrub | Op::IndexSearch | Op::AwaitPurge => 0,
+            Op::RecordFileChanges { rows, .. } => rows.iter().map(|r| r.path.len() + 256).sum(),
+            Op::SetMeta { key, value } => key.len() + value.as_ref().map_or(0, String::len),
+            Op::DeleteSession { .. }
+            | Op::Flush
+            | Op::CollectBlobs { .. }
+            | Op::PruneFileChanges { .. }
+            | Op::Scrub
+            | Op::IndexSearch
+            | Op::AwaitPurge => 0,
         }
     }
 }
@@ -750,10 +783,13 @@ pub(crate) fn coalesce(ops: &[Op]) -> Vec<Option<usize>> {
             | Op::UpdateMessageHeader { .. }
             | Op::InsertAttachment { .. }
             | Op::InsertSessionTree { .. }
+            | Op::RecordFileChanges { .. }
+            | Op::PruneFileChanges { .. }
             | Op::CollectBlobs { .. }
             | Op::Scrub
             | Op::IndexSearch
             | Op::AwaitPurge
+            | Op::SetMeta { .. }
             | Op::Flush => {}
         }
     }
@@ -980,6 +1016,16 @@ fn apply_op(
 ) -> WriteResult {
     match op {
         Op::Flush => Ok(()),
+        Op::SetMeta { key, value } => {
+            match value {
+                Some(v) => conn
+                    .prepare_cached("INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
+                    .and_then(|mut s| s.execute(params![key, v])),
+                None => conn.prepare_cached("DELETE FROM meta WHERE key = ?1").and_then(|mut s| s.execute([key])),
+            }
+            .wctx(|| format!("set {key} in the meta table"))?;
+            Ok(())
+        }
         Op::UpsertSession { id, updated_at, group_id, data, attachments, title } => {
             let upsert = || -> WriteResult {
                 let updated = conn
@@ -1109,6 +1155,9 @@ fn apply_op(
                 let mut candidates = HashSet::new();
                 gc::message_digests(conn, id, attachments, &mut candidates)
                     .wctx(|| format!("collect the blobs of message {id}"))?;
+                // The prior content of the files its calls changed is content of the message too.
+                file_changes::delete_message(conn, id, &mut candidates)
+                    .wctx(|| format!("delete the file history of message {id}"))?;
                 search::drop_message(conn, id).wctx(|| format!("delete the search index of message {id}"))?;
                 conn.prepare_cached("DELETE FROM parts WHERE message_id = ?1")
                     .and_then(|mut s| s.execute([id]))
@@ -1141,6 +1190,47 @@ fn apply_op(
             search.forget_message(id);
             deferred.unlink.extend(orphans.into_iter().map(|sha| Unlink { sha, report: None }));
             deferred.wal_requests += 1;
+            Ok(())
+        }
+        Op::RecordFileChanges { rows, budget } => {
+            let mut orphans = Vec::new();
+            in_savepoint(conn, || {
+                let mut sessions: Vec<&str> = Vec::new();
+                for row in rows {
+                    let inserted = file_changes::insert(conn, row)
+                        .wctx(|| format!("record a change to {} in session {}", row.path, row.session_id))?;
+                    if inserted && !sessions.contains(&row.session_id.as_str()) {
+                        sessions.push(&row.session_id);
+                    }
+                }
+                let mut freed = HashSet::new();
+                if let Some(budget) = budget {
+                    for session in sessions {
+                        file_changes::enforce_budget(conn, session, *budget, &mut freed)
+                            .wctx(|| format!("keep the file history of session {session} within its budget"))?;
+                    }
+                }
+                if !freed.is_empty() {
+                    orphans = gc::unreferenced(conn, &env.blobs_dir, freed)
+                        .wctx(|| "look for blobs the file history no longer keeps".to_owned())?;
+                }
+                Ok(())
+            })?;
+            deferred.release.extend(rows.iter().filter_map(|r| r.blob.clone()));
+            deferred.unlink.extend(orphans.into_iter().map(|sha| Unlink { sha, report: None }));
+            Ok(())
+        }
+        Op::PruneFileChanges { before_ms, removed } => {
+            let mut orphans = Vec::new();
+            in_savepoint(conn, || {
+                let mut freed = HashSet::new();
+                let n = file_changes::prune(conn, *before_ms, &mut freed).wctx(|| "drop old file history".to_owned())?;
+                *removed.lock().unwrap_or_else(PoisonError::into_inner) = n as u64;
+                orphans = gc::unreferenced(conn, &env.blobs_dir, freed)
+                    .wctx(|| "look for blobs the file history no longer keeps".to_owned())?;
+                Ok(())
+            })?;
+            deferred.unlink.extend(orphans.into_iter().map(|sha| Unlink { sha, report: None }));
             Ok(())
         }
         Op::CollectBlobs { min_age, report, only_if_due } => {

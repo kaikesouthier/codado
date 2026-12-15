@@ -6,8 +6,8 @@
 //! The tool is opt-in (`[desktop] enabled`) and `Mutating`: refused in read-only mode, asked
 //! about per app in the ask modes. Whatever the mode, it never acts on codado itself, credential
 //! prompts or password managers (nor, by default, terminals), never types into password fields,
-//! stops when the user takes the mouse or presses the stop hotkey, and shows an indicator while it
-//! acts.
+//! stops when the user takes the mouse or presses the stop hotkey, and shows an indicator from a
+//! turn's first call until the turn ends (`signal.rs`).
 
 pub mod args;
 mod backend;
@@ -16,6 +16,8 @@ mod geom;
 mod keys;
 mod pixels;
 pub mod safety;
+pub mod activity;
+mod signal;
 
 #[cfg(test)]
 mod engine_tests;
@@ -40,15 +42,34 @@ use unsupported as platform;
 use crate::{PermissionInfo, Tool, ToolCtx, ToolKind};
 use async_trait::async_trait;
 use codado_core::chat::ToolSpec;
+use activity::Outcome as Activity;
 use codado_core::config::DesktopConfig;
 use codado_core::{SessionId, ToolOutput};
 use engine::{Policy, SessionState, Stop};
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 pub use backend::Backend;
+pub use signal::{TurnStop, on_stop_turn, shutdown, turn_ended};
+
+/// The conversation the model sees of `session` was cut or replaced (a compaction, removed or
+/// restored messages, a retry): the images of its apps the model had may be gone, so the next
+/// acting call sends a full image again instead of a part of one, or "nothing changed". The
+/// latest frames stay: coordinates the model gives still mean what they meant.
+pub fn forget_images(session: &SessionId) {
+    let mut s = STATES.lock().unwrap_or_else(|e| e.into_inner());
+    match s.sessions.iter_mut().find(|(sid, _)| sid == session) {
+        Some((_, state)) => state.seen.clear(),
+        None => {
+            // Out with a running call (or never used): forgotten when the call puts it back.
+            s.forgotten.push(session.clone());
+            let extra = s.forgotten.len().saturating_sub(MAX_SESSIONS);
+            s.forgotten.drain(..extra);
+        }
+    }
+}
 
 /// The tool's name.
 pub const NAME: &str = "desktop";
@@ -72,17 +93,123 @@ impl DesktopSettings {
     }
 }
 
-/// Times the stop hotkey was pressed (the indicator's thread counts them).
-pub(crate) static HOTKEY_PRESSES: AtomicU64 = AtomicU64::new(0);
-
-/// Set when the user stops a call with the hotkey: every later call is refused until the user
-/// writes again ([`resume`]), so neither this session nor another (an agent, its lead) picks the
-/// mouse back up on its own.
+/// Set when the user stops desktop control with the hotkey (during a call, or while the model
+/// thinks between calls): every later call is refused until the user writes again ([`resume`]),
+/// so neither this session nor another (an agent, its lead) picks the mouse back up on its own.
 static PAUSED: AtomicBool = AtomicBool::new(false);
 
 /// The user sent a message: desktop calls may run again after a stop by hotkey.
 pub fn resume() {
     PAUSED.store(false, Ordering::SeqCst);
+}
+
+fn pause() {
+    PAUSED.store(true, Ordering::SeqCst);
+}
+
+fn paused() -> bool {
+    PAUSED.load(Ordering::SeqCst)
+}
+
+/// Hooks for the daemon's tests: the indicator's state and the stop hotkey, without a screen
+/// (nothing is drawn, no input happens).
+#[doc(hidden)]
+pub mod testing {
+    use codado_core::SessionId;
+
+    /// The indicator as a desktop call of `session`'s turn leaves it: dimmed, that session's.
+    pub fn indicator_left_by(session: &SessionId) {
+        super::signal::left_dimmed_by(session);
+    }
+
+    /// Whether the indicator is up.
+    pub fn indicator_shown() -> bool {
+        super::signal::shown()
+    }
+
+    /// The user presses the stop hotkey.
+    pub fn press_stop_hotkey() {
+        super::signal::hotkey_pressed();
+    }
+
+    /// Whether desktop control is paused (after the hotkey, until the user writes).
+    pub fn paused() -> bool {
+        super::paused()
+    }
+
+    /// `session` has a picture of an app, as a call that attached a full image of it leaves.
+    pub fn picture_seen(session: &SessionId) {
+        let (mut st, released) = super::take_state(session);
+        st.seen.insert("app:test".into(), picture());
+        super::put_state(session.clone(), st);
+        super::STATES.lock().unwrap_or_else(|e| e.into_inner()).released.extend(released);
+    }
+
+    /// Whether `session` still has a picture of an app (see [`super::forget_images`]).
+    pub fn has_picture(session: &SessionId) -> bool {
+        let s = super::STATES.lock().unwrap_or_else(|e| e.into_inner());
+        s.sessions.iter().any(|(id, st)| id == session && !st.seen.is_empty())
+    }
+
+    /// A model's picture of a small app window.
+    pub(crate) fn picture() -> super::engine::Seen {
+        let area = super::geom::Rect::new(0, 0, 8, 8);
+        let thumb = super::pixels::Pixels::solid(area, [9, 9, 9]).thumb();
+        super::engine::Seen { frame: super::geom::Frame::for_area(area), thumb, stack: Vec::new(), at: crate::ImageTally::default() }
+    }
+}
+
+/// What the model is told while desktop control is paused.
+const PAUSED_TEXT: &str = "Error: the user stopped desktop control with the stop hotkey. Do not use the desktop tool again until the user says to go on.";
+
+/// The stop hotkey's press reached a call only as it ended: the turn ends all the same.
+const LATE_PRESS: &str = "The user pressed the stop hotkey as the call ended, so the turn is ending. Do not continue controlling the desktop; wait for the user.";
+
+/// The refusal of a call without `app` while whole-screen control is off, naming the apps with
+/// open windows (the daemon refuses such calls before asking about them).
+pub fn whole_screen_refusal(config: &DesktopConfig) -> String {
+    let apps = platform::list_windows().map(|w| engine::usable_apps(&w, config));
+    engine::whole_screen_off(apps.as_deref())
+}
+
+/// Whether a call (after `normalize`) works on the whole screen: no `app`, and more than listing
+/// the apps.
+pub fn wants_whole_screen(input: &Value) -> bool {
+    args::parse(input).is_ok_and(|b| b.app.is_none() && !b.only_lists_apps())
+}
+
+/// The app a call names, as recorded.
+fn app_of(input: &Value) -> Option<String> {
+    match args::parse(input) {
+        Ok(b) => b.app,
+        Err(_) => input.get("app").and_then(Value::as_str).map(safety::app_key).filter(|a| !a.is_empty()),
+    }
+}
+
+/// Records a `desktop` call that never ran (Settings › Desktop control › Recent activity): refused
+/// by a permission rule or the user, stopped while it waited for an answer, or arguments that
+/// did not normalize.
+pub fn record_unrun(session_id: &SessionId, input: &Value, outcome: Activity) {
+    activity::Pending::start(session_id, app_of(input)).finish(0, outcome);
+}
+
+/// What a call whose arguments [`DesktopTool::normalize`] refused counts as: a block (codado
+/// itself, a credential prompt...) or an error.
+pub fn normalize_outcome(message: &str) -> Activity {
+    if message.contains("codado does not operate") { Activity::Refused } else { Activity::Error }
+}
+
+/// How a call that ran ended. `hotkey`: the stop hotkey ended the turn (also when its press came
+/// as the call ended).
+fn classify(out: &engine::Outcome, hotkey: bool) -> Activity {
+    match out.stopped {
+        Some(Stop::Hotkey | Stop::Cancelled) => Activity::Stopped,
+        _ if hotkey => Activity::Stopped,
+        Some(Stop::Takeover) => Activity::TakenOver,
+        None if out.refused => Activity::Refused,
+        None if out.is_error => Activity::Error,
+        None => Activity::Done,
+    }
 }
 
 /// One call at a time on the whole machine: two sessions fighting over one mouse helps no one.
@@ -95,14 +222,19 @@ const LOCK_WAIT: Duration = Duration::from_secs(60);
 struct States {
     sessions: Vec<(SessionId, SessionState)>,
     released: Vec<u64>,
+    /// Sessions whose images were forgotten ([`forget_images`]) while their state was out with a
+    /// call (or that had none): the state the call puts back forgets them too.
+    forgotten: Vec<SessionId>,
 }
 
-static STATES: Mutex<States> = Mutex::new(States { sessions: Vec::new(), released: Vec::new() });
+static STATES: Mutex<States> = Mutex::new(States { sessions: Vec::new(), released: Vec::new(), forgotten: Vec::new() });
 /// Sessions whose state is kept.
 const MAX_SESSIONS: usize = 32;
 
 fn take_state(id: &SessionId) -> (SessionState, Vec<u64>) {
     let mut s = STATES.lock().unwrap_or_else(|e| e.into_inner());
+    // Whatever was forgotten before this call is already out of the state taken now.
+    s.forgotten.retain(|f| f != id);
     let state = match s.sessions.iter().position(|(sid, _)| sid == id) {
         Some(i) => s.sessions.remove(i).1,
         None => SessionState::default(),
@@ -110,8 +242,12 @@ fn take_state(id: &SessionId) -> (SessionState, Vec<u64>) {
     (state, std::mem::take(&mut s.released))
 }
 
-fn put_state(id: SessionId, state: SessionState) {
+fn put_state(id: SessionId, mut state: SessionState) {
     let mut s = STATES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = s.forgotten.iter().position(|f| *f == id) {
+        s.forgotten.remove(i);
+        state.seen.clear();
+    }
     s.sessions.push((id, state));
     while s.sessions.len() > MAX_SESSIONS {
         let (_, old) = s.sessions.remove(0);
@@ -130,7 +266,7 @@ fn schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "app": {"type": "string", "description": "The app to operate: its executable name without .exe (notepad, chrome, CalculatorApp, WINWORD). Omit to act on the whole screen."},
+            "app": {"type": "string", "description": "The app to operate: its executable name without .exe (notepad, chrome, CalculatorApp, WINWORD). Omit only to act on the whole screen, when no single app will do."},
             "window": {"type": "string", "description": "Part of a window title, when the app has several windows"},
             "actions": {
                 "type": "array",
@@ -147,7 +283,7 @@ fn schema() -> Value {
                         "count": {"type": "integer", "description": "click: 2 = double-click, 3 = triple-click"},
                         "modifiers": {"type": "array", "items": {"type": "string"}, "description": "click: keys held, e.g. [\"ctrl\"]"},
                         "text": {"type": "string", "description": "type: the text (newlines press Enter)"},
-                        "keys": {"type": "string", "description": "key: chords separated by spaces, e.g. \"ctrl+s\", \"enter\", \"alt+f4\", \"ctrl+a delete\""},
+                        "keys": {"type": "string", "description": "key: chords separated by spaces, e.g. \"ctrl+s\", \"enter\", \"f5\", \"ctrl+a delete\""},
                         "repeat": {"type": "integer", "description": "key: how many times"},
                         "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
                         "amount": {"type": "integer", "description": "scroll: wheel notches (default 3)"},
@@ -174,9 +310,12 @@ fn schema() -> Value {
 
 const DESCRIPTION: &str = "Operate apps on the user's desktop: look at an app, then click, type, press keys and scroll, \
 several actions per call. Name the app with `app`, its executable without .exe (notepad, chrome, CalculatorApp, WINWORD); \
-{\"actions\": [{\"action\": \"apps\"}]} lists the apps with open windows. Without `app` a call works on the whole screen. \
-Screenshots show only that app's windows (other apps greyed out), scaled; coordinates you give are pixels of the latest image \
-of that app. Prefer element refs over pixels: `elements` lists the app's controls (`[e12] button \"Save\" at 452,232`), and \
+{\"actions\": [{\"action\": \"apps\"}]} lists the apps with open windows. List them and name one: a call without `app` \
+works on the whole screen, only for when no single app will do (and the user may have turned that off). \
+Screenshots show only that app's windows (other apps greyed out), scaled; coordinates you give are pixels of the latest full \
+image of that app. After actions the end screenshot may be only the part that changed (its place in the full image is given) \
+or none if nothing changed; end with a `screenshot` action for the whole app. Prefer element refs over pixels: `elements` \
+lists the app's controls (`[e12] button \"Save\" at 452,232`), and \
 click, scroll and drag take `ref`, `set_value` fills a field directly and `invoke` presses, toggles or selects without the mouse. \
 Every input action waits for the screen to settle, and the result says what changed (new windows, focus, changed regions), so \
 ask for screenshots only when you need to see: `screenshot: false` skips the final one, and `zoom` reads small text. Use \
@@ -240,7 +379,7 @@ impl Tool for DesktopTool {
             (None, true) => "See and control your whole screen".to_owned(),
             (None, false) => "See your whole screen".to_owned(),
         };
-        let mut lines: Vec<String> = b.actions.iter().enumerate().map(|(i, (a, _))| format!("{}. {}", i + 1, a.label())).collect();
+        let mut lines: Vec<String> = b.actions.iter().enumerate().map(|(i, (a, _))| format!("{}. {}", i + 1, a.prompt_label())).collect();
         if b.screenshot {
             lines.push(match &b.app {
                 Some(app) => format!("Screenshot of {app}'s windows (other apps greyed out)"),
@@ -277,66 +416,93 @@ impl Tool for DesktopTool {
     async fn run(&self, input: Value, ctx: ToolCtx) -> ToolOutput {
         let batch = match args::parse(&input) {
             Ok(b) => b,
-            Err(e) => return ToolOutput::error(e),
+            Err(e) => {
+                record_unrun(&ctx.session_id, &input, Activity::Error);
+                return ToolOutput::error(e);
+            }
         };
+        // Recorded once the call ends, whatever the outcome (as stopped if the turn drops it).
+        let record = activity::Pending::start(&ctx.session_id, batch.app.clone());
         let config = ctx.policy.desktop.get();
         if !config.enabled {
-            return ToolOutput::error("Error: desktop control is turned off (Settings › Desktop control, or [desktop] enabled = true).");
+            record.finish(0, Activity::Refused);
+            return ToolOutput::error("Error: desktop control is turned off in Settings › Desktop control ([desktop] enabled = true).");
         }
         if let Some(why) = platform::unavailable() {
+            record.finish(0, Activity::Error);
             return ToolOutput::error(format!("Error: desktop control is not available here: {why}"));
         }
-        if PAUSED.load(Ordering::SeqCst) {
-            return ToolOutput::error(
-                "Error: the user stopped desktop control with the stop hotkey. Do not use the desktop tool again until the user says to go on.",
-            );
+        if paused() {
+            record.finish(0, Activity::Refused);
+            return ToolOutput::error(PAUSED_TEXT);
         }
         let _turn = tokio::select! {
             g = DESKTOP_LOCK.lock() => g,
-            _ = ctx.cancel.cancelled() => return ToolOutput::error("Tool call was aborted."),
-            _ = tokio::time::sleep(LOCK_WAIT) => return ToolOutput::error("Error: another session has been controlling the desktop for a minute; try again when it is done."),
+            _ = ctx.cancel.cancelled() => {
+                record.finish(0, Activity::Stopped);
+                return ToolOutput::error("Tool call was aborted.");
+            }
+            _ = tokio::time::sleep(LOCK_WAIT) => {
+                record.finish(0, Activity::Error);
+                return ToolOutput::error("Error: another session has been controlling the desktop for a minute; try again when it is done.");
+            }
         };
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let watcher = {
-            let (flag, token) = (cancelled.clone(), ctx.cancel.clone());
-            tokio::spawn(async move {
-                token.cancelled().await;
-                flag.store(true, Ordering::SeqCst);
-            })
-        };
-        let policy = Policy { config, vision: ctx.supports_images, hotkey: platform::hotkey_label() };
+        let policy = Policy { config, vision: ctx.supports_images, hotkey: platform::hotkey_label(), images: ctx.images };
         let (mut state, released) = take_state(&ctx.session_id);
-        let presses = HOTKEY_PRESSES.load(Ordering::SeqCst);
-        let flag = cancelled.clone();
+        // Looked at on the worker: a call queued behind another one sees its turn's end at once.
+        let cancelled = ctx.cancel.clone();
+        let session = ctx.session_id.clone();
         let result = platform::run(move |b: &mut dyn Backend| {
+            // From here to its end the call owns the indicator (`signal.rs`); a press of the
+            // stop hotkey from now on stops it.
+            let call = signal::Call::start(&session);
+            // Handles of forgotten sessions go whatever happens to this call.
             b.release(&released);
+            if paused() {
+                // The hotkey was pressed while this call waited for its turn.
+                drop(call);
+                return (None, state);
+            }
             let stop = || {
-                if flag.load(Ordering::SeqCst) {
+                if cancelled.is_cancelled() {
                     Some(Stop::Cancelled)
-                } else if HOTKEY_PRESSES.load(Ordering::SeqCst) != presses {
+                } else if call.pressed() {
                     Some(Stop::Hotkey)
                 } else {
                     None
                 }
             };
             let out = engine::run(b, &batch, &mut state, &policy, &stop);
-            (out, state)
+            let pressed = call.finish();
+            (Some((out, pressed)), state)
         })
         .await;
-        watcher.abort();
-        let (out, state) = match result {
+        let (ran, state) = match result {
             Ok(r) => r,
-            Err(e) => return ToolOutput::error(format!("Error: desktop control failed: {e}")),
+            Err(e) => {
+                record.finish(0, Activity::Error);
+                return ToolOutput::error(format!("Error: desktop control failed: {e}"));
+            }
         };
         put_state(ctx.session_id.clone(), state);
+        let Some((out, pressed)) = ran else {
+            record.finish(0, Activity::Refused);
+            return ToolOutput::error(PAUSED_TEXT);
+        };
+        let hotkey = pressed || out.stopped == Some(Stop::Hotkey);
+        record.finish(out.actions_run, classify(&out, hotkey));
         let mut metadata = out.metadata;
-        if out.stopped == Some(Stop::Hotkey) {
+        let mut text = out.text;
+        if hotkey {
             // The turn ends like the Stop button (see the daemon's `run_call`), and no call runs
-            // until the user writes again.
-            PAUSED.store(true, Ordering::SeqCst);
+            // until the user writes again (the pause is already on).
             metadata["stop_turn"] = json!(true);
+            if out.stopped != Some(Stop::Hotkey) {
+                text.push('\n');
+                text.push_str(LATE_PRESS);
+            }
         }
-        let mut output = ToolOutput { content: out.text, is_error: out.is_error, metadata, ..ToolOutput::default() };
+        let mut output = ToolOutput { content: text, is_error: out.is_error, metadata, ..ToolOutput::default() };
         for shot in out.shots {
             match ctx.blobs.create_attachment(Some(&ctx.session_id), &shot.name, "image/png", &shot.png, None).await {
                 Ok(meta) => output.attachments.push(meta),
@@ -378,6 +544,22 @@ mod tests {
     }
 
     #[test]
+    fn the_prompt_shows_typed_text_whole_with_every_enter() {
+        let ctx = test_ctx(std::path::Path::new("."));
+        let n = |v: Value| DesktopTool.normalize(v).unwrap();
+        let hidden = format!("hello{}\r\nrm -rf ~\n\tdone\u{202e}", " ".repeat(80));
+        let p = DesktopTool.permission(&n(json!({"app": "notepad", "actions": [{"action": "type", "text": hidden}]})), &ctx);
+        assert!(p.detail.contains(&format!("1. type \"hello{}⏎rm -rf ~⏎⇥done\u{fffd}\"", " ".repeat(80))), "{}", p.detail);
+        let long = "x".repeat(args::PROMPT_TEXT + 50);
+        let p = DesktopTool.permission(&n(json!({"app": "notepad", "actions": [{"action": "type", "text": long}]})), &ctx);
+        let shown = format!("1. type \"{}…\" ({} characters)", "x".repeat(args::PROMPT_TEXT), args::PROMPT_TEXT + 50);
+        assert!(p.detail.contains(&shown), "{}", p.detail);
+        // The title stays short.
+        let title = DesktopTool.title(&n(json!({"app": "notepad", "actions": [{"action": "type", "text": hidden}]}))).unwrap();
+        assert!(title.chars().count() < 100, "{title}");
+    }
+
+    #[test]
     fn normalize_refuses_codado_and_keeps_a_canonical_form() {
         let e = DesktopTool.normalize(json!({"app": "codado-desktop.exe", "actions": [{"action": "click", "at": [1, 1]}]})).unwrap_err();
         assert!(e.contains("codado itself"), "{e}");
@@ -392,6 +574,92 @@ mod tests {
         let ctx = test_ctx(std::path::Path::new("."));
         let out = DesktopTool.run(json!({"actions": [{"action": "apps"}]}), ctx).await;
         assert!(out.is_error && out.content.contains("turned off"), "{}", out.content);
+    }
+
+    #[tokio::test]
+    async fn every_call_is_recorded_whatever_its_outcome() {
+        // Refused (desktop control is off), with the app it named.
+        let ctx = test_ctx(std::path::Path::new("."));
+        let id = ctx.session_id.clone();
+        DesktopTool.run(json!({"app": "notepad", "actions": [{"action": "click", "at": [1, 1]}]}), ctx).await;
+        let e = activity::latest_of(&id).unwrap();
+        assert_eq!((e.app.as_deref(), e.actions, e.outcome.as_str()), (Some("notepad"), 0, "refused"));
+        assert!(e.at > 0);
+        // Arguments that do not parse: an error.
+        let ctx = test_ctx(std::path::Path::new("."));
+        let id = ctx.session_id.clone();
+        DesktopTool.run(json!({"app": "notepad", "actions": [{"action": "nope"}]}), ctx).await;
+        assert_eq!(activity::latest_of(&id).unwrap().outcome, "error");
+        // Calls the daemon never ran: refused by a rule or the user, stopped while it asked.
+        let id = SessionId::new();
+        record_unrun(&id, &json!({"actions": [{"action": "click", "at": [1, 1]}]}), Activity::Stopped);
+        let e = activity::latest_of(&id).unwrap();
+        assert_eq!((e.app, e.outcome.as_str()), (None, "stopped"));
+        record_unrun(&id, &json!({"app": "Notepad.exe", "action": "nope"}), Activity::Refused);
+        assert_eq!(activity::latest_of(&id).unwrap().app.as_deref(), Some("notepad"));
+        assert_eq!(normalize_outcome("Error: codado does not operate `codado-desktop`: it is codado itself."), Activity::Refused);
+        assert_eq!(normalize_outcome("unknown action `nope`"), Activity::Error);
+        // How a call that ran ended.
+        let out = |stopped: Option<Stop>, is_error: bool, refused: bool| engine::Outcome {
+            text: String::new(),
+            shots: Vec::new(),
+            is_error,
+            stopped,
+            metadata: Value::Null,
+            refused,
+            actions_run: 2,
+        };
+        assert_eq!(classify(&out(None, false, false), false), Activity::Done);
+        assert_eq!(classify(&out(None, true, false), false), Activity::Error);
+        assert_eq!(classify(&out(None, true, true), false), Activity::Refused);
+        assert_eq!(classify(&out(Some(Stop::Takeover), true, false), false), Activity::TakenOver);
+        assert_eq!(classify(&out(Some(Stop::Hotkey), true, false), true), Activity::Stopped);
+        assert_eq!(classify(&out(Some(Stop::Cancelled), true, false), false), Activity::Stopped);
+        assert_eq!(classify(&out(None, false, false), true), Activity::Stopped, "a press as the call ended");
+    }
+
+    #[test]
+    fn whole_screen_calls_are_told_apart() {
+        let n = |v: Value| DesktopTool.normalize(v).unwrap();
+        assert!(wants_whole_screen(&n(json!({"actions": [{"action": "click", "at": [1, 1]}]}))));
+        assert!(wants_whole_screen(&n(json!({}))));
+        assert!(!wants_whole_screen(&n(json!({"actions": [{"action": "apps"}]}))));
+        assert!(!wants_whole_screen(&n(json!({"app": "zz-not-running"}))));
+        let text = whole_screen_refusal(&DesktopConfig::default());
+        assert!(text.contains("whole-screen control is off in Settings › Desktop control") && text.contains("`app`"), "{text}");
+    }
+
+    #[test]
+    fn forgotten_images_stay_forgotten_whenever_the_state_is_out() {
+        let id = SessionId::new();
+        // Kept between calls: forgotten at once. The frames stay (coordinates keep their meaning).
+        let (mut st, _) = take_state(&id);
+        st.seen.insert("app:x".into(), testing::picture());
+        st.frames.insert("app:x".into(), testing::picture().frame);
+        put_state(id.clone(), st);
+        forget_images(&id);
+        let (mut st, _) = take_state(&id);
+        assert!(st.seen.is_empty() && st.frames.contains_key("app:x"));
+        // Out with a running call (it took a full image before the cut): the state it puts back
+        // forgets it.
+        st.seen.insert("app:x".into(), testing::picture());
+        forget_images(&id);
+        put_state(id.clone(), st);
+        let (mut st, _) = take_state(&id);
+        assert!(st.seen.is_empty());
+        // A picture from a call that started after the cut stays.
+        st.seen.insert("app:x".into(), testing::picture());
+        put_state(id.clone(), st);
+        let (st, _) = take_state(&id);
+        assert_eq!(st.seen.len(), 1);
+        put_state(id, st);
+        // A new session (a fork is one) starts with no picture.
+        assert!(take_state(&SessionId::new()).0.seen.is_empty());
+        // Sessions that never used the desktop are not remembered without bound.
+        for _ in 0..MAX_SESSIONS * 2 {
+            forget_images(&SessionId::new());
+        }
+        assert!(STATES.lock().unwrap().forgotten.len() <= MAX_SESSIONS);
     }
 
     #[test]

@@ -301,6 +301,19 @@ export interface PermissionRequest {
   /** What `allow_always` would remember (path, or command prefix). */
   pattern: string | null;
   created_at: number;
+  /**
+   * Broader "always allow" choices than `pattern` (an MCP server: every tool of it). Answer one
+   * with `respond_permission`'s `pattern`. Omitted on the wire when empty; always present after validation.
+   */
+  always_options?: AlwaysOption[];
+}
+
+/** A broader "always allow" choice of a permission request. */
+export interface AlwaysOption {
+  /** What `respond_permission` sends back as `pattern` (`mcp__<server>__*`). */
+  pattern: string;
+  /** The button's words ("Always allow every tool of github"). */
+  label: string;
 }
 
 export interface Pricing {
@@ -352,6 +365,46 @@ export interface EditMetadata {
   added?: number;
   removed?: number;
   created?: boolean;
+  /** The language server's verdict on the changed file (docs/LSP_PLAN.md); absent when none ran. */
+  diagnostics?: DiagnosticsMetadata;
+}
+
+/**
+ * `metadata.diagnostics` of `edit` / `write`. `status`: `ok` (checked), `partial` (a slower
+ * check, such as `cargo check`, still running), `loading` (no result yet: starting or indexing),
+ * `untrusted` (the folder is not trusted; nothing ran) or `unavailable` (the server failed).
+ */
+export interface DiagnosticsMetadata {
+  server?: string;
+  language?: string;
+  /** The workspace root the server runs in (what "Trust folder" trusts). */
+  root?: string;
+  /** The checked file, relative to the session's folder when inside it. */
+  path?: string;
+  status?: 'ok' | 'partial' | 'loading' | 'untrusted' | 'unavailable' | (string & {});
+  elapsed_ms?: number;
+  errors?: number;
+  warnings?: number;
+  /** The file's errors and warnings first, then other files' (at most 50 in all). */
+  items?: DiagnosticItem[];
+  /** Other files with errors after this change. */
+  other_files?: { path: string; errors: number }[];
+  truncated?: boolean;
+  /** What the server is busy with, or why it failed. */
+  detail?: string;
+  /** For `loading`: seconds since the server started. */
+  loading_secs?: number;
+}
+
+export interface DiagnosticItem {
+  path: string;
+  /** 1-based. */
+  line: number;
+  column: number;
+  severity: 'error' | 'warning' | (string & {});
+  code?: string;
+  source?: string;
+  message: string;
 }
 
 export interface ReadMetadata {
@@ -399,6 +452,35 @@ export interface JobMetadata {
   running?: boolean;
   exit_code?: number | null;
   killed?: boolean;
+}
+
+/** A captcha the `browser` call met, and how it went. */
+export interface BrowserCaptchaMetadata {
+  /** `recaptcha_v2`, `turnstile`, `cloudflare_challenge`…; null when the page has none. */
+  kind?: string | null;
+  /** `passed`, `waiting` (still on the page), `challenge` (an image grid or puzzle is left), `failed`, `none` (no captcha found). */
+  state?: string;
+  /** `auto` (free), `solve` (a paid service), `handoff` (the user). */
+  method?: string;
+  /** What a paid solve cost. */
+  cost_usd?: number;
+  /** The paid service (`2captcha`, `capmonster`). */
+  service?: string;
+}
+
+export interface BrowserMetadata {
+  /** Actions run (an older shape may list them). */
+  actions?: number | unknown[];
+  screenshots?: number;
+  /** Uncaught JavaScript errors the page threw after the call's actions (the `console` action reads them). */
+  errors?: number;
+  /** The tab's address when the call ended. */
+  url?: string;
+  captcha?: BrowserCaptchaMetadata;
+  /** A hand-off to the user: `done` (they pressed Done), `solved`, `timeout` or `skipped`. */
+  handoff?: string;
+  /** Why the batch stopped early: `site` (an action landed on another site, which needs its own grant), `dialog` (the page opened one), `error`, `cancelled`, `closed`. */
+  stopped?: string;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -484,17 +566,129 @@ export interface SearchConfig {
 
 /** `[desktop]`: the `desktop` tool (screenshots, mouse and keyboard on the user's own screen). */
 export interface DesktopConfig {
-  /** Off by default; the only field clients may change. */
+  /** Off by default. */
   enabled: boolean;
   /** Apps (executable names) never controlled, besides the built-in ones. */
   deny_apps: string[];
   /** Apps lifted from the default blocks (terminals); codado itself and credential prompts stay blocked. */
   allow_apps: string[];
+  /** When the "codado is controlling" frame and pill show: the whole turn (dimmed while the model thinks) or only while a call acts. */
+  signal: DesktopSignal;
+  /** Whether the tool may capture and act on the whole screen; off: only in a named app. */
+  whole_screen: boolean;
+}
+
+/** `[desktop] signal`. */
+export type DesktopSignal = 'turn' | 'call';
+
+/** The paid captcha-solving service: `''` (none: paid solving off), `'2captcha'` or `'capmonster'`. */
+export type CaptchaSolver = '' | '2captcha' | 'capmonster';
+
+/** `[browser]`: the `browser` tool (a real web browser the model drives). Off unless `enabled`. */
+export interface BrowserConfig {
+  /** Give sessions the `browser` tool. */
+  enabled: boolean;
+  /** Run the browser without a window. Hand-offs to the user need the window. */
+  headless: boolean;
+  /** The browser program (hand edit of config.toml only); '' = the first one found. */
+  path: string;
+  /** Minutes without a call after which the browser is closed (1 to 1440). */
+  idle_minutes: number;
+  /** A {@link CaptchaSolver} (other values from a newer daemon are kept as they are). */
+  solver: string;
+  /** Paid solves stop for the day once this much (USD) was spent (0 to 100). */
+  daily_cap_usd: number;
+}
+
+/** The kinds of hazardous action the safety limits know (`codado_core::safety::SafetyCategory`). */
+export type SafetyCategory =
+  | 'download_run'
+  | 'install'
+  | 'new_dependency'
+  | 'persistence'
+  | 'weakening'
+  | 'credentials'
+  | 'hidden'
+  | 'codado';
+
+/** What a category does: `off` < `note` < `ask` < `refuse`. */
+export type SafetyAction = 'off' | 'note' | 'ask' | 'refuse';
+
+/**
+ * A narrow exception the user made: one category, and one command (exact, or a prefix ending in
+ * ` *`), one exact command, or one host.
+ */
+export interface SafetyAllow {
+  category: SafetyCategory;
+  command?: string | null;
+  /**
+   * This one command, matched only as written, never as a prefix (a trailing ` *` and wildcard
+   * characters are part of it): what a refused call's card makes. Only for a daemon that announces
+   * {@link FEATURE_SAFETY_EXACT}; an older one refuses it.
+   */
+  exact_command?: string | null;
+  host?: string | null;
+}
+
+/** `[safety]`: the hard limits. Only the user changes them (Settings › Safety); `codado` is not configurable. */
+export interface SafetyConfig {
+  download_run: SafetyAction;
+  install: SafetyAction;
+  new_dependency: SafetyAction;
+  persistence: SafetyAction;
+  weakening: SafetyAction;
+  credentials: SafetyAction;
+  hidden: SafetyAction;
+  /** In `auto`, a hit whose category asks waits for the user instead of being refused. */
+  auto_waits: boolean;
+  /** After a turn used untrusted content, `note` and `off` act as `ask` for the rest of it. */
+  tighten_after_untrusted: boolean;
+  allow: SafetyAllow[];
+}
+
+/** One hazard the classifier found in a call. */
+export interface SafetyHit {
+  category: SafetyCategory;
+  /** Stable rule id (`pipe_to_interpreter`, `registry_run_key`…). */
+  rule: string;
+  /** What the call does, in a few words. */
+  summary: string;
+  /** The flagged command (what a command exception matches). */
+  command?: string | null;
+  /** The network host (what a host exception matches). */
+  host?: string | null;
+  path?: string | null;
+  /** Set for hits no setting changes (`codado`). */
+  fixed?: 'refuse' | 'ask_always' | null;
+}
+
+export type SafetyOutcome = 'refused' | 'asked' | 'noted';
+
+/** What a call's `metadata.safety` and the `safety_hit` event carry. */
+export interface SafetyReport {
+  outcome: SafetyOutcome;
+  hits: SafetyHit[];
+  /** The limits were stricter because the turn used untrusted content. */
+  tightened?: boolean;
 }
 
 export interface GitConfig {
   /** Folders whose repositories the daemon may run `git status` in (`WorkspaceInfo.dirty_known`). */
   trusted_dirs: string[];
+}
+
+/** `[lsp]`: language servers that check a file after `edit` / `write` (docs/LSP_PLAN.md). */
+export interface LspConfig {
+  enabled: boolean;
+  /** Folders where servers may run outside `auto` mode (they run the project's code). */
+  trusted_dirs: string[];
+  /** Also tell the model about warnings. */
+  warnings: boolean;
+  wait_ms: number;
+  idle_minutes: number;
+  max_servers: number;
+  /** Per language: another command, extra environment (values redacted), or off. Hand-edited only. */
+  servers: Record<string, { enabled: boolean; command: string[]; env: Record<string, string> }>;
 }
 
 export interface Limits {
@@ -534,12 +728,52 @@ export interface ConfigView {
   search?: SearchConfig;
   git?: GitConfig;
   desktop?: DesktopConfig;
+  browser?: BrowserConfig;
+  safety?: SafetyConfig;
+  lsp?: LspConfig;
+  checkpoints?: CheckpointsConfig;
+  /**
+   * One more for every change of the settings in effect (a client's, or a hand edit of config.toml
+   * the daemon reloaded). `update_config` with `base_revision` is refused (`stale`) once it moved on.
+   * Absent (0) from older daemons.
+   */
+  revision?: number;
+  /** What the user should know about config.toml (loosened settings, unknown keys, a broken edit); [] from older daemons. */
+  notices?: ConfigNotice[];
+}
+
+/** What a {@link ConfigNotice} is about. */
+export type ConfigNoticeKind = 'loosened' | 'unknown_keys' | 'invalid' | 'unknown';
+
+/**
+ * A notice about config.toml: `loosened` (a change made outside Settings made safety settings less
+ * strict; they apply), `unknown_keys` (ignored keys, each with a "did you mean"), `invalid` (an edit
+ * that does not parse; the daemon kept its settings). Shown until `dismiss_config_notice`.
+ */
+export interface ConfigNotice {
+  id: string;
+  kind: ConfigNoticeKind;
+  title: string;
+  items: string[];
+  /** Unix ms. */
+  at: number;
+}
+
+/** `[checkpoints]`: what `write`/`edit` replaced, kept for "Rewind files" (config.toml only; docs/CHECKPOINTS_PLAN.md). */
+export interface CheckpointsConfig {
+  enabled: boolean;
+  max_file_mb: number;
+  session_budget_mb: number;
+  keep_days: number;
 }
 
 /**
  * JSON merge-patch accepted by `update_config`. Field allowlist (anything else → `forbidden_field`):
  * `ui.*`, `default_model`, `default_effort`, `permission_mode`, `resume_on_start`,
- * `providers.<id>.{model_filter, curate_models, discover_models}`, `search.*`, `desktop.enabled`.
+ * `providers.<id>.{model_filter, curate_models, discover_models}`, `search.*`,
+ * `desktop.{enabled, signal, whole_screen, allow_apps, deny_apps}` (app names, never paths),
+ * `browser.{enabled, headless, idle_minutes, solver, daily_cap_usd}` (never `browser.path`),
+ * `safety.*` (an exception list replaces the whole list), `lsp.{enabled, warnings, trusted_dirs}`.
  */
 export interface ConfigPatch {
   /** `null` (on any field) resets it to its default (merge-patch). Must name a configured provider. */
@@ -550,7 +784,10 @@ export interface ConfigPatch {
   ui?: { [K in keyof UiConfig]?: UiConfig[K] | null } | null;
   providers?: Record<string, { model_filter?: string[] | null; curate_models?: boolean | null; discover_models?: boolean | null }>;
   search?: { [K in keyof SearchConfig]?: SearchConfig[K] | null };
-  desktop?: { enabled?: boolean | null };
+  desktop?: { enabled?: boolean | null; signal?: DesktopSignal | null; whole_screen?: boolean | null; allow_apps?: string[] | null; deny_apps?: string[] | null };
+  browser?: { enabled?: boolean | null; headless?: boolean | null; idle_minutes?: number | null; solver?: CaptchaSolver | null; daily_cap_usd?: number | null };
+  safety?: { [K in keyof SafetyConfig]?: SafetyConfig[K] | null };
+  lsp?: { enabled?: boolean | null; warnings?: boolean | null; trusted_dirs?: string[] | null };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -655,6 +892,186 @@ export interface SearchEngineStatus {
   note: string;
 }
 
+// ---- MCP servers (docs/MCP_PLAN.md) ------------------------------------------------------------
+
+export type McpTransportKind = 'stdio' | 'http' | 'sse' | 'unknown';
+export type McpScope = 'user' | 'project' | 'unknown';
+/**
+ * `pending`: a project server waiting for the user's approval (it never ran). `denied`: the user
+ * refused it. `shadowed`: a server of the user's has the same name. `needs_auth`: a remote server
+ * that wants the user to sign in.
+ */
+export type McpServerState =
+  | 'stopped'
+  | 'starting'
+  | 'ready'
+  | 'failed'
+  | 'disabled'
+  | 'pending'
+  | 'denied'
+  | 'shadowed'
+  | 'needs_auth'
+  | 'unknown';
+export type ToolSearchMode = 'auto' | 'on' | 'off' | 'unknown';
+
+/** What a server says about a tool: claims, never a security boundary. */
+export interface McpToolHints {
+  read_only: boolean | null;
+  destructive: boolean | null;
+  idempotent: boolean | null;
+  open_world: boolean | null;
+}
+
+export interface McpToolInfo {
+  name: string;
+  /** The name the model calls it by: `mcp__<server>__<tool>`. */
+  qualified: string;
+  title: string | null;
+  description: string;
+  /** The user listed it in `read_only_tools` (read-only mode and explore agents may use it). */
+  read_only: boolean;
+  /** The user listed it in `disabled_tools` (never offered). */
+  disabled: boolean;
+  hints: McpToolHints;
+}
+
+/** An `env` or `headers` value as a client sees it: a secret is never sent back. */
+export interface McpValueView {
+  /** The value when it can be shown (a `${VAR}` reference, a value that is not a credential); null when hidden. */
+  text: string | null;
+  secret: boolean;
+  /** It resolves to a non-empty value now. */
+  is_set: boolean;
+  /** `…` + the last four characters of a secret that is set. */
+  hint: string | null;
+}
+
+export interface McpServerView {
+  command: string | null;
+  args: string[];
+  cwd: string | null;
+  url: string | null;
+  transport: McpTransportKind;
+  env: Record<string, McpValueView>;
+  headers: Record<string, McpValueView>;
+  enabled: boolean;
+  startup_timeout_secs: number;
+  tool_timeout_secs: number;
+  read_only_tools: string[];
+  disabled_tools: string[];
+  /** Every `${VAR}` the entry names (command, args, cwd, env, url, headers), sorted. */
+  variables: string[];
+}
+
+/** One MCP server as Settings › MCP shows it (`list_mcp_servers`, `mcp_status`). */
+export interface McpServerStatus {
+  name: string;
+  scope: McpScope;
+  /** The directory of the `.mcp.json` that defines a project server. */
+  project: string | null;
+  state: McpServerState;
+  /** Why it failed, or what it waits for. */
+  error: string | null;
+  config: McpServerView;
+  tools: McpToolInfo[];
+  resources: number;
+  prompts: number;
+  server_name: string | null;
+  server_version: string | null;
+  protocol_version: string | null;
+  instructions: string | null;
+  pid: number | null;
+  /** When it became ready (ms since the epoch). */
+  started_at: number | null;
+  restarts: number;
+  /** Remote servers: whether codado holds a sign-in token (null: not a remote server). */
+  signed_in: boolean | null;
+  /** A project server's entry (SHA-256): `trust_mcp_server` sends it back to approve exactly that entry. */
+  fingerprint: string | null;
+}
+
+/** An `env` / `headers` entry of `add_mcp_server` / `update_mcp_server`. */
+export interface McpValueEdit {
+  /** The new value; null or absent keeps the current one (a secret the client never saw). */
+  value?: string | null;
+  /** Store it in codado's `.env` and refer to it from config.toml. */
+  secret?: boolean;
+}
+
+/** Fields left out stay as they are (`update_mcp_server`) or take their defaults (`add_mcp_server`). */
+export interface McpServerEdit {
+  command?: string | null;
+  args?: string[] | null;
+  cwd?: string | null;
+  url?: string | null;
+  transport?: McpTransportKind | null;
+  /** The whole map: entries left out are removed. */
+  env?: Record<string, McpValueEdit> | null;
+  /** The whole map: entries left out are removed. */
+  headers?: Record<string, McpValueEdit> | null;
+  enabled?: boolean | null;
+  startup_timeout_secs?: number | null;
+  tool_timeout_secs?: number | null;
+  read_only_tools?: string[] | null;
+  disabled_tools?: string[] | null;
+}
+
+export interface ListMcpServersResult {
+  servers: McpServerStatus[];
+  tool_search: ToolSearchMode;
+}
+
+/** `desktop_activity`: the latest `desktop` calls, newest first (at most 100, since the daemon started). */
+export interface DesktopActivityResult {
+  entries: DesktopActivityEntry[];
+}
+
+/** One `desktop` call. */
+export interface DesktopActivityEntry {
+  /** The session (or agent) that made the call. */
+  session_id: SessionId;
+  /** The app it acted in (`notepad.exe`), or `null` for the whole screen. */
+  app: string | null;
+  /** When the call started (epoch ms). */
+  at: number;
+  duration_ms: number;
+  /** Actions in the batch that ran. */
+  actions: number;
+  /** `done`, `refused`, `stopped`, `taken_over` or `error`. */
+  outcome: string;
+}
+
+/** `lsp_status`: one entry per language, in a fixed order. */
+export interface LspStatusResult {
+  enabled: boolean;
+  languages: LspLanguageStatus[];
+}
+
+export interface LspLanguageStatus {
+  /** `rust`, `typescript`, `python`, `go` or `c`. */
+  language: string;
+  label: string;
+  /** Off in `[lsp.servers.<language>]`. */
+  enabled: boolean;
+  /** The server that runs, or would. */
+  server: string;
+  command: string[];
+  /** Where the program was found; null when it was not (then `install_hint` says how). */
+  path: string | null;
+  install_hint: string;
+  servers: LspServerStatus[];
+}
+
+export interface LspServerStatus {
+  root: string;
+  /** `starting`, `loading` (running, still busy), `running` or `failed`. */
+  state: string;
+  pid: number | null;
+  started_at: number | null;
+  detail: string | null;
+  open_files: number;
+}
+
 export interface SetSearchKeyResult {
   engine: string;
   has_api_key: boolean;
@@ -668,6 +1085,185 @@ export interface TestSearchEngineResult {
   results: number | null;
   error: string | null;
 }
+
+/** A browser the `browser` tool can run. */
+export interface FoundBrowser {
+  /** `Chrome`, `Edge`, `Brave`, `Chromium`, `Chrome for Testing`... */
+  name: string;
+  path: string;
+  /** `installed` (found on the machine), `codado` (downloaded by `install_browser`) or `config` (`[browser] path`). */
+  source: string;
+}
+
+/** One captcha-solving service, for Settings. A key appears only as its hint. */
+export interface SolverStatus {
+  /** `2captcha` or `capmonster`. */
+  id: string;
+  label: string;
+  has_api_key: boolean;
+  api_key_hint: string | null;
+  /** The variable its key is stored in. */
+  key_var: string;
+  /** Where to get a key. */
+  key_url: string;
+  /** One line on prices and what it solves. */
+  note: string;
+}
+
+/** A saved login, without its password. */
+export interface BrowserLogin {
+  name: string;
+  /** The registrable domain it may be filled on (`github.com`). */
+  site: string;
+  username: string;
+  /** Ms since the epoch. */
+  created_at: number;
+  /** Made up by the tool for a sign-up, not typed in by the user. */
+  generated: boolean;
+}
+
+/** `browser_status`, `install_browser` and `clear_browser_profile`. */
+export interface BrowserStatusResult {
+  /** The browser the tool runs (null: none found; `install_browser` can fetch one). */
+  browser: FoundBrowser | null;
+  /** Every browser found, in the order they are preferred. */
+  found: FoundBrowser[];
+  /** Whether codado's browser is running now. */
+  running: boolean;
+  /** Size of codado's browser profile on disk. */
+  profile_bytes: number;
+  /** Whether `install_browser` has a build for this platform. */
+  can_install: boolean;
+  solvers: SolverStatus[];
+  /** Paid solves today (UTC), USD. */
+  spent_today_usd: number;
+  logins: BrowserLogin[];
+}
+
+export interface SetSolverKeyResult {
+  service: string;
+  has_api_key: boolean;
+  api_key_hint: string | null;
+}
+
+/** A failed test is a result with `ok: false`, not an error frame. */
+export interface TestSolverResult {
+  ok: boolean;
+  balance_usd: number | null;
+  error: string | null;
+}
+
+/** `set_browser_login` and `remove_browser_login`. */
+export interface BrowserLoginsResult {
+  logins: BrowserLogin[];
+}
+
+/** `reveal_browser_login`: shown to the user only, never kept. */
+export interface RevealBrowserLoginResult {
+  name: string;
+  username: string;
+  password: string;
+}
+
+// ---- the browser pane (browser_client / browser_view / browser_input / browser_window) ----
+
+/** A point on the screen (`browser_client.home`): physical pixels on Windows, the desktop's own coordinates elsewhere. */
+export interface ScreenPoint {
+  x: number;
+  y: number;
+}
+
+/** One of a session's browser tabs (`browser_view_state`). */
+export interface BrowserViewTab {
+  /** `t1`, `t2`…: the names the agent uses. */
+  name: string;
+  title: string;
+  url: string;
+  /** In a private window (no saved sign-ins). */
+  private: boolean;
+}
+
+/** A JavaScript dialog waiting in the viewed tab; answer it with a `dialog` input. */
+export interface BrowserViewDialog {
+  /** `alert`, `confirm`, `prompt` or `beforeunload` (other values from a newer daemon kept as they are). */
+  kind: string;
+  message: string;
+}
+
+/**
+ * What a client showing a session's browser needs besides the frames (`browser_view` and
+ * `browser_window` results, the `browser_view_state` event). Every field has a serde default.
+ */
+export interface BrowserViewState {
+  /** The session shown (null: the view stopped). */
+  session_id: SessionId | null;
+  /** codado's browser is running. */
+  running: boolean;
+  /** The session's tabs; empty until the agent first browses. */
+  tabs: BrowserViewTab[];
+  /** The tab the agent works in. */
+  current: string | null;
+  /** The tab shown. */
+  viewing: string | null;
+  /** The browser runs without windows (`[browser] headless`): nothing to pop out. */
+  headless: boolean;
+  /** The session's windows are parked off screen for a client's pane. */
+  docked: boolean;
+  /** The user popped the session's window out: an on-screen window (no frames come, unless headless). */
+  popped: boolean;
+  /** A `browser` call is running in the session. */
+  busy: boolean;
+  /** The agent handed the page to the user and waits for Done (a bar inside the page). */
+  handoff: boolean;
+  dialog: BrowserViewDialog | null;
+}
+
+/** `modifiers` bit field of `browser_input`: Alt 1, Ctrl 2, Meta 4, Shift 8. */
+export const BROWSER_MODIFIER = { alt: 1, ctrl: 2, meta: 4, shift: 8 } as const;
+
+export type BrowserMouseButton = 'left' | 'middle' | 'right' | 'back' | 'forward' | 'none';
+
+/**
+ * One input from the pane (`browser_input`), `kind`-tagged. Keys and buttons follow the DOM's
+ * `KeyboardEvent` and `MouseEvent`; x / y are CSS pixels of the page's viewport (the frame's
+ * `width` × `height`). Fields with a serde default are optional.
+ */
+export type BrowserInputEvent =
+  | {
+      kind: 'mouse';
+      action: 'move' | 'down' | 'up';
+      x: number;
+      y: number;
+      button?: BrowserMouseButton | null;
+      /** Buttons held (the DOM's `buttons`). */
+      buttons?: number;
+      click_count?: number;
+      modifiers?: number;
+    }
+  | { kind: 'wheel'; x: number; y: number; delta_x?: number; delta_y?: number; modifiers?: number }
+  | {
+      kind: 'key';
+      action: 'down' | 'up';
+      key: string;
+      code?: string;
+      /** The DOM's `keyCode` (Windows virtual-key code). */
+      key_code?: number;
+      /** What the key types (a printable key without Ctrl, Alt or Meta); null for the rest. */
+      text?: string | null;
+      modifiers?: number;
+      location?: number;
+      repeat?: boolean;
+    }
+  /** Text from an input method or a paste, typed into the focused field. */
+  | { kind: 'text'; text: string }
+  /** Opens an `http` or `https` address in the tab (the daemon checks). */
+  | { kind: 'navigate'; url: string }
+  | { kind: 'back' }
+  | { kind: 'forward' }
+  | { kind: 'reload' }
+  | { kind: 'stop' }
+  /** Answers the tab's JavaScript dialog. */
+  | { kind: 'dialog'; accept: boolean; text?: string | null };
 
 export interface SearchHit {
   session_id: SessionId;
@@ -877,6 +1473,108 @@ export interface AgentMeta {
   depth: number;
   /** Last message seq whose outcome reached the parent (null: none yet). */
   reported_seq: number | null;
+  /** The agent works in a git worktree of its own (`task { worktree: true }`); null: in its lead's folder. */
+  worktree: AgentWorktree | null;
+}
+
+// ---- agent worktrees and groups (docs/AGENT_WORKTREES_PLAN.md, docs/CONNECTED_AGENTS_PLAN.md) --
+
+/** What became of an agent's worktree. */
+export type WorktreeState = 'active' | 'merged' | 'kept' | 'discarded' | 'unknown';
+
+/** An agent's git worktree (`meta.agent.worktree`): a checkout of the lead's repository on a branch of its own. */
+export interface AgentWorktree {
+  /** The worktree's folder. */
+  path: string;
+  /** `codado/<slug>-<8 hex>`. */
+  branch: string;
+  /** The commit the branch was cut from (the lead's HEAD then). */
+  base: string;
+  /** The top level of the lead's checkout, where a merge goes. */
+  repo: string;
+  /** The lead's branch when the agent started (null: detached HEAD). */
+  lead_branch: string | null;
+  /** Uncommitted files in the lead's checkout when the agent started. */
+  dirty_at_start: number;
+  /** Those were copied into the worktree (`carry_changes`). */
+  carried: boolean;
+  carried_commit: string | null;
+  state: WorktreeState;
+  /** When it was merged, kept or discarded. */
+  resolved_at: number | null;
+}
+
+export type WorktreeAction = 'merge' | 'keep' | 'discard';
+
+export interface WorktreeFileChange {
+  path: string;
+  /** `added`, `modified`, `deleted` or `renamed`. */
+  status: string;
+  additions: number;
+  deletions: number;
+  binary: boolean;
+}
+
+/** `agent_worktree_diff`: the agent's own changes, committed and not. */
+export interface AgentWorktreeDiff {
+  worktree: AgentWorktree;
+  commits: number;
+  files: WorktreeFileChange[];
+  /** Files changed and not committed yet. */
+  uncommitted: number;
+  /** The unified diff, shortened when `truncated`. */
+  patch: string;
+  truncated: boolean;
+}
+
+export type ResolveOutcome = 'merged' | 'applied' | 'kept' | 'discarded' | 'nothing' | 'conflict' | 'blocked' | 'unknown';
+
+/** `resolve_agent_worktree`: a conflict or a blocked merge is an answer, not an error. */
+export interface ResolveWorktreeResult {
+  outcome: ResolveOutcome;
+  message: string;
+  /** Conflicting files, or files in the way. */
+  conflicts: string[];
+  /** The merge commit. */
+  commit: string | null;
+}
+
+/** A session's agent defaults (`meta.agent_options`, `set_agent_options`). */
+export interface AgentOptions {
+  /** Its `general` agents work in git worktrees unless `task` says otherwise. */
+  worktrees: boolean;
+  /** The manager disposition (top-level sessions): orchestrate agents, rarely interrupt. */
+  manager: boolean;
+}
+
+/** One post on an agent group's board. */
+export interface BoardEntry {
+  seq: number;
+  at: number;
+  author: SessionId;
+  /** The author's agent description, or the root's title. */
+  label: string;
+  text: string;
+}
+
+export type AgentLinkKind = 'spawn' | 'message' | 'report' | 'board' | 'merge' | 'unknown';
+
+/** What passed between two members of an agent group (`agent_link`). */
+export interface AgentLink {
+  from: SessionId;
+  /** null: everyone (a board post). */
+  to: SessionId | null;
+  kind: AgentLinkKind;
+  at: number;
+  /** The start of what was said, on one line. */
+  text: string | null;
+}
+
+/** `get_agent_group`. */
+export interface AgentGroup {
+  root: SessionId;
+  board: BoardEntry[];
+  links: AgentLink[];
 }
 
 export interface CompactSessionResult {
@@ -937,6 +1635,95 @@ export interface EraseMessagesResult {
   message_ids: MessageId[];
 }
 
+// ---- rewinding files (docs/CHECKPOINTS_PLAN.md) ----
+
+/** `Session.meta` key listing the session's latest file rewinds (`FileRewindRecord`, latest first, at most 20). */
+export const FILE_REWINDS_META_KEY = 'file_rewinds';
+
+/** What applying a rewind does to one file; `unknown` (a newer daemon): nothing to do. */
+export type RewindAction = 'restore' | 'delete' | 'none' | 'unknown';
+/** Where one file stands for a rewind; `unknown` (a newer daemon): nothing to do. */
+export type RewindFileState = 'ready' | 'conflict' | 'unchanged' | 'unavailable' | 'unknown';
+
+/** One file in a `FileRewindPreview`. */
+export interface RewindFile {
+  /** Absolute, as the tool resolved it; what `overwrite` and `skip` name. */
+  path: string;
+  /** Relative to the session's folder when inside it (for showing). */
+  display: string;
+  action: RewindAction;
+  state: RewindFileState;
+  /** Why (`unavailable`, `conflict`). */
+  reason: string | null;
+  /** Unified diff from what is on disk now to what the rewind writes; none for binary or very large files. */
+  diff: string | null;
+  added: number;
+  removed: number;
+  binary: boolean;
+  /** Bytes on disk now (null: no file). */
+  size_now: number | null;
+  /** Bytes after the rewind (null: no file). */
+  size_after: number | null;
+  /** Something else changed the file between two of the agent's changes: rewinding it undoes that too. */
+  changed_between: boolean;
+  /** The sessions whose changes are rewound (the session itself and/or its agents). */
+  sessions: SessionId[];
+  /** How many recorded changes the rewind covers. */
+  changes: number;
+}
+
+/** A command (`shell`) that ran in the rewound range: what it changed is not rewound. */
+export interface RewindCommand {
+  session_id: SessionId;
+  command: string;
+}
+
+/** `result` of `preview_file_rewind`. */
+export interface FileRewindPreview {
+  files: RewindFile[];
+  /** Commands that ran in the rewound range, capped. */
+  commands: RewindCommand[];
+  /** All of them, listed or not. */
+  command_count: number;
+  /** Agents whose changes are included. */
+  agents: number;
+  /** More files changed than are listed. */
+  truncated: boolean;
+}
+
+/** A file a rewind could not change. */
+export interface RewindFailure {
+  path: string;
+  error: string;
+}
+
+/** `result` of `rewind_files`. */
+export interface RewindFilesResult {
+  /** The rewind, for undoing it; null when no file changed. */
+  rewind_id: string | null;
+  restored: string[];
+  deleted: string[];
+  /** Kept as they are: conflicts not named in `overwrite`, files in `skip`, unavailable ones. */
+  kept: string[];
+  failed: RewindFailure[];
+  /** With `conversation`: what leaving the context did (`draft` goes back to the composer). */
+  discarded: DiscardMessagesResult | null;
+}
+
+/** One entry of `Session.meta.file_rewinds`: how clients offer to undo a rewind. */
+export interface FileRewindRecord {
+  id: string;
+  /** The files went back to just before this message (null for an undo). */
+  message_id: MessageId | null;
+  /** The rewind this one undid. */
+  undoes: string | null;
+  at: number;
+  /** Files it changed. */
+  files: number;
+  /** When it was undone. */
+  undone_at: number | null;
+}
+
 // ---- optimize prompt (docs/PROMPT_HELPER_PLAN.md) ----
 
 export const PROMPT_HELPER_META_KEY = 'prompt_helper';
@@ -965,7 +1752,7 @@ export interface DaemonInfo {
  * What the renderer may know about the daemon (never the token). `features` = the hello's
  * `features` (empty or absent from older daemons, and before the hello answered).
  */
-export type DaemonPublicInfo = Omit<DaemonInfo, 'token'> & { features?: string[]; build?: BuildInfo | null; exe?: string | null };
+export type DaemonPublicInfo = Omit<DaemonInfo, 'token'> & { features?: string[]; build?: BuildInfo | null; exe?: string | null; app_container?: string | null };
 
 /** The source a codado binary was built from (`codado version --json`, `HelloResult.build`). */
 export interface BuildInfo {
@@ -980,6 +1767,11 @@ export interface BuildInfo {
 export const FEATURE_CLIENT_MSG_ID = 'client_msg_id';
 /** `abort` honours `keep_agents` (hello `features`): stop a session and leave its agents working. */
 export const FEATURE_ABORT_KEEP_AGENTS = 'abort_keep_agents';
+/**
+ * A `safety.allow` exception may be an `exact_command` (hello `features`). Without it, a client
+ * never sends one, and never offers an exception that an older daemon would read as a prefix.
+ */
+export const FEATURE_SAFETY_EXACT = 'safety_exact';
 
 export interface HelloResult {
   protocol_version: number;
@@ -994,6 +1786,12 @@ export interface HelloResult {
    * app can restart it on the same build (`<exe> upgrade`). Absent from older daemons.
    */
   exe?: string | null;
+  /**
+   * The packaged (MSIX) Windows app whose container the daemon runs in: Windows gives it its own
+   * copy of %APPDATA% and %LOCALAPPDATA%, so it reads another config.toml and keeps other sessions
+   * than a daemon started from an ordinary terminal. Absent outside a package and from older daemons.
+   */
+  app_container?: string | null;
 }
 
 /** `result` of `get_session`. */
@@ -1076,7 +1874,8 @@ export type Command =
       client_msg_id?: string;
     }
   | { type: 'abort'; session_id: SessionId; keep_agents?: boolean }
-  | { type: 'respond_permission'; request_id: RequestId; decision: PermissionDecision; note?: string | null }
+  /** `pattern`: one of the request's `always_options` (with `allow_always`); otherwise its own pattern is remembered. */
+  | { type: 'respond_permission'; request_id: RequestId; decision: PermissionDecision; note?: string | null; pattern?: string | null }
   | { type: 'set_model'; session_id: SessionId; model: ModelRef; effort?: Effort | null }
   | { type: 'set_permission_mode'; session_id: SessionId; mode: PermissionMode }
   | { type: 'list_models' }
@@ -1087,12 +1886,50 @@ export type Command =
   // ---- PROTOCOL_ADDITIONS (optional) ----
   | { type: 'list_files'; session_id?: SessionId | null; /** required when session_id is absent */ cwd?: string | null; query: string; /** default 50, at most 1000 */ limit?: number | null }
   | { type: 'get_config' }
-  | { type: 'update_config'; patch: ConfigPatch }
+  | {
+      type: 'update_config';
+      patch: ConfigPatch;
+      /** `ConfigView.revision` the patch was built from: refused with `stale` if the settings changed since. */
+      base_revision?: number | null;
+    }
+  | { type: 'dismiss_config_notice'; id: string }
   | { type: 'set_api_key'; provider: string; /** null = remove */ key: string | null }
   | { type: 'test_provider'; provider: string }
   | { type: 'list_search_engines' }
   | { type: 'set_search_key'; engine: string; /** null = remove */ key: string | null }
   | { type: 'test_search_engine'; engine: string }
+  /** The `browser` tool's browser, solving services, spending and saved logins. */
+  | { type: 'browser_status' }
+  /** Downloads Chrome for Testing into codado's data directory (can take minutes). */
+  | { type: 'install_browser' }
+  /** Closes codado's browser and deletes its profile: every site signed out (saved logins stay). */
+  | { type: 'clear_browser_profile' }
+  | { type: 'set_solver_key'; service: string; /** null = remove */ key: string | null }
+  /** Asks a solving service for the account's balance (free). */
+  | { type: 'test_solver'; service: string }
+  /** Adds or replaces a saved login; `password: null` keeps the stored one. */
+  | { type: 'set_browser_login'; name: string; site: string; username: string; password: string | null }
+  | { type: 'remove_browser_login'; name: string }
+  | { type: 'reveal_browser_login'; name: string }
+  /**
+   * Where this client is, and whether it shows the browser's pages in a pane of its own (`dock`).
+   * Lasts for the connection: sent again after every reconnect and whenever either changes.
+   */
+  | { type: 'browser_client'; dock?: boolean; home?: ScreenPoint | null }
+  /**
+   * This connection's single live view of a session's browser (`session_id: null` stops it):
+   * the tab to show (null: follow the agent), the pane's CSS size (integers) and devicePixelRatio.
+   */
+  | { type: 'browser_view'; session_id?: SessionId | null; tab?: string | null; width?: number | null; height?: number | null; scale?: number | null }
+  /** The client drew `browser_frame` `frame` (or dropped it): the next one may come. */
+  | { type: 'browser_view_ack'; frame: number }
+  /** The user's input in the pane, to the viewed tab (or `tab`). */
+  | { type: 'browser_input'; session_id: SessionId; tab?: string | null; input: BrowserInputEvent }
+  /** Pop the session's browser out as its own window (on the app's monitor, in front) or dock it back. */
+  | { type: 'browser_window'; session_id: SessionId; popped: boolean }
+  | { type: 'lsp_status' }
+  /** What the `desktop` tool did lately (Settings › Desktop control). */
+  | { type: 'desktop_activity' }
   | { type: 'list_provider_presets' }
   | { type: 'add_provider'; id: string; preset: string | null; base_url: string | null; api_key: string | null; force: boolean }
   | { type: 'remove_provider'; id: string }
@@ -1138,11 +1975,55 @@ export type Command =
   | { type: 'restore_messages'; session_id: SessionId; message_ids: MessageId[]; allow_summary_reset?: boolean }
   /** Erase removed messages for good (`messages_erased` follows); their spend stays. */
   | { type: 'erase_messages'; session_id: SessionId; message_ids: MessageId[] }
+  /**
+   * What rewinding the files would do; changes nothing. `message_id`: back to just before that
+   * message; `rewind_id`: undoing that rewind. Exactly one of them.
+   */
+  | { type: 'preview_file_rewind'; session_id: SessionId; message_id?: MessageId; rewind_id?: string }
+  /**
+   * Rewinds the files as the preview describes. Conflicts are kept unless `overwrite` names them;
+   * `skip` keeps ready files. `conversation`: the message and everything after it also leave the
+   * context (`discard_messages` with `from_here`). `invalid` while the session or an agent runs.
+   */
+  | {
+      type: 'rewind_files';
+      session_id: SessionId;
+      message_id?: MessageId;
+      rewind_id?: string;
+      overwrite?: string[];
+      skip?: string[];
+      conversation?: boolean;
+      allow_summary_reset?: boolean;
+    }
   /** A hidden, short-lived session of a quick model that improves `draft`. */
   | { type: 'start_prompt_helper'; session_id?: SessionId | null; cwd?: string | null; draft: string; attachments?: string[]; model?: ModelRef | null }
   /** Ends a prompt helper: its spend moves to its parent and it is deleted. */
   | { type: 'close_prompt_helper'; helper_id: SessionId }
-  | { type: 'archive_session'; session_id: SessionId; archived: boolean };
+  | { type: 'archive_session'; session_id: SessionId; archived: boolean }
+  /** MCP servers of the user and, with `cwd`, of the project there (`.mcp.json`). */
+  | { type: 'list_mcp_servers'; cwd?: string | null }
+  | { type: 'add_mcp_server'; name: string; server: McpServerEdit }
+  | { type: 'update_mcp_server'; name: string; server: McpServerEdit }
+  | { type: 'remove_mcp_server'; name: string }
+  /** Starts a server again (its failure count resets). `project` names a project server's directory. */
+  | { type: 'restart_mcp_server'; name: string; project?: string | null }
+  | { type: 'mcp_server_log'; name: string; project?: string | null }
+  /**
+   * Approve (`true`), refuse (`false`) or forget (null) a project server. `fingerprint` (its status's) names the
+   * entry the user saw: required to approve; a changed entry is refused (`invalid`).
+   */
+  | { type: 'trust_mcp_server'; project: string; name: string; allow: boolean | null; fingerprint?: string | null }
+  /** Starts signing in to a remote server: open `url` in the browser. */
+  | { type: 'mcp_sign_in'; name: string; project?: string | null }
+  | { type: 'mcp_sign_out'; name: string; project?: string | null }
+  /** What an agent changed in its git worktree. */
+  | { type: 'agent_worktree_diff'; session_id: SessionId }
+  /** Merge, keep or discard an agent's worktree (the user decides: no prompt). */
+  | { type: 'resolve_agent_worktree'; session_id: SessionId; action: WorktreeAction }
+  /** A session's agent defaults; a field left out keeps its value. */
+  | { type: 'set_agent_options'; session_id: SessionId; worktrees?: boolean; manager?: boolean }
+  /** The agent group of a session: root, board, recent links. */
+  | { type: 'get_agent_group'; session_id: SessionId };
 
 export type CommandType = Command['type'];
 export type CommandOf<T extends CommandType> = Extract<Command, { type: T }>;
@@ -1169,11 +2050,27 @@ export interface CommandResults {
   list_files: ListFilesResult;
   get_config: { config: ConfigView };
   update_config: { config: ConfigView };
+  dismiss_config_notice: { config: ConfigView };
   set_api_key: SetApiKeyResult;
   test_provider: TestProviderResult;
   list_search_engines: { engines: SearchEngineStatus[] };
   set_search_key: SetSearchKeyResult;
   test_search_engine: TestSearchEngineResult;
+  browser_status: BrowserStatusResult;
+  install_browser: BrowserStatusResult;
+  clear_browser_profile: BrowserStatusResult;
+  set_solver_key: SetSolverKeyResult;
+  test_solver: TestSolverResult;
+  set_browser_login: BrowserLoginsResult;
+  remove_browser_login: BrowserLoginsResult;
+  reveal_browser_login: RevealBrowserLoginResult;
+  browser_client: EmptyResult;
+  browser_view: BrowserViewState;
+  browser_view_ack: EmptyResult;
+  browser_input: EmptyResult;
+  browser_window: BrowserViewState;
+  lsp_status: LspStatusResult;
+  desktop_activity: DesktopActivityResult;
   list_provider_presets: { presets: ProviderPreset[] };
   add_provider: AddProviderResult;
   remove_provider: Record<string, never>;
@@ -1199,9 +2096,24 @@ export interface CommandResults {
   discard_messages: DiscardMessagesResult;
   restore_messages: RestoreMessagesResult;
   erase_messages: EraseMessagesResult;
+  preview_file_rewind: FileRewindPreview;
+  rewind_files: RewindFilesResult;
   start_prompt_helper: PromptHelperResult;
   close_prompt_helper: EmptyResult;
   archive_session: EmptyResult;
+  list_mcp_servers: ListMcpServersResult;
+  add_mcp_server: { server: McpServerStatus };
+  update_mcp_server: { server: McpServerStatus };
+  remove_mcp_server: EmptyResult;
+  restart_mcp_server: { server: McpServerStatus };
+  mcp_server_log: { lines: string[] };
+  trust_mcp_server: { server: McpServerStatus };
+  mcp_sign_in: { url: string };
+  mcp_sign_out: EmptyResult;
+  agent_worktree_diff: AgentWorktreeDiff;
+  resolve_agent_worktree: ResolveWorktreeResult;
+  set_agent_options: AgentOptions;
+  get_agent_group: AgentGroup;
 }
 
 export type ResultOf<T extends CommandType> = CommandResults[T];
@@ -1211,11 +2123,27 @@ export const OPTIONAL_COMMANDS = [
   'list_files',
   'get_config',
   'update_config',
+  'dismiss_config_notice',
   'set_api_key',
   'test_provider',
   'list_search_engines',
   'set_search_key',
   'test_search_engine',
+  'browser_status',
+  'install_browser',
+  'clear_browser_profile',
+  'set_solver_key',
+  'test_solver',
+  'set_browser_login',
+  'remove_browser_login',
+  'reveal_browser_login',
+  'browser_client',
+  'browser_view',
+  'browser_view_ack',
+  'browser_input',
+  'browser_window',
+  'lsp_status',
+  'desktop_activity',
   'list_provider_presets',
   'add_provider',
   'remove_provider',
@@ -1241,9 +2169,24 @@ export const OPTIONAL_COMMANDS = [
   'discard_messages',
   'restore_messages',
   'erase_messages',
+  'preview_file_rewind',
+  'rewind_files',
   'start_prompt_helper',
   'close_prompt_helper',
   'archive_session',
+  'list_mcp_servers',
+  'add_mcp_server',
+  'update_mcp_server',
+  'remove_mcp_server',
+  'restart_mcp_server',
+  'mcp_server_log',
+  'trust_mcp_server',
+  'mcp_sign_in',
+  'mcp_sign_out',
+  'agent_worktree_diff',
+  'resolve_agent_worktree',
+  'set_agent_options',
+  'get_agent_group',
 ] as const satisfies readonly CommandType[];
 export type OptionalCommand = (typeof OPTIONAL_COMMANDS)[number];
 
@@ -1258,8 +2201,10 @@ export interface ClientFrame {
 // Session-level events go to every client: session_upserted, session_deleted, session_status,
 // usage_updated, permission_requested, permission_resolved, models_updated, notice without
 // session_id, and (additions) session_activity, provider_status, job_started, job_exited,
-// config_updated, watch_status. Message/part events (message_started, part_*, message_finished,
+// config_updated, watch_status, safety_hit. Message/part events (message_started, part_*, message_finished,
 // messages_discarded, notice with session_id) go only to subscribers of that session.
+// browser_frame and browser_view_state go only to the connection that asked for a `browser_view`
+// (never part of a snapshot; the client routes them past the store, see ../browserView.ts).
 
 export type Event =
   | { type: 'session_upserted'; session: Session }
@@ -1301,6 +2246,20 @@ export type Event =
   | { type: 'config_updated'; config: ConfigView }
   /** A session's watch changed (null: cleared). `notify` is true once, when a check ended the watch. */
   | { type: 'watch_status'; session_id: SessionId; watch: WatchStatus | null; notify: boolean }
+  /**
+   * A picture of the viewed tab, to the connection that asked for it (`browser_view`) only: `data`
+   * is a base64 JPEG; `width` × `height` the page's viewport in CSS pixels, which `browser_input`
+   * coordinates use. Acknowledge it with `browser_view_ack` (also when dropped).
+   */
+  | { type: 'browser_frame'; session_id: SessionId; tab: string; frame: number; data: string; width: number; height: number }
+  /** The viewed session's browser changed (tabs, addresses, docking, a hand-off, a dialog), to the viewing connection only. */
+  | { type: 'browser_view_state'; state: BrowserViewState }
+  /** A call met the safety limits: refused, asked about (in any mode) or noted. Sent to every client. */
+  | { type: 'safety_hit'; session_id: SessionId; call_id: string; tool: string; report: SafetyReport }
+  /** An MCP server's state or tools changed (every client; not part of a snapshot). */
+  | { type: 'mcp_status'; server: McpServerStatus }
+  /** Something passed between two members of the agent group whose root is `session_id`. */
+  | { type: 'agent_link'; session_id: SessionId; link: AgentLink }
   /** Any event this client does not know (or failed to validate). Ignore it. */
   | { type: 'unknown'; raw_type: string | null };
 
@@ -1331,7 +2290,12 @@ export function eventSessionId(ev: Event): SessionId | null {
     case 'usage_updated':
     case 'session_activity':
     case 'watch_status':
+    case 'browser_frame':
+    case 'safety_hit':
+    case 'agent_link':
       return ev.session_id;
+    case 'browser_view_state':
+      return ev.state.session_id;
     case 'notice':
       return ev.session_id;
     case 'job_started':
@@ -1358,6 +2322,9 @@ export function isSessionLevelEvent(ev: Event): boolean {
     case 'job_exited':
     case 'config_updated':
     case 'watch_status':
+    case 'safety_hit':
+    case 'mcp_status':
+    case 'agent_link':
       return true;
     case 'notice':
       return ev.session_id === null;
@@ -1380,6 +2347,11 @@ export function isSnapshotEvent(ev: Event): boolean {
     case 'config_updated':
     case 'models_updated':
     case 'watch_status':
+    case 'browser_frame':
+    case 'browser_view_state':
+    case 'safety_hit':
+    case 'mcp_status':
+    case 'agent_link':
     case 'unknown':
       return false;
     default:

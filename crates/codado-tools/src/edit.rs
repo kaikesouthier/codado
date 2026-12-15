@@ -11,7 +11,7 @@
 
 use crate::access::network_path_error;
 use crate::args::{normalize_args, parse_args};
-use crate::ctx::{FileStatus, Stamp};
+use crate::ctx::{FileEdit, FileStatus, Stamp};
 use crate::fsutil::{
     LineEnding, TextEncoding, count_lines, decode_text, detect_bom, detect_line_ending, display_relative,
     encode_edit, lock_path, not_found_message, to_lf, unified_diff, with_line_ending,
@@ -183,6 +183,10 @@ impl Tool for EditTool {
             Err(e) => return ToolOutput::error(format!("Error: editing {} failed unexpectedly: {e}", path.display())),
         };
         ctx.files.record_stamp(&path, change.stamp);
+        let mut change = change;
+        if let (Some(history), Some(edit)) = (&ctx.history, change.edit.take()) {
+            history.record(edit).await;
+        }
         ToolOutput::ok(message).with_metadata(change.metadata(&path))
     }
 }
@@ -205,8 +209,17 @@ fn edit_blocking(path: &Path, args: &EditArgs, stale: bool, label: &str) -> Resu
         let diff = unified_diff("", &to_lf(&args.new_string), label, META_DIFF_LINES);
         let lines = count_lines(&args.new_string);
         let stamp = Stamp::for_written(path, args.new_string.as_bytes());
-        let change =
-            FileChange { created: true, unchanged: false, lines, bytes: args.new_string.len(), diff, notes: vec![], stamp };
+        let edit = Some(FileEdit { path: path.to_path_buf(), before: None, after: args.new_string.as_bytes().to_vec() });
+        let change = FileChange {
+            created: true,
+            unchanged: false,
+            lines,
+            bytes: args.new_string.len(),
+            diff,
+            notes: vec![],
+            stamp,
+            edit,
+        };
         return Ok((change, format!("Created {} ({lines} lines).", path.display())));
     };
     if detect_bom(&bytes).is_none() && bytes.contains(&0) {
@@ -300,6 +313,7 @@ fn edit_blocking(path: &Path, args: &EditArgs, stale: bool, label: &str) -> Resu
         diff,
         notes: vec![],
         stamp,
+        edit: Some(FileEdit { path: path.to_path_buf(), before: Some(bytes), after: out_bytes }),
     };
     Ok((change, msg))
 }

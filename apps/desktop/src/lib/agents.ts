@@ -8,7 +8,7 @@
 import { formatTokens, formatElapsed } from './format';
 import { agentFromMeta } from './protocol/schemas';
 import { PROMPT_HELPER_META_KEY } from './protocol/types';
-import type { AgentKind, AgentMeta, Job, JsonValue, Session, SessionActivity, SessionId, SessionStatus, ToolCallPart } from './protocol/types';
+import type { AgentKind, AgentLink, AgentMeta, AgentWorktree, Job, JsonValue, Session, SessionActivity, SessionId, SessionStatus, ToolCallPart, WorktreeState } from './protocol/types';
 import { metadataOf, parseToolInput, toolDisplayName } from './tools';
 
 /** Parsed `meta.agent` per session object (a changed session arrives as a new object). */
@@ -178,7 +178,7 @@ export function costWithAgents(sessions: Iterable<Session>, sid: SessionId): Cos
 // tool calls (`task`, `agent_*`)
 
 /** The parent's tools that start, read, message, wait for, stop, tidy or delete agents. */
-export const AGENT_TOOLS: ReadonlySet<string> = new Set(['task', 'agent_read', 'agent_send', 'agent_wait', 'agent_stop', 'agent_manage', 'agent_delete']);
+export const AGENT_TOOLS: ReadonlySet<string> = new Set(['task', 'agent_read', 'agent_send', 'agent_wait', 'agent_stop', 'agent_manage', 'agent_delete', 'agent_merge', 'agent_board']);
 
 export function isAgentTool(name: string): boolean {
   return AGENT_TOOLS.has(name);
@@ -227,4 +227,113 @@ export function agentSendMessage(part: Pick<ToolCallPart, 'name' | 'input'>): st
  */
 export function isSubagentJob(j: Pick<Job, 'job_id' | 'command'>): boolean {
   return j.job_id.startsWith('ses_') || /^subagent \((explore|general)\): /.test(j.command);
+}
+
+// ---------------------------------------------------------------------------------------------
+// worktrees (docs/AGENT_WORKTREES_PLAN.md)
+
+const WORKTREE_STATE_LABEL: Record<WorktreeState, string> = {
+  active: 'Not merged',
+  merged: 'Merged',
+  kept: 'Kept',
+  discarded: 'Discarded',
+  unknown: 'Unknown',
+};
+
+export function worktreeStateLabel(state: WorktreeState): string {
+  return WORKTREE_STATE_LABEL[state];
+}
+
+/**
+ * What the user should know about where the worktree started: it has their uncommitted changes
+ * (carried), or it does not have the ones they had (`warn`).
+ */
+export function worktreeNote(wt: AgentWorktree): { text: string; warn: boolean } | null {
+  if (wt.state === 'merged' || wt.state === 'discarded') return null;
+  const n = wt.dirty_at_start;
+  const changes = `${n} uncommitted change${n === 1 ? '' : 's'}`;
+  if (wt.carried) return { text: `Started with your ${changes}; merging applies its work as uncommitted changes`, warn: false };
+  const from = `${wt.lead_branch ? `${wt.lead_branch} at ` : ''}${wt.base.slice(0, 7)}`;
+  if (n > 0) return { text: `Cut from ${from}: your ${changes} at the time are not in it`, warn: true };
+  return { text: `Cut from ${from}`, warn: false };
+}
+
+/** One file of a multi-file unified diff (`agent_worktree_diff`'s patch). */
+export interface PatchFile {
+  path: string;
+  /** The file's part of the patch, headers included (DiffView skips them). */
+  diff: string;
+  binary: boolean;
+}
+
+/** Splits a `git diff` patch into its files (`diff --git a/x b/x` headers). */
+export function patchFiles(patch: string): PatchFile[] {
+  const out: PatchFile[] = [];
+  let cur: string[] | null = null;
+  let path = '';
+  const flush = () => {
+    if (!cur) return;
+    const diff = cur.join('\n');
+    out.push({ path, diff, binary: /^(Binary files |GIT binary patch)/m.test(diff) });
+  };
+  for (const line of patch.split('\n')) {
+    const m = /^diff --git a\/(.*) b\/(.*)$/.exec(line);
+    if (m) {
+      flush();
+      cur = [line];
+      path = m[2]!;
+      continue;
+    }
+    cur?.push(line);
+  }
+  flush();
+  return out;
+}
+
+// ---------------------------------------------------------------------------------------------
+// the group (docs/CONNECTED_AGENTS_PLAN.md phase 2)
+
+/** Links between two members, by kind, newest last. */
+export interface EdgeTraffic {
+  from: SessionId;
+  to: SessionId;
+  messages: number;
+  reports: number;
+  merges: number;
+  /** When the latest link between them happened. */
+  last: number;
+}
+
+/** The traffic on each directed edge (spawns are the tree itself; board posts go to everyone). */
+export function edgeTraffic(links: readonly AgentLink[]): EdgeTraffic[] {
+  const byKey = new Map<string, EdgeTraffic>();
+  for (const l of links) {
+    if (!l.to || l.kind === 'spawn' || l.kind === 'board' || l.kind === 'unknown') continue;
+    const key = `${l.from}>${l.to}`;
+    const e = byKey.get(key) ?? { from: l.from, to: l.to, messages: 0, reports: 0, merges: 0, last: 0 };
+    if (l.kind === 'message') e.messages++;
+    else if (l.kind === 'report') e.reports++;
+    else if (l.kind === 'merge') e.merges++;
+    e.last = Math.max(e.last, l.at);
+    byKey.set(key, e);
+  }
+  return [...byKey.values()];
+}
+
+const LINK_VERB: Record<AgentLink['kind'], string> = {
+  spawn: 'started',
+  message: 'messaged',
+  report: 'reported to',
+  board: 'posted on the board',
+  merge: 'was merged by',
+  unknown: '→',
+};
+
+/** "Finder reported to Lead: …" for the activity list. */
+export function linkText(l: AgentLink, nameOf: (id: SessionId) => string): string {
+  const who = nameOf(l.from);
+  const verb = LINK_VERB[l.kind];
+  const whom = l.to && l.kind !== 'board' ? ` ${nameOf(l.to)}` : '';
+  const what = l.text ? `: ${l.text}` : '';
+  return `${who} ${verb}${whom}${what}`;
 }

@@ -28,6 +28,20 @@ pub struct Config {
     /// The `desktop` tool (desktop control): whether sessions have it, and which apps it may not
     /// touch. Only `enabled` can be changed by clients (`update_config`).
     pub desktop: DesktopConfig,
+    /// The `browser` tool: whether sessions have it, how its browser runs, and paid captcha
+    /// solving. Clients may change everything but `path` (which program runs).
+    pub browser: BrowserConfig,
+    /// Safety limits: what hazardous actions do in every permission mode (user-only settings;
+    /// docs/security/HARD_LIMITS_PLAN.md).
+    pub safety: crate::safety::SafetyConfig,
+    /// MCP servers (`[mcp]`, see `docs/MCP_PLAN.md`). Not part of [`ConfigView`]: clients read it
+    /// through `list_mcp_servers`, which hides secrets.
+    pub mcp: crate::mcp::McpConfig,
+    /// `[lsp]`: language-server diagnostics after edits (docs/LSP_PLAN.md).
+    pub lsp: LspConfig,
+    /// The file history behind "rewind files" (docs/CHECKPOINTS_PLAN.md). Not in [`ConfigView`]:
+    /// a config.toml setting only.
+    pub checkpoints: CheckpointsConfig,
 }
 
 impl Default for Config {
@@ -75,7 +89,44 @@ impl Default for Config {
             search: SearchConfig::default(),
             git: GitConfig::default(),
             desktop: DesktopConfig::default(),
+            browser: BrowserConfig::default(),
+            safety: crate::safety::SafetyConfig::default(),
+            mcp: crate::mcp::McpConfig::default(),
+            lsp: LspConfig::default(),
+            checkpoints: CheckpointsConfig::default(),
         }
+    }
+}
+
+/// `[checkpoints]`: what the daemon keeps of the files `write` and `edit` change, so the user can
+/// rewind them (docs/CHECKPOINTS_PLAN.md).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CheckpointsConfig {
+    /// Record changes. Off: nothing new is recorded; what was recorded stays usable.
+    pub enabled: bool,
+    /// A file whose prior content is larger than this (MiB) is recorded without its content: it
+    /// cannot be rewound.
+    pub max_file_mb: u64,
+    /// Prior content kept per session (MiB); beyond it the oldest content goes first.
+    pub session_budget_mb: u64,
+    /// Changes older than this many days are forgotten (0: kept until the session is deleted).
+    pub keep_days: u64,
+}
+
+impl Default for CheckpointsConfig {
+    fn default() -> Self {
+        Self { enabled: true, max_file_mb: 8, session_budget_mb: 256, keep_days: 30 }
+    }
+}
+
+impl CheckpointsConfig {
+    pub fn max_file_bytes(&self) -> u64 {
+        self.max_file_mb.saturating_mul(1024 * 1024)
+    }
+
+    pub fn session_budget_bytes(&self) -> u64 {
+        self.session_budget_mb.saturating_mul(1024 * 1024)
     }
 }
 
@@ -327,7 +378,7 @@ pub struct GitConfig {
 
 /// `[desktop]`: the desktop-control tool. Off unless `enabled`: sessions without it never see the
 /// tool (it costs prompt space, and it acts on the real desktop).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopConfig {
     /// Give sessions the `desktop` tool (screenshots, mouse and keyboard on the user's desktop).
@@ -338,6 +389,125 @@ pub struct DesktopConfig {
     /// Apps blocked by default (terminals) that the tool may act on after all. Cannot lift the
     /// always-blocked ones.
     pub allow_apps: Vec<String>,
+    /// How long the "codado is controlling" frame and pill stay on screen.
+    pub signal: DesktopSignal,
+    /// Whether the tool may capture (and act on) the whole screen at all. Off: it works only in a
+    /// named app, and lists the open apps to pick one.
+    pub whole_screen: bool,
+}
+
+impl Default for DesktopConfig {
+    fn default() -> Self {
+        Self { enabled: false, deny_apps: Vec::new(), allow_apps: Vec::new(), signal: DesktopSignal::default(), whole_screen: true }
+    }
+}
+
+/// `[desktop] signal`: when the indicator shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DesktopSignal {
+    /// From a turn's first `desktop` call until the turn ends: dimmed while the model thinks
+    /// ("codado may act on …"), bright while a call acts. The stop hotkey works the whole time.
+    #[default]
+    Turn,
+    /// Only while a `desktop` call runs.
+    Call,
+}
+
+/// `[browser]`: the `browser` tool (a real web browser the model drives). Off unless `enabled`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrowserConfig {
+    /// Give sessions the `browser` tool.
+    pub enabled: bool,
+    /// Run the browser without a window. Hand-offs to the user need the window, so they are
+    /// refused while this is on.
+    pub headless: bool,
+    /// The browser program to run (hand edit of config.toml only). Empty: the first one found
+    /// (Chrome, Edge, Brave, Chromium, then a Chrome for Testing codado downloaded).
+    pub path: String,
+    /// Minutes without a call after which the browser is closed (logins stay in its profile).
+    pub idle_minutes: u32,
+    /// The paid captcha-solving service: `""` (none: paid solving off), `"2captcha"` or
+    /// `"capmonster"`. Its key is stored in `.env` (`set_solver_key`).
+    pub solver: String,
+    /// Paid solves stop for the day once this much (USD) was spent.
+    pub daily_cap_usd: f64,
+}
+
+impl Default for BrowserConfig {
+    fn default() -> Self {
+        Self { enabled: false, headless: false, path: String::new(), idle_minutes: 10, solver: String::new(), daily_cap_usd: 1.0 }
+    }
+}
+
+/// `[lsp]`: language servers that type-check a file after `edit` or `write` changed it (see
+/// docs/LSP_PLAN.md). A server runs project code (build scripts, the project's own TypeScript), so
+/// it starts only in trusted workspaces: every one in `auto` mode, otherwise those inside
+/// `trusted_dirs`. Clients may change `enabled`, `warnings` and `trusted_dirs`; the rest is for
+/// config.toml by hand.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LspConfig {
+    /// Type-check feedback after edits.
+    pub enabled: bool,
+    /// Folders (and everything below them) where language servers may run outside `auto` mode.
+    pub trusted_dirs: Vec<String>,
+    /// Also tell the model about warnings (errors always). The clients show warnings either way.
+    pub warnings: bool,
+    /// The most an edit waits for the server's diagnostics, in milliseconds.
+    pub wait_ms: u64,
+    /// A server unused this long is stopped.
+    pub idle_minutes: u64,
+    /// Servers running at once, all sessions together; another one stops the least recently used.
+    pub max_servers: usize,
+    /// Per language (`rust`, `typescript`, `python`, `go`, `c`): another command, extra
+    /// environment, or off.
+    pub servers: BTreeMap<String, LspServerConfig>,
+}
+
+impl Default for LspConfig {
+    fn default() -> Self {
+        Self { enabled: true, trusted_dirs: Vec::new(), warnings: false, wait_ms: 2_500, idle_minutes: 10, max_servers: 4, servers: BTreeMap::new() }
+    }
+}
+
+/// `[lsp.servers.<language>]`. Its `Debug` hides the `env` values.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LspServerConfig {
+    pub enabled: bool,
+    /// The program and its arguments, instead of the built-in candidates. A bare program name is
+    /// looked up on PATH.
+    pub command: Vec<String>,
+    /// Added to the server's environment (after the credential scrub every child gets).
+    pub env: BTreeMap<String, String>,
+}
+
+impl Default for LspServerConfig {
+    fn default() -> Self {
+        Self { enabled: true, command: Vec::new(), env: BTreeMap::new() }
+    }
+}
+
+impl std::fmt::Debug for LspServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let env: BTreeMap<&str, &str> = self.env.keys().map(|k| (k.as_str(), REDACTED)).collect();
+        f.debug_struct("LspServerConfig").field("enabled", &self.enabled).field("command", &self.command).field("env", &env).finish()
+    }
+}
+
+impl LspConfig {
+    /// The view clients get: every `env` value is `"<redacted>"` (one may hold a token).
+    pub fn redacted(&self) -> Self {
+        let mut out = self.clone();
+        for server in out.servers.values_mut() {
+            for value in server.env.values_mut() {
+                *value = REDACTED.to_owned();
+            }
+        }
+        out
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -455,6 +625,58 @@ pub struct ConfigView {
     pub search: SearchConfig,
     pub git: GitConfig,
     pub desktop: DesktopConfig,
+    pub browser: BrowserConfig,
+    pub safety: crate::safety::SafetyConfig,
+    pub lsp: LspConfig,
+    /// Read-only for clients (config.toml only).
+    #[serde(default)]
+    pub checkpoints: CheckpointsConfig,
+    /// Counts the changes of the configuration in effect since the daemon started (a client's
+    /// change, or a hand edit of config.toml the daemon reloaded). `update_config` with
+    /// `base_revision` is refused (`stale`) once it moved on, so a list built from an older copy
+    /// never drops what was added in between. 0 from older daemons.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub revision: u64,
+    /// What the user should know about config.toml: settings a hand edit made less safe, unknown
+    /// keys, an edit that does not parse (see [`ConfigNotice`]). Shown until dismissed
+    /// (`dismiss_config_notice`) or, for the last two, until the file is fixed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<ConfigNotice>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// What a [`ConfigNotice`] is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigNoticeKind {
+    /// config.toml was changed outside codado's settings (by hand, or by a program) and made
+    /// safety-relevant settings less strict. They apply; the notice names them.
+    Loosened,
+    /// config.toml has keys codado does not know (a typo, or a setting of another version): they
+    /// are ignored.
+    UnknownKeys,
+    /// A change to config.toml does not parse: the daemon keeps the settings it runs with.
+    Invalid,
+    #[serde(other)]
+    Unknown,
+}
+
+/// One notice about config.toml ([`ConfigView::notices`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigNotice {
+    /// Stable while the notice stands; `dismiss_config_notice` takes it.
+    pub id: String,
+    pub kind: ConfigNoticeKind,
+    /// One sentence.
+    pub title: String,
+    /// The details, one line each (what loosened, which keys, where the error is).
+    #[serde(default)]
+    pub items: Vec<String>,
+    /// When it was raised (Unix ms).
+    pub at: i64,
 }
 
 impl Default for ConfigView {
@@ -555,6 +777,12 @@ impl ConfigView {
             search: SearchConfig { searxng_url: strip_url_credentials(&config.search.searxng_url), ..config.search.clone() },
             git: config.git.clone(),
             desktop: config.desktop.clone(),
+            browser: config.browser.clone(),
+            safety: config.safety.clone(),
+            lsp: config.lsp.redacted(),
+            checkpoints: config.checkpoints.clone(),
+            revision: 0,
+            notices: Vec::new(),
         }
     }
 }
@@ -616,6 +844,21 @@ mod tests {
     }
 
     #[test]
+    fn lsp_env_values_never_reach_clients_or_logs() {
+        let mut lsp = LspConfig::default();
+        let mut server = LspServerConfig { command: vec!["rust-analyzer".into()], ..LspServerConfig::default() };
+        server.env.insert("CARGO_REGISTRY_TOKEN".into(), "tok-secret".into());
+        lsp.servers.insert("rust".into(), server);
+        let view = lsp.redacted();
+        assert_eq!(view.servers["rust"].env["CARGO_REGISTRY_TOKEN"], REDACTED);
+        assert_eq!(view.servers["rust"].command, ["rust-analyzer"]);
+        let shown = format!("{lsp:?}");
+        assert!(!shown.contains("tok-secret") && shown.contains("CARGO_REGISTRY_TOKEN"), "{shown}");
+        let defaults: LspConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!((defaults.enabled, defaults.warnings, defaults.wait_ms, defaults.max_servers), (true, false, 2_500, 4));
+    }
+
+    #[test]
     fn empty_config_gets_defaults() {
         let c: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(c, Config::default());
@@ -667,6 +910,12 @@ mod tests {
         let full = serde_json::to_value(&config).unwrap();
         let shown = serde_json::to_value(&view).unwrap();
         for key in full.as_object().unwrap().keys() {
+            // `[mcp]` is deliberately not in the view: clients read it through `list_mcp_servers`,
+            // which hides the secrets its `env` and `headers` may hold.
+            if key == "mcp" {
+                assert!(shown.get(key).is_none(), "ConfigView must not carry `[mcp]`");
+                continue;
+            }
             assert!(shown.get(key).is_some(), "ConfigView lacks `{key}`");
         }
         for key in full["providers"]["custom"].as_object().unwrap().keys() {

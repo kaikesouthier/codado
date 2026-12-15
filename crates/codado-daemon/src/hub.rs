@@ -20,7 +20,7 @@ use codado_store::Store;
 use codado_tools::{FileTimes, JobRegistry, ToolPolicy, ToolRegistry};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -63,6 +63,9 @@ pub enum HubError {
     /// A queued message, allow rule or similar item that does not exist (any more).
     #[error("{0}")]
     NotFound(String),
+    /// `update_config` built on a configuration that changed since (`base_revision`).
+    #[error("{0}")]
+    Stale(String),
 }
 
 impl HubError {
@@ -78,11 +81,28 @@ impl HubError {
             Self::ForbiddenField(_) => "forbidden_field",
             Self::ProviderNotFound(_) => "provider_not_found",
             Self::NotFound(_) => "not_found",
+            Self::Stale(_) => "stale",
         }
     }
 }
 
 pub type HubResult<T> = Result<T, HubError>;
+
+/// The arguments of `rewind_files` (see `Command::RewindFiles` and docs/CHECKPOINTS_PLAN.md).
+#[derive(Clone, Debug, Default)]
+pub struct RewindRequest {
+    /// Back to just before this message...
+    pub message_id: Option<MessageId>,
+    /// ...or undo this rewind.
+    pub rewind_id: Option<String>,
+    /// Files in conflict to overwrite anyway (absolute, as the preview lists them).
+    pub overwrite: Vec<String>,
+    /// Files to keep as they are.
+    pub skip: Vec<String>,
+    /// Also take the message and everything after it out of the context.
+    pub conversation: bool,
+    pub allow_summary_reset: bool,
+}
 
 const TITLE_MAX_CHARS: usize = 200;
 
@@ -106,19 +126,30 @@ pub(crate) struct HubInner {
     /// The tool sets sessions get (every tool; no agent tools; read-only), computed once: a
     /// session's profile follows from its meta and never changes (see `crate::agents`).
     pub profiles: crate::agents::Profiles,
+    /// MCP servers and their tools (see `crate::mcp`).
+    pub mcp: Arc<crate::mcp::McpManager>,
     pub bus: EventBus,
     pub jobs: Arc<JobRegistry>,
     pub announced_jobs: crate::jobs::Announced,
+    /// The language servers that check files after edits (docs/LSP_PLAN.md).
+    pub lsp: codado_tools::lsp::LspManager,
     /// Protected locations and `webfetch` settings every tool run carries.
     pub policy: Arc<ToolPolicy>,
     pub install_id: String,
     pub data_dir: PathBuf,
     /// Where config.toml and `.env` live (`update_config`, `set_api_key`).
     pub config_dir: PathBuf,
+    /// Where agents' git worktrees go (`crate::worktree`).
+    pub worktrees_dir: PathBuf,
     /// Keys set with `set_api_key` while the daemon runs (never in the process environment).
     pub secrets: crate::settings::Secrets,
     /// One settings change at a time.
     pub settings_lock: tokio::sync::Mutex<()>,
+    /// config.toml as last read or written, the record of the settings last accepted, and the
+    /// notices about hand edits (`crate::config_watch`).
+    pub(crate) config_guard: Mutex<crate::config_watch::Guard>,
+    /// `ConfigView::revision`: one more for every change of the configuration in effect.
+    pub(crate) config_revision: AtomicU64,
     pub health: crate::health::Health,
     pub files: crate::files::FileIndex,
     /// How `set_watch` / `clear_watch` reach the watchguard module.
@@ -129,6 +160,11 @@ pub(crate) struct HubInner {
     deleted: Mutex<HashSet<SessionId>>,
     requests: Mutex<HashMap<RequestId, SessionId>>,
     file_times: Mutex<HashMap<SessionId, Arc<FileTimes>>>,
+    /// Safety limits: the files each session's shell commands downloaded (`crate::safety`).
+    safety_downloads: Mutex<HashMap<SessionId, Arc<crate::safety::Downloads>>>,
+    /// Safety limits: the SSH hosts the user already uses, read from `~/.ssh` when the daemon
+    /// started (`DaemonOptions::ssh_dir`).
+    pub known_ssh_hosts: Arc<codado_tools::safety::KnownHosts>,
     /// Who is whose agent, and the `agent_wait`s running now.
     pub(crate) agents: crate::agents::Agents,
     /// Cancelled when the daemon stops: a manual compaction (which the session's actor waits for
@@ -160,6 +196,13 @@ fn build_policy(config: &Config, data_dir: &Path, config_dir: &Path) -> ToolPoli
         .with_git(config.git.clone())
         .with_search(codado_tools::SearchRuntime::new(config.search.clone()))
         .with_desktop(codado_tools::DesktopSettings::new(config.desktop.clone()))
+        // The browser's profile, downloads and spending live in the data directory; saved logins
+        // (passwords) beside config.toml, both protected from every tool.
+        .with_browser(codado_tools::BrowserSettings::new(
+            config.browser.clone(),
+            data_dir.to_path_buf(),
+            config_dir.join(codado_tools::browser::logins::FILE_NAME),
+        ))
 }
 
 /// `<data dir>/outputs/<session id>/<job id>.log`: saved shell output (see `build_policy`).
@@ -179,9 +222,11 @@ pub(crate) struct HubParts {
     pub install_id: String,
     pub data_dir: PathBuf,
     pub config_dir: PathBuf,
+    pub worktrees_dir: PathBuf,
     pub handoff_grace: Duration,
     pub idle_timeout: Duration,
     pub session_count: usize,
+    pub known_ssh_hosts: Arc<codado_tools::safety::KnownHosts>,
 }
 
 /// Rough token count of a text (four characters per token).
@@ -202,6 +247,9 @@ impl HubInner {
         let policy = Arc::new(build_policy(&p.config, &p.data_dir, &p.config_dir));
         // Unix: jobs are journaled, so the next daemon can stop what a crash left behind.
         let jobs = if cfg!(unix) { JobRegistry::with_journal(p.data_dir.join("jobs.json")) } else { JobRegistry::new() };
+        let bus = EventBus::new(crate::events::BUS_CAPACITY);
+        let mcp = crate::mcp::McpManager::new(&p.data_dir, bus.clone(), p.config.clone());
+        let lsp = codado_tools::lsp::LspManager::new(p.config.lsp.clone(), p.config.shell.clone());
         let inner = Arc::new(Self {
             blobs: p.store.blobs(),
             store: p.store,
@@ -210,15 +258,20 @@ impl HubInner {
             providers_from_config: p.providers_from_config,
             provider_failures: Mutex::new(p.provider_failures),
             profiles,
-            bus: EventBus::new(crate::events::BUS_CAPACITY),
+            mcp,
+            bus,
             jobs: Arc::new(jobs),
             announced_jobs: Default::default(),
+            lsp,
             policy,
             install_id: p.install_id,
             data_dir: p.data_dir,
             config_dir: p.config_dir,
+            worktrees_dir: p.worktrees_dir,
             secrets: Default::default(),
             settings_lock: tokio::sync::Mutex::new(()),
+            config_guard: Default::default(),
+            config_revision: AtomicU64::new(1),
             health: Default::default(),
             files: Default::default(),
             watch: Default::default(),
@@ -228,6 +281,8 @@ impl HubInner {
             deleted: Mutex::new(HashSet::new()),
             requests: Mutex::new(HashMap::new()),
             file_times: Mutex::new(HashMap::new()),
+            safety_downloads: Mutex::new(HashMap::new()),
+            known_ssh_hosts: p.known_ssh_hosts,
             agents: Default::default(),
             compaction_stop: Default::default(),
             session_count: AtomicUsize::new(p.session_count),
@@ -236,7 +291,31 @@ impl HubInner {
             refresh: tokio::sync::Mutex::new(()),
         });
         inner.refresh_search();
+        // The desktop tool's stop hotkey, pressed while a turn's indicator shows between its
+        // desktop calls, stops that turn (a daemon gone, the handler is dropped).
+        let hub = Arc::downgrade(&inner);
+        codado_tools::desktop::on_stop_turn(move |id| match hub.upgrade() {
+            Some(hub) => hub.desktop_hotkey_stop(id),
+            None => codado_tools::desktop::TurnStop::Gone,
+        });
         inner
+    }
+
+    /// The desktop stop hotkey was pressed while `id`'s turn had the indicator up between its
+    /// calls: that turn stops (`ActorCmd::DesktopStop`). Says whether a turn of `id` runs here to
+    /// stop (desktop control pauses only then). Called on the indicator's thread: never blocks.
+    fn desktop_hotkey_stop(&self, id: &SessionId) -> codado_tools::desktop::TurnStop {
+        // The session's lock only once the actors' is released: never both at once.
+        let Some((shared, tx)) = lock(&self.actors).get(id).map(|h| (h.shared.clone(), h.tx.clone())) else {
+            return codado_tools::desktop::TurnStop::NoTurn;
+        };
+        if !matches!(shared.lock().session.status, SessionStatus::Running | SessionStatus::AwaitingPermission) {
+            return codado_tools::desktop::TurnStop::NoTurn;
+        }
+        match tx.send(ActorCmd::DesktopStop) {
+            Ok(()) => codado_tools::desktop::TurnStop::Stopped,
+            Err(_) => codado_tools::desktop::TurnStop::NoTurn,
+        }
     }
 
     /// The configuration in effect now (a snapshot: a later settings change does not alter it).
@@ -244,9 +323,40 @@ impl HubInner {
         self.config.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// The configuration in effect and its revision, read together (the revision moves on with
+    /// every change, under the same lock).
+    pub(crate) fn config_with_revision(&self) -> (Arc<Config>, u64) {
+        let slot = self.config.read().unwrap_or_else(|e| e.into_inner());
+        (slot.clone(), self.config_revision.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// Puts a configuration a client's settings command made in effect.
     pub(crate) fn set_config(&self, config: Config) {
+        self.apply_config(config, crate::config_watch::ConfigSource::Client);
+    }
+
+    /// Puts `config` in effect: every part that keeps its own copy follows it, and the revision
+    /// moves on with it.
+    pub(crate) fn apply_config(&self, config: Config, source: crate::config_watch::ConfigSource) {
         self.policy.desktop.set(config.desktop.clone());
-        *self.config.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(config);
+        self.policy.git.set(config.git.clone());
+        self.policy.browser.set(config.browser.clone());
+        if !config.browser.enabled
+            && codado_tools::browser::running()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            // Turned off: the browser closes now rather than when it next goes idle.
+            rt.spawn(codado_tools::browser::shutdown());
+        }
+        self.mcp.set_config(&config);
+        self.lsp.set_config(config.lsp.clone(), config.shell.clone());
+        let baseline = crate::config_watch::Baseline::of(&config);
+        {
+            let mut slot = self.config.write().unwrap_or_else(|e| e.into_inner());
+            self.config_revision.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *slot = Arc::new(config);
+        }
+        self.config_accepted(baseline, source);
         self.refresh_search();
     }
 
@@ -315,10 +425,33 @@ impl HubInner {
         lock(&self.file_times).entry(id.clone()).or_insert_with(|| Arc::new(FileTimes::new())).clone()
     }
 
+    /// The files session `id`'s shell commands downloaded (safety limits: running one later is a
+    /// `download_run` hit).
+    pub(crate) fn safety_downloads(&self, id: &SessionId) -> Arc<crate::safety::Downloads> {
+        lock(&self.safety_downloads).entry(id.clone()).or_default().clone()
+    }
+
     /// The tool set of `session` (see `agents::Profiles::for_session`).
     pub(crate) fn profile_for(&self, session: &Session) -> Arc<crate::agents::ToolProfile> {
         let config = self.config();
-        self.profiles.for_session(session, config.limits.max_agent_depth, config.desktop.enabled)
+        let opt = crate::agents::OptIn { desktop: config.desktop.enabled, browser: config.browser.enabled };
+        self.profiles.for_session(session, config.limits.max_agent_depth, opt)
+    }
+
+    /// The tool set of `session` for the next request: [`Self::profile_for`] plus the tools of
+    /// its MCP servers (see `crate::mcp`), and the project servers waiting for approval. `wait`:
+    /// first wait for servers that are still starting (until the token fires).
+    pub(crate) async fn turn_profile(
+        &self,
+        session: &Session,
+        wait: Option<&tokio_util::sync::CancellationToken>,
+    ) -> (Arc<crate::agents::ToolProfile>, Vec<String>) {
+        let base = self.profile_for(session);
+        // The profile says which MCP tools it gets: none for prompt helpers, only those the user
+        // marked read-only for `explore` agents (with or without the browser).
+        let access = base.mcp;
+        let window = self.providers().model_info(&session.model).map(|i| i.context_window);
+        self.mcp.session_profile(base, access, Path::new(&session.cwd), &session.meta, window, wait).await
     }
 
     /// Runs `f` on the session's live state through its actor (loading the session if needed),
@@ -345,6 +478,7 @@ impl HubInner {
             .iter()
             .filter_map(|(id, cfg)| crate::settings::resolve_key(id, cfg, &config.providers, &self.secrets))
             .chain(self.policy.search.secret_values())
+            .chain(self.mcp.secret_values())
             .map(|k| k.trim().to_owned())
             .filter(|k| !k.is_empty())
             .collect();
@@ -475,8 +609,20 @@ impl HubInner {
     /// output goes, and its agents are deleted after it.
     async fn after_delete(self: &Arc<Self>, id: &SessionId, emit: impl FnOnce(Event)) {
         lock(&self.file_times).remove(id);
+        lock(&self.safety_downloads).remove(id);
+        let worktree = self.agents.take_worktree(id);
         let agents = self.agents.remove(id);
         self.jobs.kill_session_jobs(id).await;
+        if let Some((wt, description)) = worktree {
+            // Its jobs are stopped: nothing runs in the worktree any more.
+            let agent = id.clone();
+            self.tasks.spawn(async move {
+                let note = crate::worktree::remove_for_delete(&wt, &description, agent.as_str()).await;
+                if !note.is_empty() {
+                    tracing::info!(session = %agent, "deleted agent's worktree: {note}");
+                }
+            });
+        }
         let _ = self.session_count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
         // Gone from every listing now; removing its saved output is the session's own business.
         emit(Event::SessionDeleted { session_id: id.clone() });
@@ -516,6 +662,12 @@ impl HubInner {
             // leaves it in both places: it was delivered, so it must not be delivered again.
             let delivered: HashSet<&MessageId> = messages.iter().map(|m| &m.id).collect();
             session.queued.retain(|q| !delivered.contains(&q.id));
+        }
+        // Path rules with wildcards (an older daemon matched everything below them) are no longer
+        // honoured: they go, and the next save stores the session without them.
+        let dropped = crate::permissions::drop_wildcard_path_rules(&mut session.meta);
+        if dropped > 0 {
+            tracing::warn!(session = %id, "dropped {dropped} remembered path rule(s) with wildcards; the user is asked again");
         }
         // The compaction checkpoint's text lives in the blob the meta names; the model sees a
         // note in its place if the blob cannot be read (`SessionState::compaction`).
@@ -608,6 +760,11 @@ impl HubInner {
         for w in waits {
             let _ = w.await;
         }
+        // The desktop indicator goes with the daemon (the turns that showed it ended above).
+        codado_tools::desktop::shutdown();
+        codado_tools::browser::shutdown().await;
+        // MCP servers close with the daemon (a live upgrade starts them again, lazily).
+        self.mcp.shutdown().await;
         if let Err(e) = self.store.flush().await {
             tracing::error!("store flush failed during shutdown: {e}");
         }
@@ -833,6 +990,64 @@ impl SessionHub {
         Ok(())
     }
 
+    // ---- agent worktrees and groups (docs/AGENT_WORKTREES_PLAN.md) ---------------------------
+
+    /// `agent_worktree_diff`: what an agent changed in its git worktree.
+    pub async fn agent_worktree_diff(&self, id: &SessionId) -> HubResult<codado_core::protocol::AgentWorktreeDiff> {
+        let row = self.session_row(id).await?;
+        let wt = codado_core::protocol::AgentMeta::from_meta(&row.meta)
+            .and_then(|a| a.worktree)
+            .ok_or_else(|| HubError::Invalid(format!("{id} is not an agent with a git worktree")))?;
+        if matches!(wt.state, codado_core::protocol::WorktreeState::Merged | codado_core::protocol::WorktreeState::Discarded) {
+            return Ok(codado_core::protocol::AgentWorktreeDiff { worktree: wt, commits: 0, files: Vec::new(), uncommitted: 0, patch: String::new(), truncated: false });
+        }
+        let s = crate::worktree::summary(&wt, true).await.map_err(|e| HubError::Internal(format!("cannot read the agent's changes: {e}")))?;
+        let (patch, truncated) = s.patch.unwrap_or_default();
+        Ok(codado_core::protocol::AgentWorktreeDiff { worktree: wt, commits: s.commits, files: s.files, uncommitted: s.uncommitted, patch, truncated })
+    }
+
+    /// `resolve_agent_worktree`: the user's Merge / Keep / Discard. The user decides here, so it
+    /// does not ask; a conflict or a blocked merge is an answer, not an error.
+    pub async fn resolve_agent_worktree(
+        &self,
+        id: &SessionId,
+        action: codado_core::protocol::WorktreeAction,
+    ) -> HubResult<codado_core::protocol::ResolveWorktreeResult> {
+        if !self.session_exists(id).await? {
+            return Err(HubError::SessionNotFound(id.clone()));
+        }
+        crate::agents::resolve_worktree(&self.inner, id, action).await.map_err(HubError::Invalid)
+    }
+
+    /// `set_agent_options`: a session's agent defaults (`meta.agent_options`); returns them all.
+    pub async fn set_agent_options(&self, id: &SessionId, worktrees: Option<bool>, manager: Option<bool>) -> HubResult<codado_core::protocol::AgentOptions> {
+        self.inner
+            .with_state(id, move |g| {
+                let mut o = codado_core::protocol::AgentOptions::from_meta(&g.session.meta);
+                let before = o;
+                if let Some(w) = worktrees {
+                    o.worktrees = w;
+                }
+                if let Some(m) = manager {
+                    o.manager = m;
+                }
+                if o != before {
+                    o.store_in(&mut g.session.meta);
+                    g.upserted();
+                }
+                o
+            })
+            .await
+    }
+
+    /// `get_agent_group`: the group `id` belongs to, its board and recent links.
+    pub async fn get_agent_group(&self, id: &SessionId) -> HubResult<codado_core::protocol::AgentGroup> {
+        if !self.session_exists(id).await? {
+            return Err(HubError::SessionNotFound(id.clone()));
+        }
+        Ok(crate::agents::group(&self.inner, id).await)
+    }
+
     pub async fn rename_session(&self, id: &SessionId, title: String) -> HubResult<()> {
         self.dispatch_rename(id, title).await?.wait().await
     }
@@ -931,9 +1146,21 @@ impl SessionHub {
     }
 
     pub async fn respond_permission(&self, id: &RequestId, decision: PermissionDecision, note: Option<String>) -> HubResult<()> {
+        self.respond_permission_with(id, decision, note, None).await
+    }
+
+    /// [`Self::respond_permission`] with the "allow always" the user picked among the request's
+    /// `always_options` (`None`: the request's own `pattern`).
+    pub async fn respond_permission_with(
+        &self,
+        id: &RequestId,
+        decision: PermissionDecision,
+        note: Option<String>,
+        pattern: Option<String>,
+    ) -> HubResult<()> {
         let session = lock(&self.inner.requests).get(id).cloned().ok_or_else(|| HubError::RequestNotFound(id.clone()))?;
         let handle = self.inner.live(&session).ok_or_else(|| HubError::RequestNotFound(id.clone()))?;
-        let resolved = handle.shared.resolve_permission(id, decision, note).map_err(|_| HubError::RequestNotFound(id.clone()))?;
+        let resolved = handle.shared.resolve_permission(id, decision, note, pattern).map_err(|_| HubError::RequestNotFound(id.clone()))?;
         let mut requests = lock(&self.inner.requests);
         for r in resolved {
             requests.remove(&r);
@@ -984,7 +1211,16 @@ impl SessionHub {
     /// [`crate::actor::MetaEdit`]); returns the value stored afterwards. The daemon's own keys
     /// are refused.
     pub(crate) async fn edit_meta(&self, id: &SessionId, key: &str, edit: crate::actor::MetaEdit) -> HubResult<Option<serde_json::Value>> {
-        if matches!(key, session::META_CONTEXT | session::META_RULES | COMPACTION_META_KEY | AGENT_META_KEY | session::META_AGENT_WAKES) {
+        if matches!(
+            key,
+            session::META_CONTEXT
+                | session::META_RULES
+                | COMPACTION_META_KEY
+                | AGENT_META_KEY
+                | session::META_AGENT_WAKES
+                | codado_core::protocol::AGENT_OPTIONS_META_KEY
+                | crate::worktree::GUARD_META_KEY
+        ) {
             return Err(HubError::Invalid(format!("`{key}` is owned by the daemon")));
         }
         let key = key.to_owned();
@@ -1054,14 +1290,30 @@ impl SessionHub {
         self.inner.files.query(Path::new(&root), &self.inner.policy, query, limit).await.map_err(HubError::Invalid)
     }
 
-    /// The configuration as clients may see it (no keys, header values or URL credentials).
-    pub fn get_config(&self) -> ConfigView {
+    /// The configuration as clients may see it (no keys, header values or URL credentials), after
+    /// a hand edit of config.toml was applied (unless a settings change is in progress).
+    pub async fn get_config(&self) -> ConfigView {
+        if let Ok(_guard) = self.inner.settings_lock.try_lock() {
+            self.inner.reload_if_edited(crate::config_watch::ReloadMode::Client).await;
+        }
         self.inner.config_view()
     }
 
     /// Applies an allowlisted JSON merge-patch to config.toml and to the configuration in effect.
     pub async fn update_config(&self, patch: serde_json::Value) -> HubResult<ConfigView> {
-        self.inner.update_config(patch).await
+        self.inner.update_config(patch, None).await
+    }
+
+    /// [`SessionHub::update_config`], refused with `stale` unless the configuration is still at
+    /// `base_revision` (`ConfigView::revision`) once config.toml's hand edits are applied.
+    pub async fn update_config_at(&self, patch: serde_json::Value, base_revision: Option<u64>) -> HubResult<ConfigView> {
+        self.inner.update_config(patch, base_revision).await
+    }
+
+    /// Takes a notice about config.toml away (`ConfigView::notices`).
+    pub fn dismiss_config_notice(&self, id: &str) -> HubResult<ConfigView> {
+        self.inner.dismiss_config_notice(id)?;
+        Ok(self.inner.config_view())
     }
 
     /// Stores (`Some`) or removes (`None`) a provider's API key in `<config_dir>/.env`.
@@ -1074,6 +1326,16 @@ impl SessionHub {
         self.inner.list_search_engines()
     }
 
+    /// The language servers: which were found, which run (docs/LSP_PLAN.md).
+    pub fn lsp_status(&self) -> codado_core::protocol::LspStatusResult {
+        self.inner.lsp.status()
+    }
+
+    /// What the `desktop` tool did lately, newest first (docs/DESKTOP_CONTROL_PLAN.md).
+    pub fn desktop_activity(&self) -> codado_core::protocol::DesktopActivityResult {
+        codado_tools::desktop::activity::recent()
+    }
+
     /// Stores or removes a search engine's API key.
     pub async fn set_search_key(&self, engine: &str, key: Option<&str>) -> HubResult<codado_core::protocol::SetSearchKeyResult> {
         self.inner.set_search_key(engine, key).await
@@ -1082,6 +1344,45 @@ impl SessionHub {
     /// One real search on one engine.
     pub async fn test_search_engine(&self, engine: &str) -> HubResult<codado_core::protocol::TestSearchEngineResult> {
         self.inner.test_search_engine(engine).await
+    }
+
+    /// The `browser` tool's browser, solving services, spending and saved logins.
+    pub async fn browser_status(&self) -> HubResult<codado_core::protocol::BrowserStatusResult> {
+        self.inner.browser_status().await
+    }
+
+    /// Downloads Chrome for Testing into the data directory.
+    pub async fn install_browser(&self) -> HubResult<codado_core::protocol::BrowserStatusResult> {
+        self.inner.install_browser().await
+    }
+
+    /// Closes the browser and deletes its profile (every site signed out).
+    pub async fn clear_browser_profile(&self) -> HubResult<codado_core::protocol::BrowserStatusResult> {
+        self.inner.clear_browser_profile().await
+    }
+
+    /// Stores or removes a captcha-solving service's key.
+    pub async fn set_solver_key(&self, service: &str, key: Option<&str>) -> HubResult<codado_core::protocol::SetSolverKeyResult> {
+        self.inner.set_solver_key(service, key).await
+    }
+
+    /// Asks a solving service for the balance (free).
+    pub async fn test_solver(&self, service: &str) -> HubResult<codado_core::protocol::TestSolverResult> {
+        self.inner.test_solver(service).await
+    }
+
+    /// Adds or replaces a saved login (`password: None` keeps the stored one).
+    pub async fn set_browser_login(&self, name: &str, site: &str, username: &str, password: Option<&str>) -> HubResult<codado_core::protocol::BrowserLoginsResult> {
+        self.inner.set_browser_login(name, site, username, password).await
+    }
+
+    pub async fn remove_browser_login(&self, name: &str) -> HubResult<codado_core::protocol::BrowserLoginsResult> {
+        self.inner.remove_browser_login(name).await
+    }
+
+    /// A saved login's password, for the user.
+    pub async fn reveal_browser_login(&self, name: &str) -> HubResult<codado_core::protocol::RevealBrowserLoginResult> {
+        self.inner.reveal_browser_login(name).await
     }
 
     /// Asks the provider's configured endpoint for its model list.
@@ -1121,6 +1422,50 @@ impl SessionHub {
         force: bool,
     ) -> HubResult<codado_core::protocol::UpdateProviderResult> {
         self.inner.update_provider(id, edit, api_key, force).await
+    }
+
+    // ---- MCP servers (see `crate::mcp::commands`) -----------------------------------------
+
+    pub fn list_mcp_servers(&self, cwd: Option<&str>) -> codado_core::mcp::ListMcpServersResult {
+        self.inner.list_mcp_servers(cwd)
+    }
+
+    pub async fn add_mcp_server(&self, name: &str, server: codado_core::mcp::McpServerEdit) -> HubResult<codado_core::mcp::McpServerResult> {
+        self.inner.add_mcp_server(name, server).await
+    }
+
+    pub async fn update_mcp_server(&self, name: &str, server: codado_core::mcp::McpServerEdit) -> HubResult<codado_core::mcp::McpServerResult> {
+        self.inner.update_mcp_server(name, server).await
+    }
+
+    pub async fn remove_mcp_server(&self, name: &str) -> HubResult<()> {
+        self.inner.remove_mcp_server(name).await
+    }
+
+    pub async fn restart_mcp_server(&self, name: &str, project: Option<&str>) -> HubResult<codado_core::mcp::McpServerResult> {
+        self.inner.restart_mcp_server(name, project).await
+    }
+
+    pub fn mcp_server_log(&self, name: &str, project: Option<&str>) -> HubResult<codado_core::mcp::McpServerLogResult> {
+        self.inner.mcp_server_log(name, project)
+    }
+
+    pub async fn trust_mcp_server(
+        &self,
+        project: &str,
+        name: &str,
+        allow: Option<bool>,
+        fingerprint: Option<&str>,
+    ) -> HubResult<codado_core::mcp::McpServerResult> {
+        self.inner.trust_mcp_server(project, name, allow, fingerprint).await
+    }
+
+    pub async fn mcp_sign_in(&self, name: &str, project: Option<&str>) -> HubResult<codado_core::mcp::McpSignInResult> {
+        self.inner.mcp_sign_in(name, project).await
+    }
+
+    pub async fn mcp_sign_out(&self, name: &str, project: Option<&str>) -> HubResult<()> {
+        self.inner.mcp_sign_out(name, project).await
     }
 
     /// Full-text search over session titles and message text.
@@ -1320,6 +1665,44 @@ impl SessionHub {
             return Err(HubError::ShuttingDown);
         }
         self.inner.enqueue(id, |reply| ActorCmd::Erase { message_ids, reply }).await
+    }
+
+    /// What rewinding the files to just before `message_id` (or undoing the rewind `rewind_id`)
+    /// would do, file by file (docs/CHECKPOINTS_PLAN.md). Changes nothing.
+    pub async fn preview_file_rewind(
+        &self,
+        id: &SessionId,
+        message_id: Option<MessageId>,
+        rewind_id: Option<String>,
+    ) -> HubResult<codado_core::protocol::FileRewindPreview> {
+        if self.inner.is_shutting_down() {
+            return Err(HubError::ShuttingDown);
+        }
+        let anchor = self
+            .inner
+            .with_state(id, move |g| crate::checkpoints::anchor(g, message_id.as_ref(), rewind_id.as_deref()))
+            .await??;
+        crate::checkpoints::preview(&self.inner, &anchor).await
+    }
+
+    /// Rewinds the files as `preview_file_rewind` describes (see `Command::RewindFiles`).
+    pub async fn rewind_files(
+        &self,
+        id: &SessionId,
+        request: RewindRequest,
+    ) -> HubResult<codado_core::protocol::RewindFilesResult> {
+        self.dispatch_rewind_files(id, request).await?.wait().await
+    }
+
+    pub(crate) async fn dispatch_rewind_files(
+        &self,
+        id: &SessionId,
+        request: RewindRequest,
+    ) -> HubResult<Reply<codado_core::protocol::RewindFilesResult>> {
+        if self.inner.is_shutting_down() {
+            return Err(HubError::ShuttingDown);
+        }
+        self.inner.enqueue(id, |reply| ActorCmd::RewindFiles { request, reply }).await
     }
 
     /// Starts a prompt helper (docs/PROMPT_HELPER_PLAN.md).
@@ -1607,7 +1990,11 @@ mod tests {
         config.git.trusted_dirs = vec!["C:\\work\\repo".into()];
         let dir = tempfile::tempdir().unwrap();
         let policy = build_policy(&config, dir.path(), dir.path());
-        assert_eq!(policy.git.trusted_dirs, config.git.trusted_dirs, "the git tool reads [git] trusted_dirs from the policy");
+        assert_eq!(policy.git.get().trusted_dirs, config.git.trusted_dirs, "the git tool reads [git] trusted_dirs from the policy");
+        // Shared by every clone: a settings change reaches the sessions already running.
+        let clone = policy.clone();
+        policy.git.set(codado_core::config::GitConfig { trusted_dirs: vec!["D:\\other".into()] });
+        assert_eq!(clone.git.get().trusted_dirs, vec!["D:\\other".to_owned()]);
     }
 
     #[test]

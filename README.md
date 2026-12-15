@@ -14,8 +14,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/kaikesouthier/codado/releases/latest"><b>Download for Windows</b></a>
-  &nbsp;·&nbsp; <a href="#build-from-source">Build on Linux</a>
+  <a href="https://github.com/kaikesouthier/codado/releases/latest"><b>Download for Windows or Linux</b></a>
+  &nbsp;·&nbsp; <a href="#build-from-source">Build from source</a>
   &nbsp;·&nbsp; <a href="#quick-start-from-the-terminal">Terminal quick start</a>
   &nbsp;·&nbsp; <a href="#how-codado-compares">How it compares</a>
 </p>
@@ -80,6 +80,8 @@ running. Open the app or the terminal again and it is all there, live.
       <img src="docs/art/icons/control.svg" width="28" alt=""><br>
       <b>You decide what runs.</b> Four permission modes enforced by the daemon, edits as diffs to
       approve, protected files that always ask, and <b>Steer now</b> to cut in on a long command.
+      Safety limits hold even in Auto: running code from the internet, installing software,
+      persistence, weakening security and reaching your credentials ask or are refused.
     </td>
   </tr>
   <tr>
@@ -146,6 +148,35 @@ search that never leaves your own SearXNG.
   <img src="docs/art/screenshots/search-light.png" alt="A session in the desktop app: the agent searched six engines for a tokio broadcast error, each result lists the engines that found it, and the answer cites the docs it read." width="100%">
 </picture>
 
+## Bring your own tools with MCP
+
+codado is a [Model Context Protocol](https://modelcontextprotocol.io) client: any MCP server's tools
+sit next to the built-in ones, as `mcp__<server>__<tool>`.
+
+```toml
+# config.toml
+[mcp.servers.github]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-github"]
+env = { GITHUB_PERSONAL_ACCESS_TOKEN = "${GITHUB_TOKEN}" }   # from the environment or codado's .env
+read_only_tools = ["get_*", "list_*", "search_*"]
+
+[mcp.servers.linear]
+url = "https://mcp.linear.app/mcp"   # signs in with OAuth from Settings › MCP
+```
+
+- **Command or address.** stdio servers, Streamable HTTP and the older SSE; OAuth for remote servers.
+  Or add them in **Settings › MCP**, where secret values go to the daemon's `.env` and are never shown
+  again. `/mcp` lists them in the terminal.
+- **One server for every session.** Started when first needed, restarted after a crash, stopped
+  with the daemon; Stop cancels a running call on the server too.
+- **A lean prompt.** With many tools, the model searches for the ones it needs instead of carrying
+  every schema in every request.
+- **Asks like any tool.** The ask modes ask per call, with "always" for one tool or the whole
+  server; read-only mode runs only the tools you marked read-only.
+- **A cloned repo cannot run anything.** A project's `.mcp.json` servers start only after you approve
+  each one, having seen exactly what it runs; a changed entry asks again.
+
 ## One daemon, every client
 
 <picture>
@@ -158,7 +189,8 @@ search that never leaves your own SearXNG.
 - **Nothing dies with a window.** Turns, agents and background jobs keep going when every window is
   closed, and everything is saved to SQLite as it happens.
 - **Upgrades without a restart.** `codado upgrade`, or **Restart daemon** in Settings, starts the new
-  build and hands it every running turn; clients reconnect on their own.
+  build and hands it every running turn; clients reconnect on their own. The desktop app finds new
+  releases and, on your click, installs them the same way.
 - **Scriptable.** `codado run --json` streams one event per line for CI and your own tools.
 
 ## How codado compares
@@ -231,7 +263,9 @@ Measured on the desktop app with the release daemon, on a Windows 11 PC (Intel i
    provider** for any other service or a local model server. Add a search key in **Settings › Web
    search**. Pick a project folder on Home and send a message.
 
-Uninstalling keeps your sessions, settings and keys.
+The app tells you when a newer version is released (the status bar and **Settings › Daemon &
+about › Updates**) and installs it when you click: sessions keep running. Uninstalling keeps your
+sessions, settings and keys.
 
 ### Build from source
 
@@ -248,10 +282,16 @@ npm run dist                               # the installer in release/ (Windows)
 
 ### Linux
 
-The same commands build it on Linux (XDG paths, owner-only files, tray). Every test passes on
-Ubuntu 24.04, including the packaged app, but releases ship only the Windows installer for now, so
-build the AppImage or `.deb` yourself. On Ubuntu 24.04 the AppImage needs `libfuse2t64`, like most
-AppImages. Reports are welcome.
+[Releases](https://github.com/kaikesouthier/codado/releases/latest) carry an AppImage
+(`codado-<version>-linux-x86_64.AppImage`: make it executable and run it) and a `.deb`
+(`sudo apt install ./codado-<version>-linux-amd64.deb`), built for x86-64 on Ubuntu 22.04. Every
+test passes on Ubuntu 24.04, including the packaged app; there the AppImage needs `libfuse2t64`,
+like most AppImages. The AppImage updates itself in place on your click; for the `.deb` the app
+downloads and checks the new package and shows the `apt` command. The commands above build it on
+Linux too (XDG paths, owner-only files, tray). Reports are welcome.
+
+`SHA256SUMS.txt` on each release lists every file: `sha256sum -c --ignore-missing SHA256SUMS.txt`
+checks a download.
 
 ## Quick start from the terminal
 
@@ -262,11 +302,12 @@ The installer ships the CLI without putting it on `PATH`: add
 codado                              # terminal UI in the current folder (starts the daemon if needed)
 codado --new "fix the failing test" # new session with a first message
 codado run "explain src/main.rs"    # headless: the answer on stdout, tool lines on stderr
-codado run --json --auto "..."      # one JSON event per line; allow every tool call for this run
+codado run --json --auto "..."      # one JSON event per line; allow the tool calls of this run (not those asked every time)
 codado sessions                     # list sessions
 codado providers add groq           # add a provider preset: asks for the key, tests it, saves it
 codado providers add ollama         # a local server: no key
 codado upgrade                      # replace the running daemon with this binary
+codado update --check               # is a newer codado released? (the desktop app installs it)
 codado stop                         # stop the daemon (running turns finish first; --now cancels them)
 codado version                      # version and the commit it was built from
 ```
@@ -318,13 +359,20 @@ Good to know:
 providers `deepseek`, `glm` and `openrouter`, model `deepseek/deepseek-flash`, permission mode
 `ask_writes` (reads run, writes and shell commands ask).
 
+Edits to `config.toml` by hand apply while the daemon runs (`[webfetch]` at the next start). Keys
+codado does not know, a file that does not parse, and safety settings made less strict outside
+Settings (programs and addresses codado runs or sends to included) show in Settings until you
+dismiss them. On Windows, start codado from
+an ordinary terminal: a packaged app's terminal (MSIX) gets its own copy of AppData, so codado
+started there uses another `config.toml` and other sessions (`codado` warns when that happens).
+
 ## Under the hood
 
 | Crate | What it is |
 |---|---|
 | `codado-core` | shared types: sessions, messages and parts, the protocol, the config schema |
 | `codado-provider` | the streaming client: SSE parsing, provider profiles, retries, model catalog, prices |
-| `codado-tools` | the 24 tools, path safety, output caps, background jobs, web search, desktop control |
+| `codado-tools` | the 27 tools, path safety, output caps, background jobs, web search, desktop control, the browser |
 | `codado-store` | SQLite on a single writer thread, content-addressed blobs, full-text search |
 | `codado-daemon` | the session actors, agent loop, permissions, compaction, agents, WebSocket server |
 | `codado-client` | the WebSocket client the CLI and TUI use |
@@ -332,11 +380,15 @@ providers `deepseek`, `glm` and `openrouter`, model `deepseek/deepseek-flash`, p
 | `codado` | the `codado` binary: TUI, headless runs, daemon control |
 
 `apps/desktop` is the Electron app: the main process holds the daemon connection, the sandboxed
-page renders it. The 24 tools: files (`read`, `write`, `edit`, `file_outline`, `find_symbol`,
+page renders it. The 27 tools: files (`read`, `write`, `edit`, `file_outline`, `find_symbol`,
 `grep`, `glob`, `list`), execution (`shell`, `job_output`, `job_kill`, `git`), the web
 (`web_search`, `webfetch`), planning (`todo`, `ask_user`), agents (`task`, `agent_read`,
-`agent_send`, `agent_wait`, `agent_stop`, `agent_manage`, `agent_delete`) and, when you turn it
-on, desktop control (`desktop`: screenshots, mouse and keyboard on your own apps). More in
+`agent_send`, `agent_wait`, `agent_stop`, `agent_manage`, `agent_delete`, `agent_merge`,
+`agent_board`; agents can work in their own git worktrees) and, when you turn it
+on, desktop control (`desktop`: screenshots, mouse and keyboard on your own apps) and a web
+browser (`browser`: sign-ins, forms and captchas in a real Chromium, shown live in a pane of the
+desktop app or popped out as its own window; the console, requests and JavaScript of the web app
+you are building). More in
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [AGENTS.md](AGENTS.md).
 
 ## Security model
@@ -346,8 +398,13 @@ on, desktop control (`desktop`: screenshots, mouse and keyboard on your own apps
 - **The daemon decides.** Every path is resolved the way the tool will use it; writes outside the
   workspace, protected files (`.git` hooks, `.env`, `~/.ssh`, codado's own data) and secret-named
   files ask; `webfetch` asks per host and refuses loopback, private and metadata addresses.
+- **Edits can be undone.** Before `write` or `edit` changes a file, its content is kept: **Rewind
+  files to here** puts the files back as they were before any of your messages, with a preview and a
+  diff, and never overwrites a file you changed since without asking. Commands' changes are not
+  covered, and the preview says which commands ran.
 - **Keys stay with the daemon.** They are never shown back, never logged, stripped from every
-  child process, and never sent to a provider's new address when it moves.
+  child process, and never sent to a provider's new address when it moves. MCP servers' secrets
+  too, and a project's `.mcp.json` server never runs before you approve it.
 - **The desktop page is sandboxed.** It never sees the token, has no network, and renders no raw
   HTML.
 

@@ -36,6 +36,52 @@ const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
 static MOUSE_ON: AtomicBool = AtomicBool::new(false);
 static KBD_ON: AtomicBool = AtomicBool::new(false);
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TITLE_ON: AtomicBool = AtomicBool::new(false);
+
+/// The terminal's title while the TUI runs. The desktop tool never operates a window titled
+/// `codado` (its permission prompts are the user's to answer), so it knows this terminal even
+/// where `[desktop] allow_apps` lifts its block on terminals. The old title comes back at exit.
+const TITLE: &str = "codado";
+
+/// The console title before the TUI set its own (Windows: there is no title stack to pop).
+#[cfg(windows)]
+static SAVED_TITLE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn set_title(out: &mut Stdout) {
+    #[cfg(windows)]
+    {
+        let mut buf = vec![0u16; 1024];
+        // SAFETY: a buffer of the length passed; the call writes at most that many units.
+        let n = unsafe { windows_sys::Win32::System::Console::GetConsoleTitleW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if let Ok(mut saved) = SAVED_TITLE.lock() {
+            *saved = (n > 0).then(|| String::from_utf16_lossy(&buf[..n.min(buf.len())]));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        // Push the title on xterm's title stack (terminals without one ignore it).
+        let _ = out.write_all(b"\x1b[22;0t");
+    }
+    if execute!(out, crossterm::terminal::SetTitle(TITLE)).is_ok() {
+        TITLE_ON.store(true, Ordering::SeqCst);
+    }
+}
+
+fn restore_title(out: &mut Stdout) {
+    if !TITLE_ON.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        if let Some(saved) = SAVED_TITLE.lock().ok().and_then(|mut s| s.take()) {
+            let _ = execute!(out, crossterm::terminal::SetTitle(saved));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = out.write_all(b"\x1b[23;0t");
+    }
+}
 
 /// Best-effort terminal restore, safe to call more than once (normal exit, error, panic).
 fn restore_terminal() {
@@ -50,6 +96,7 @@ fn restore_terminal() {
         let _ = execute!(out, DisableMouseCapture);
     }
     let _ = execute!(out, DisableBracketedPaste, LeaveAlternateScreen, cursor::Show);
+    restore_title(&mut out);
     let _ = disable_raw_mode();
     let _ = out.flush();
 }
@@ -65,6 +112,7 @@ impl TerminalGuard {
         TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
         let mut out = stdout();
         execute!(out, EnterAlternateScreen, EnableBracketedPaste).context("terminal setup failed")?;
+        set_title(&mut out);
         if mouse && execute!(out, EnableMouseCapture).is_ok() {
             MOUSE_ON.store(true, Ordering::SeqCst);
         }
@@ -228,6 +276,8 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
         ..ConnectOptions::default()
     };
     let mut connecting = tokio::spawn(Client::connect(connect_opts));
+    // Where this terminal is, read while it is still the window in front.
+    let home = crate::screen::terminal_point();
 
     // Must run before EventStream starts reading stdin; may wait for terminal replies.
     let picker = tokio::task::spawn_blocking(detect_picker).await.unwrap_or_else(|_| Picker::halfblocks());
@@ -275,6 +325,7 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
                 let (lane, handle) = spawn_ordered_lane(c.clone(), res_tx.clone(), cwd.clone());
                 ordered = Some(lane);
                 lane_handle = Some(handle);
+                crate::screen::announce(&c, home);
                 client = Some(c);
                 client_rx = Some(rx);
                 app.set_connection(ConnState::Connected);
@@ -283,6 +334,12 @@ pub async fn run(opts: TuiOptions) -> anyhow::Result<()> {
             }
             ev = recv_opt(&mut client_rx) => match ev {
                 Some(ev) => {
+                    if ev == ClientEvent::Reconnected
+                        && let Some(c) = &client
+                    {
+                        // A new connection (perhaps a new daemon): tell it again.
+                        crate::screen::announce(c, home);
+                    }
                     actions.extend(app.on_client_event(ev));
                     if let Some(rx) = client_rx.as_mut() {
                         drain_client(rx, &mut app, &mut actions);
@@ -410,6 +467,7 @@ fn dispatch(
             | Action::RefreshModels
             | Action::Abort(_)
             | Action::CompactSession { .. }
+            | Action::ResolveWorktree { .. }
             | Action::ForkSession { .. }
             | Action::OpenSession(_)
             | Action::RefreshSession(_)
@@ -563,6 +621,14 @@ pub(crate) async fn execute(client: &Client, action: Action, cwd: &str) -> Vec<A
                 Err(e) => err("permission reply failed", &e),
             }
         }
+        Action::AllowAlwaysWide { request_id, pattern } => {
+            match client.respond_permission_with(&request_id, codado_core::PermissionDecision::AllowAlways, None, Some(pattern)).await {
+                Ok(()) => vec![],
+                Err(e) => err("permission reply failed", &e),
+            }
+        }
+        Action::Mcp { cwd, op } => crate::mcp::run(client, &cwd, op).await,
+        Action::TrustMcp { project, name, allow, fingerprint } => crate::mcp::decide(client, &project, &name, allow, &fingerprint).await,
         Action::SetModel { session_id, model, effort } => match client.set_model(&session_id, model, effort).await {
             Ok(()) => vec![],
             Err(e) => err("cannot change the model", &e),
@@ -587,6 +653,20 @@ pub(crate) async fn execute(client: &Client, action: Action, cwd: &str) -> Vec<A
                 Err(e) => err("rewind failed", &e),
             }
         }
+        Action::PreviewFileRewind { session_id, message_id } => {
+            match client.preview_file_rewind(&session_id, Some(&message_id), None).await {
+                Ok(p) => vec![ActionResult::Info(rewind_preview_notice(&p))],
+                Err(e) => err("cannot preview the file rewind", &e),
+            }
+        }
+        Action::RewindFiles { session_id, message_id, rewind_id } => {
+            let undo = rewind_id.is_some();
+            match client.rewind_files(&session_id, message_id.as_ref(), rewind_id.as_deref(), Vec::new()).await {
+                Ok(r) if r.failed.is_empty() => vec![ActionResult::Info(rewind_result_notice(&r, undo))],
+                Ok(r) => vec![ActionResult::Error(rewind_result_notice(&r, undo))],
+                Err(e) => err(if undo { "cannot undo the file rewind" } else { "cannot rewind the files" }, &e),
+            }
+        }
         Action::RenameSession { session_id, title } => match client.rename_session(&session_id, title).await {
             Ok(()) => vec![],
             Err(e) => err("rename failed", &e),
@@ -595,6 +675,26 @@ pub(crate) async fn execute(client: &Client, action: Action, cwd: &str) -> Vec<A
             Ok(()) => vec![],
             Err(e) => err("delete failed", &e),
         },
+        Action::ResolveWorktree { session_id, action: None } => match client.agent_worktree_diff(&session_id).await {
+            Ok(d) => vec![ActionResult::Info(worktree_diff_text(&d))],
+            Err(e) => err("cannot read the worktree", &e),
+        },
+        Action::ResolveWorktree { session_id, action: Some(action) } => {
+            match client.resolve_agent_worktree(&session_id, action).await {
+                Ok(r) => vec![worktree_result(r)],
+                Err(e) => err("worktree", &e),
+            }
+        }
+        Action::SetAgentOptions { session_id, worktrees, manager } => {
+            match client.set_agent_options(&session_id, worktrees, manager).await {
+                Ok(o) => vec![ActionResult::Info(format!(
+                    "agents in git worktrees: {} · manager mode: {}",
+                    if o.worktrees { "on" } else { "off" },
+                    if o.manager { "on" } else { "off" }
+                ))],
+                Err(e) => err("cannot change the agent defaults", &e),
+            }
+        }
         Action::DownloadAttachment { id } => vec![download_image(client, id).await],
         Action::IndexFiles { root } => {
             let r = root.clone();
@@ -606,13 +706,198 @@ pub(crate) async fn execute(client: &Client, action: Action, cwd: &str) -> Vec<A
     }
 }
 
+/// `/worktree diff` as one notice: the branch, totals and the first files.
+fn worktree_diff_text(d: &codado_core::protocol::AgentWorktreeDiff) -> String {
+    const SHOWN: usize = 6;
+    let (add, del) = d.files.iter().fold((0, 0), |(a, r), f| (a + f.additions, r + f.deletions));
+    let mut text = format!(
+        "{}: {} file{} changed (+{add} −{del}) in {} commit{}",
+        d.worktree.branch,
+        d.files.len(),
+        if d.files.len() == 1 { "" } else { "s" },
+        d.commits,
+        if d.commits == 1 { "" } else { "s" },
+    );
+    if d.uncommitted > 0 {
+        text.push_str(&format!(", {} uncommitted", d.uncommitted));
+    }
+    if !d.files.is_empty() {
+        let names: Vec<&str> = d.files.iter().take(SHOWN).map(|f| f.path.as_str()).collect();
+        text.push_str(&format!(": {}", names.join(", ")));
+        if d.files.len() > SHOWN {
+            text.push_str(&format!(" and {} more", d.files.len() - SHOWN));
+        }
+    }
+    text
+}
+
+/// A conflict or a blocked merge is an error notice naming its files; the rest are info.
+fn worktree_result(r: codado_core::protocol::ResolveWorktreeResult) -> ActionResult {
+    use codado_core::protocol::ResolveOutcome;
+    let mut text = r.message;
+    if !r.conflicts.is_empty() {
+        text.push_str(&format!(" ({})", r.conflicts.join(", ")));
+    }
+    match r.outcome {
+        ResolveOutcome::Conflict | ResolveOutcome::Blocked | ResolveOutcome::Unknown => ActionResult::Error(text),
+        _ => ActionResult::Info(text),
+    }
+}
+
+fn files_word(n: usize) -> String {
+    if n == 1 { "1 file".to_owned() } else { format!("{n} files") }
+}
+
+/// The notice for `/rewind files`: each file with what applying does, the commands not covered.
+fn rewind_preview_notice(p: &codado_core::protocol::FileRewindPreview) -> String {
+    use codado_core::protocol::{RewindAction, RewindFileState};
+    const SHOWN: usize = 6;
+    let commands = match p.command_count {
+        0 => String::new(),
+        1 => "; 1 command ran since, and what it changed is not rewound".to_owned(),
+        n => format!("; {n} commands ran since, and what they changed is not rewound"),
+    };
+    let acting = p.files.iter().filter(|f| f.state == RewindFileState::Ready).count();
+    if acting == 0 && p.files.iter().all(|f| f.state != RewindFileState::Conflict) {
+        return format!("no file to rewind to your last message{commands}");
+    }
+    let mut shown: Vec<String> = p
+        .files
+        .iter()
+        .filter(|f| f.state != RewindFileState::Unchanged)
+        .take(SHOWN)
+        .map(|f| {
+            let what = match (f.state, f.action) {
+                (RewindFileState::Ready, RewindAction::Delete) => "delete",
+                (RewindFileState::Ready, _) => "restore",
+                (RewindFileState::Conflict, _) => "changed since, kept",
+                _ => "cannot be rewound",
+            };
+            format!("{} ({what})", f.display)
+        })
+        .collect();
+    let listed = p.files.iter().filter(|f| f.state != RewindFileState::Unchanged).count();
+    if listed > SHOWN || p.truncated {
+        shown.push("…".to_owned());
+    }
+    format!("rewind {} to your last message: {}{commands}. /rewind files! applies", files_word(acting), shown.join(", "))
+}
+
+/// The notice after `/rewind files!` or `/rewind undo`.
+fn rewind_result_notice(r: &codado_core::protocol::RewindFilesResult, undo: bool) -> String {
+    let changed = r.restored.len() + r.deleted.len();
+    let mut parts = Vec::new();
+    if !r.restored.is_empty() {
+        parts.push(format!("{} restored", r.restored.len()));
+    }
+    if !r.deleted.is_empty() {
+        parts.push(format!("{} deleted", r.deleted.len()));
+    }
+    if !r.kept.is_empty() {
+        parts.push(format!("{} kept as they are", r.kept.len()));
+    }
+    let mut s = match (changed, undo) {
+        (0, _) => "no file changed".to_owned(),
+        (n, true) => format!("file rewind undone: {}", files_word(n)),
+        (n, false) => format!("rewound {}", files_word(n)),
+    };
+    if !parts.is_empty() {
+        s.push_str(&format!(" ({})", parts.join(", ")));
+    }
+    for f in &r.failed {
+        s.push_str(&format!("; could not change {}: {}", f.path, f.error));
+    }
+    if changed > 0 && !undo {
+        s.push_str(". /rewind undo puts them back");
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use codado_view::ColorDepth;
 
+    fn rewind_file(display: &str, state: codado_core::protocol::RewindFileState, action: codado_core::protocol::RewindAction) -> codado_core::protocol::RewindFile {
+        codado_core::protocol::RewindFile {
+            path: format!("/w/{display}"),
+            display: display.into(),
+            action,
+            state,
+            reason: None,
+            diff: None,
+            added: 0,
+            removed: 0,
+            binary: false,
+            size_now: None,
+            size_after: None,
+            changed_between: false,
+            sessions: Vec::new(),
+            changes: 1,
+        }
+    }
+
+    #[test]
+    fn file_rewind_notices() {
+        use codado_core::protocol::{FileRewindPreview, RewindAction as A, RewindFailure, RewindFileState as S, RewindFilesResult};
+        let p = FileRewindPreview {
+            files: vec![
+                rewind_file("a.rs", S::Ready, A::Restore),
+                rewind_file("new.rs", S::Ready, A::Delete),
+                rewind_file("c.rs", S::Conflict, A::Restore),
+                rewind_file("same.rs", S::Unchanged, A::None),
+            ],
+            command_count: 2,
+            ..FileRewindPreview::default()
+        };
+        assert_eq!(
+            rewind_preview_notice(&p),
+            "rewind 2 files to your last message: a.rs (restore), new.rs (delete), c.rs (changed since, kept); 2 commands ran since, and what they changed is not rewound. /rewind files! applies"
+        );
+        assert_eq!(rewind_preview_notice(&FileRewindPreview::default()), "no file to rewind to your last message");
+
+        let r = RewindFilesResult { restored: vec!["/w/a.rs".into()], deleted: vec!["/w/new.rs".into()], kept: vec!["/w/c.rs".into()], ..Default::default() };
+        assert_eq!(rewind_result_notice(&r, false), "rewound 2 files (1 restored, 1 deleted, 1 kept as they are). /rewind undo puts them back");
+        assert_eq!(rewind_result_notice(&RewindFilesResult { restored: vec!["/w/a.rs".into()], ..Default::default() }, true), "file rewind undone: 1 file (1 restored)");
+        let failed = RewindFilesResult { failed: vec![RewindFailure { path: "/w/x".into(), error: "denied".into() }], ..Default::default() };
+        assert_eq!(rewind_result_notice(&failed, false), "no file changed; could not change /w/x: denied");
+    }
+
     fn depth(vars: &[(&str, &str)]) -> ColorDepth {
         detect_color_depth(|k| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).to_owned()))
+    }
+
+    #[test]
+    fn worktree_notices() {
+        use codado_core::protocol::{AgentWorktree, AgentWorktreeDiff, ResolveOutcome, ResolveWorktreeResult, WorktreeFileChange, WorktreeState};
+        let file = |p: &str| WorktreeFileChange { path: p.into(), status: "modified".into(), additions: 2, deletions: 1, binary: false };
+        let wt = AgentWorktree {
+            path: "w".into(),
+            branch: "codado/agent-x".into(),
+            base: "b".into(),
+            repo: "r".into(),
+            lead_branch: None,
+            dirty_at_start: 0,
+            carried: false,
+            carried_commit: None,
+            state: WorktreeState::Active,
+            resolved_at: None,
+        };
+        let d = AgentWorktreeDiff {
+            worktree: wt,
+            commits: 1,
+            files: (0..8).map(|i| file(&format!("f{i}.rs"))).collect(),
+            uncommitted: 2,
+            patch: String::new(),
+            truncated: false,
+        };
+        assert_eq!(
+            worktree_diff_text(&d),
+            "codado/agent-x: 8 files changed (+16 −8) in 1 commit, 2 uncommitted: f0.rs, f1.rs, f2.rs, f3.rs, f4.rs, f5.rs and 2 more"
+        );
+        let r = |outcome| ResolveWorktreeResult { outcome, message: "Would conflict.".into(), conflicts: vec!["a.rs".into()], commit: None };
+        assert!(matches!(worktree_result(r(ResolveOutcome::Conflict)), ActionResult::Error(t) if t == "Would conflict. (a.rs)"));
+        assert!(matches!(worktree_result(r(ResolveOutcome::Merged)), ActionResult::Info(_)));
     }
 
     #[test]

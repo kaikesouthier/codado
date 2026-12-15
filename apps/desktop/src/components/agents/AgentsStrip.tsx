@@ -1,10 +1,11 @@
-import { ArrowUpRight, Bot, Columns2, MoreHorizontal, Square } from 'lucide-react';
+import { ArrowUpRight, Bot, Columns2, MoreHorizontal, Network, Square } from 'lucide-react';
 import { memo, useState, type KeyboardEvent } from 'react';
-import { useActivity, useAgents, useNow, usePendingPermissions } from '@/lib/api';
+import { useActivity, useAgentRoot, useAgents, useFeature, useNow, usePendingPermissions } from '@/lib/api';
 import { AGENT_STATE_LABEL, agentActivityText, agentElapsedText, agentKindLabel, agentMetaOf, agentName, agentState, agentTokensText, isAgentLive } from '@/lib/agents';
 import { formatCost, hasEstimatedCost } from '@/lib/format';
 import type { Session, SessionId } from '@/lib/protocol/types';
 import { Menu, cx } from '../common';
+import { AgentGroupPanel } from './AgentGroupPanel';
 import { AgentGlyph, openAgent, stopAgent } from './agentUi';
 
 /** ← → Home End move between the strip's buttons (one tab stop, like the toolbar pattern). */
@@ -28,11 +29,16 @@ function onStripKey(e: KeyboardEvent<HTMLElement>): void {
 export function AgentsStrip({ sessionId }: { sessionId: SessionId }) {
   const agents = useAgents(sessionId);
   const [focusId, setFocusId] = useState<string | null>(null);
+  const [groupOpen, setGroupOpen] = useState(false);
+  const root = useAgentRoot(sessionId);
+  const groups = useFeature('get_agent_group') !== false;
   if (!agents.length) return null;
   const running = agents.filter((a) => isAgentLive(a.status)).length;
   // The roving tab stop: the last focused button, else the first chip.
-  const stop = focusId && agents.some((a) => focusId.startsWith(a.id)) ? focusId : `${agents[0]!.id}:open`;
+  const stop = focusId && (agents.some((a) => focusId.startsWith(a.id)) || focusId === GROUP_ID) ? focusId : `${agents[0]!.id}:open`;
   return (
+    <>
+    {groupOpen && root ? <AgentGroupPanel root={root} onClose={() => setGroupOpen(false)} /> : null}
     <div
       role="toolbar"
       aria-label={`Agents of this session: ${agents.length}${running ? `, ${running} running` : ''}`}
@@ -48,9 +54,31 @@ export function AgentsStrip({ sessionId }: { sessionId: SessionId }) {
       {agents.map((a) => (
         <AgentChip key={a.id} session={a} tabStop={stop} onFocusItem={setFocusId} />
       ))}
+      {groups && root ? (
+        <button
+          type="button"
+          data-agent-item
+          tabIndex={stop === GROUP_ID ? 0 : -1}
+          onFocus={() => setFocusId(GROUP_ID)}
+          onClick={() => setGroupOpen((o) => !o)}
+          aria-pressed={groupOpen}
+          aria-label="Group: graph, activity and board"
+          title="The group: who talks to whom, what it costs, and its board"
+          className={cx(
+            'flex h-7.5 shrink-0 items-center gap-1.5 rounded-full border border-border-subtle px-2.5 text-xs text-fg-3 hover:border-border hover:text-fg focus-visible:-outline-offset-2',
+            groupOpen && 'bg-hover text-fg',
+          )}
+        >
+          <Network size={13} strokeWidth={1.75} aria-hidden />
+          Group
+        </button>
+      ) : null}
     </div>
+    </>
   );
 }
+
+const GROUP_ID = 'group';
 
 const AgentChip = memo(function AgentChip({ session, tabStop, onFocusItem }: { session: Session; tabStop: string; onFocusItem(id: string): void }) {
   const activity = useActivity(session.id);

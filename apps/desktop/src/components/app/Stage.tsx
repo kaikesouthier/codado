@@ -2,6 +2,9 @@ import { ForkBanner } from '../transcript/ForkBanner';
 import { useRef } from 'react';
 import type { SessionId } from '@/lib/protocol/types';
 import { AgentBanner } from '../agents/AgentBanner';
+import { ConfigBanner } from '../settings/ConfigNotices';
+import { McpBanner } from '../settings/McpBanner';
+import { WorktreeBar } from '../agents/WorktreeBar';
 import { cx } from '../common';
 import { Dock } from '../dock/Dock';
 import { Transcript } from '../transcript';
@@ -21,7 +24,9 @@ export interface StageProps {
  * The stage = area between sidebar and inspector: transcript + composer dock share one column.
  * A ResizeObserver writes `--stage-w` so `.col` centers identically in every engine
  * (DESIGN.md §3.3). In split view each pane gets a compact header (§6.21). An agent's session gets
- * the agent banner ("Agent of <parent> · explore") on top.
+ * the agent banner ("Agent of <parent> · explore") on top; a session whose project has MCP servers
+ * waiting for approval, the MCP banner; config.toml changed outside Settings in a less safe way (or
+ * broken), the config banner.
  */
 export function Stage({ sessionId, pane = 'main', split = false, active = true }: StageProps) {
   const ref = useRef<HTMLElement>(null);
@@ -38,7 +43,10 @@ export function Stage({ sessionId, pane = 'main', split = false, active = true }
     >
       {split ? <PaneHeader sessionId={sessionId} pane={pane} active={active} /> : null}
       <AgentBanner sessionId={sessionId} />
+      <WorktreeBar sessionId={sessionId} />
       <ForkBanner sessionId={sessionId} />
+      <McpBanner sessionId={sessionId} />
+      <ConfigBanner />
       <div data-focus-zone={`${pane}-transcript`} className="relative flex min-h-0 flex-1 flex-col">
         <Transcript sessionId={sessionId} />
       </div>

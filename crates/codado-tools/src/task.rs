@@ -30,6 +30,10 @@ struct TaskArgs {
     model: Option<String>,
     #[serde(default)]
     context: Option<Value>,
+    #[serde(default)]
+    worktree: Option<Value>,
+    #[serde(default)]
+    carry_changes: Option<Value>,
     // Arguments of the earlier, blocking `task` (not in the schema any more, still understood):
     // `background: false` waited for the agent, `session_id` continued one.
     #[serde(default)]
@@ -63,6 +67,13 @@ const ALIASES: &[(&str, &str)] = &[
     ("agent_id", "session_id"),
     ("resume", "session_id"),
     ("continue_id", "session_id"),
+    ("git_worktree", "worktree"),
+    ("isolated", "worktree"),
+    ("isolation", "worktree"),
+    ("carry", "carry_changes"),
+    ("carry_over", "carry_changes"),
+    ("include_changes", "carry_changes"),
+    ("copy_changes", "carry_changes"),
     ("run_in_background", "background"),
     ("is_background", "background"),
     ("async", "background"),
@@ -102,6 +113,15 @@ fn schema() -> Value {
                 "enum": ["none", "summary"],
                 "default": "none",
                 "description": "'summary': the agent starts with a summary of this conversation ahead of the prompt, so it is not blind. Summarizing takes a while (agents started in the same step share one summary): use it only when the user asks for it or the task depends on much of what this conversation established"
+            },
+            "worktree": {
+                "type": "boolean",
+                "description": "A 'general' agent works in a git worktree of its own: a separate checkout of this repository on a new branch cut from HEAD, so agents working in parallel never edit the same files. Its report names the branch; agent_merge merges it into this checkout, keeps it or discards it. Default: this session's setting (usually off: the agent works in this folder)"
+            },
+            "carry_changes": {
+                "type": "boolean",
+                "default": false,
+                "description": "With worktree: copy this folder's uncommitted changes into the worktree (a worktree cut from HEAD does not have them)"
             }
         },
         "required": ["prompt"],
@@ -193,7 +213,25 @@ fn build_request(args: TaskArgs) -> Result<SubagentRequest, String> {
         return Err(format!("Error: invalid arguments for task: {e}. Omit `model` to use this session's model."));
     }
     let share_context = parse_context(args.context.as_ref()).map_err(|e| format!("Error: invalid arguments for task: {e}."))?;
-    Ok(SubagentRequest { kind, description, prompt, session_id, wait, model, share_context })
+    let bool_arg = |v: &Option<Value>, name: &str| -> Result<Option<bool>, String> {
+        match v {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => loose_bool(v).map(Some).ok_or_else(|| format!("Error: invalid arguments for task: `{name}` must be true or false.")),
+        }
+    };
+    let worktree = bool_arg(&args.worktree, "worktree")?;
+    let carry_changes = bool_arg(&args.carry_changes, "carry_changes")?.unwrap_or(false);
+    // Carrying changes means a worktree; asked of an explore agent, which changes nothing, neither applies.
+    let worktree = if carry_changes && worktree.is_none() { Some(true) } else { worktree };
+    if carry_changes && worktree == Some(false) {
+        return Err("Error: invalid arguments for task: `carry_changes` copies changes into the agent's git worktree; it needs `worktree: true`.".to_owned());
+    }
+    Ok(SubagentRequest { kind, description, prompt, session_id, wait, model, share_context, worktree, carry_changes })
+}
+
+/// Whether a normalized `task` call asks for a git worktree (an explore agent never gets one).
+fn wants_worktree(input: &Value) -> bool {
+    input.get("worktree").and_then(Value::as_bool) == Some(true) && input.get("kind").and_then(Value::as_str) != Some("explore") && input.get("session_id").is_none()
 }
 
 #[async_trait]
@@ -205,7 +243,9 @@ impl Tool for TaskTool {
                 continue. It cannot see this conversation, so put every needed detail in prompt. Returns at once \
                 with the agent's id; its report arrives in this session when it finishes (do not poll or sleep \
                 for it). 'explore' agents have read-only tools (research that keeps large reads out of your \
-                context); 'general' agents have every tool. Start several to work in parallel. agent_read shows \
+                context); 'general' agents have every tool. Start several to work in parallel; worktree: true gives a \
+                'general' agent its own git checkout and branch, so agents writing code never edit the same files \
+                (agent_merge takes its work afterwards). agent_read shows \
                 an agent's progress, agent_send gives it more instructions, agent_wait waits for agents, \
                 agent_stop stops one. wait: true waits for this agent's report before returning. context: \
                 'summary' starts it with a summary of this conversation ahead of the prompt (it takes a while: \
@@ -219,6 +259,12 @@ impl Tool for TaskTool {
         // Starting an agent changes nothing itself: every call the agent makes is judged in its own
         // session, whose permission mode is never looser than this one's.
         ToolKind::ReadOnly
+    }
+
+    fn kind_for(&self, input: &Value) -> ToolKind {
+        // A git worktree is created in this repository by codado itself (a checkout, which runs the
+        // repository's content filters): that asks in the ask modes and is refused read-only.
+        if wants_worktree(input) { ToolKind::Mutating } else { ToolKind::ReadOnly }
     }
 
     fn title(&self, input: &Value) -> Option<String> {
@@ -236,11 +282,23 @@ impl Tool for TaskTool {
         let map = repaired(input, &schema(), ALIASES);
         let kind = parse_agent_kind(map.get("kind").and_then(Value::as_str)).unwrap_or(SubagentKind::General);
         let desc = self.title(input).unwrap_or_else(|| "Agent task".to_owned());
-        PermissionInfo {
-            title: format!("Start {} agent: {desc}", kind.as_str()),
-            detail: map.get("prompt").and_then(Value::as_str).unwrap_or_default().to_owned(),
-            pattern: None,
+        let prompt = map.get("prompt").and_then(Value::as_str).unwrap_or_default();
+        if wants_worktree(input) {
+            let carry = if input.get("carry_changes").and_then(Value::as_bool) == Some(true) {
+                ", with this folder's uncommitted changes copied in"
+            } else {
+                ""
+            };
+            return PermissionInfo {
+                title: format!("Start {} agent in a git worktree: {desc}", kind.as_str()),
+                detail: format!(
+                    "codado creates a git worktree of this repository on a new branch cut from HEAD{carry}, and the agent works there.\n\n{prompt}"
+                ),
+                // "Allow always" remembers worktree agents for this session.
+                pattern: Some("worktree".to_owned()),
+            };
         }
+        PermissionInfo { title: format!("Start {} agent: {desc}", kind.as_str()), detail: prompt.to_owned(), pattern: None }
     }
 
     fn normalize(&self, input: Value) -> Result<Value, String> {
@@ -266,6 +324,15 @@ impl Tool for TaskTool {
                 obj.insert("context".to_owned(), Value::String("summary".to_owned()));
             } else {
                 obj.remove("context");
+            }
+            match req.worktree {
+                Some(w) => obj.insert("worktree".to_owned(), Value::Bool(w)),
+                None => obj.remove("worktree"),
+            };
+            if req.carry_changes {
+                obj.insert("carry_changes".to_owned(), Value::Bool(true));
+            } else {
+                obj.remove("carry_changes");
             }
         }
         Ok(normalized)
@@ -400,6 +467,29 @@ mod tests {
         }
         assert!(TaskTool.normalize(json!({"prompt": "p", "context": "everything"})).unwrap_err().contains("unknown context"));
         assert!(build_request(serde_json::from_value(json!({"prompt": "p", "context": "summary"})).unwrap()).unwrap().share_context);
+    }
+
+    #[test]
+    fn a_worktree_makes_the_call_mutating_and_carrying_implies_it() {
+        let norm = |v: Value| TaskTool.normalize(v).unwrap();
+        let plain = norm(json!({"prompt": "p"}));
+        assert!(plain.get("worktree").is_none());
+        assert_eq!(TaskTool.kind_for(&plain), ToolKind::ReadOnly);
+        let wt = norm(json!({"prompt": "p", "worktree": "true"}));
+        assert_eq!(wt["worktree"], true);
+        assert_eq!(TaskTool.kind_for(&wt), ToolKind::Mutating, "creating a worktree asks in the ask modes");
+        let ctx = crate::testing::test_ctx(std::path::Path::new("."));
+        let info = TaskTool.permission(&wt, &ctx);
+        assert!(info.title.contains("in a git worktree") && info.pattern.as_deref() == Some("worktree"), "{info:?}");
+        // An explore agent changes nothing: no worktree, nothing to ask.
+        assert_eq!(TaskTool.kind_for(&norm(json!({"prompt": "p", "worktree": true, "kind": "explore"}))), ToolKind::ReadOnly);
+        let carry = norm(json!({"prompt": "p", "carry": true}));
+        assert_eq!((carry["worktree"].as_bool(), carry["carry_changes"].as_bool()), (Some(true), Some(true)));
+        assert!(TaskTool.permission(&carry, &ctx).detail.contains("uncommitted changes copied in"));
+        assert!(TaskTool.normalize(json!({"prompt": "p", "worktree": false, "carry_changes": true})).unwrap_err().contains("needs `worktree: true`"));
+        assert!(TaskTool.normalize(json!({"prompt": "p", "worktree": "maybe"})).unwrap_err().contains("true or false"));
+        let off = norm(json!({"prompt": "p", "worktree": false}));
+        assert_eq!((off["worktree"].as_bool(), TaskTool.kind_for(&off)), (Some(false), ToolKind::ReadOnly));
     }
 
     #[tokio::test]

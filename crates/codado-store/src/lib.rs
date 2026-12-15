@@ -34,6 +34,7 @@
 
 mod blobs;
 mod checkpoint;
+mod file_changes;
 mod gc;
 mod private;
 mod purge;
@@ -57,6 +58,8 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use writer::{Cmd, Op};
 
+pub use blobs::sha256_hex;
+pub use file_changes::{FileChangeRecord, dropped as file_change_dropped};
 pub use gc::BlobGcReport;
 pub use schema::SCHEMA_VERSION;
 pub use search::SearchHit;
@@ -77,6 +80,9 @@ pub enum StoreError {
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
+
+/// `meta` keys the store keeps itself; [`Store::set_meta`] refuses them.
+const RESERVED_META_KEYS: &[&str] = &["schema_version", "last_blob_sweep", "backfilled_last_user_at"];
 
 impl From<StoreError> for io::Error {
     fn from(e: StoreError) -> Self {
@@ -428,6 +434,40 @@ impl Store {
         self.submit(op).await
     }
 
+    /// The value of `key` in the `meta` table (small daemon state that belongs to no session), if
+    /// it is set.
+    pub async fn meta(&self, key: &str) -> Result<Option<String>> {
+        let key = key.to_owned();
+        self.read(move |conn| {
+            use rusqlite::OptionalExtension;
+            conn.query_row("SELECT value FROM meta WHERE key = ?1", [&key], |row| row.get(0))
+                .optional()
+                .map_err(|e| StoreError::Sqlite(format!("read {key} from the meta table: {e}")))
+        })
+        .await
+    }
+
+    /// Sets `key` in the `meta` table to `value`, or removes it (`None`), in order with every
+    /// other write. Keys the store uses itself (`schema_version`, `last_blob_sweep`...) are refused.
+    pub async fn set_meta(&self, key: &str, value: Option<&str>) -> Result<()> {
+        if RESERVED_META_KEYS.contains(&key) {
+            return Err(StoreError::Sqlite(format!("`{key}` is the store's own meta key")));
+        }
+        self.submit(Op::SetMeta { key: key.to_owned(), value: value.map(str::to_owned) }).await
+    }
+
+    /// [`Store::set_meta`] without waiting: enqueued in order behind every earlier write, never
+    /// blocks the caller. Errors are logged.
+    pub fn set_meta_nowait(&self, key: &str, value: Option<&str>) {
+        if RESERVED_META_KEYS.contains(&key) {
+            tracing::error!(key, "refusing to set the store's own meta key");
+            return;
+        }
+        if self.send(Op::SetMeta { key: key.to_owned(), value: value.map(str::to_owned) }, None).is_err() {
+            tracing::error!(key, "store is closed; meta value dropped");
+        }
+    }
+
     /// Fire-and-forget variant for streaming checkpoints: enqueued in order behind every
     /// earlier write, never blocks the caller. Errors are logged.
     pub fn upsert_part_nowait(&self, message_id: &MessageId, index: u32, part: &Part) {
@@ -453,6 +493,34 @@ impl Store {
         if self.send(op, None).is_err() {
             tracing::error!(message = %message_id, index, "store is closed; part checkpoint dropped");
         }
+    }
+
+    /// Records changes to files for "rewind files" (docs/CHECKPOINTS_PLAN.md), all or nothing.
+    /// Their content must already be in the blob store (`BlobStore::put`), which pins it until this
+    /// write has committed. With `budget`, each session written to keeps at most that many bytes of
+    /// prior content: beyond it, its oldest content is dropped (the row stays, without its blob)
+    /// and the blob files nothing else names are deleted. Rows of a session that no longer exists
+    /// are skipped.
+    pub async fn record_file_changes(&self, rows: Vec<FileChangeRecord>, budget: Option<u64>) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        self.submit(Op::RecordFileChanges { rows, budget }).await
+    }
+
+    /// Every recorded change to files of a session, in the order they were recorded.
+    pub async fn file_changes(&self, session_id: &SessionId) -> Result<Vec<FileChangeRecord>> {
+        let id = session_id.0.clone();
+        self.read(move |c| file_changes::of_session(c, &id).ctx("read the file history")).await
+    }
+
+    /// Drops the file history recorded before `before_ms` (milliseconds since the Unix epoch) and
+    /// the blob files nothing else names; returns how many changes went.
+    pub async fn prune_file_changes(&self, before_ms: i64) -> Result<u64> {
+        let removed = Arc::new(Mutex::new(0u64));
+        self.submit(Op::PruneFileChanges { before_ms, removed: removed.clone() }).await?;
+        let n = *removed.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(n)
     }
 
     /// Full-text search over session titles and the Text/Reasoning parts of their messages

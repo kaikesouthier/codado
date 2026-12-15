@@ -235,7 +235,8 @@ stopped first.
 `agent_manage` and `agent_delete` take one agent (`agent_id`), several (`agent_ids`, up to 1000;
 a comma-separated string works too), or `all: "finished"`. A lead with hundreds of finished agents
 cleans up in one call instead of one call per agent (and does not go looking for another way, such
-as codado's database: a shell command that reaches it asks even in `Auto`, see `permissions.rs`).
+as codado's database: a shell command that reaches it asks in the ask modes and is refused in
+`Auto`, see `permissions.rs`).
 
 - `all: "finished"` is every agent below the caller that is finished with nothing running below
   it: deleting or archiving one takes its agents along, so one with a running agent below stays.
@@ -354,8 +355,9 @@ No new commands: clients drive agents with the session commands they already use
    `agent_stop`; `task { wait: true }` on top of them; system prompt line about `task` updated
    (update the pinned hash test).
 3. **Desktop:** everything in the Desktop section; protocol types for `meta.agent`.
-4. **Later:** optional git worktree per `general` agent; `max_agent_depth > 1` for orchestrator
-   sessions; per-agent cost budgets.
+4. **Later:** optional git worktree per `general` agent (built:
+   [AGENT_WORKTREES_PLAN.md](AGENT_WORKTREES_PLAN.md)); `max_agent_depth > 1` for orchestrator
+   sessions (built: [CONNECTED_AGENTS_PLAN.md](CONNECTED_AGENTS_PLAN.md)); per-agent cost budgets.
 
 ## Tests
 

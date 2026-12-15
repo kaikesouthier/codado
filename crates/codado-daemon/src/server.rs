@@ -23,6 +23,7 @@ use codado_core::protocol::{
     ListJobsResult, ListProvidersResult, PROTOCOL_VERSION, SearchSessionsResult, ShutdownMode, UNKNOWN_COMMAND, WatchResult,
 };
 use codado_core::{AttachmentId, MessageOrigin, SessionId};
+use codado_tools::browser::view as browser_view;
 use futures::future::BoxFuture;
 use futures::{SinkExt, StreamExt};
 use guard::{Credentials, Guard, OriginPolicy};
@@ -68,12 +69,12 @@ pub(crate) struct ServerState {
     pub shutdown: mpsc::UnboundedSender<ShutdownMode>,
     /// Fires when the daemon stops: every socket closes.
     pub closing: CancellationToken,
-    /// Largest attachment upload accepted (`limits.max_attachment_bytes`).
-    pub max_upload: usize,
     /// Reported in `hello` (`DaemonOptions::build`).
     pub build: Option<codado_core::protocol::BuildInfo>,
     /// Reported in `hello` (`DaemonOptions::exe`).
     pub exe: Option<String>,
+    /// Reported in `hello` (`DaemonOptions::app_container`).
+    pub app_container: Option<String>,
 }
 
 /// What the handlers share: the daemon's state plus the cap on sockets that have not yet shown
@@ -234,18 +235,20 @@ async fn upload(State(app): State<AppState>, headers: HeaderMap, Query(q): Query
             Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, e.code(), e.to_string()),
         }
     }
+    // The largest upload accepted, as the settings say now (`limits.max_attachment_bytes`).
+    let max_upload = usize::try_from(app.hub.inner.config().limits.max_attachment_bytes).unwrap_or(usize::MAX);
     let too_large = || {
         error_response(
             StatusCode::PAYLOAD_TOO_LARGE,
             "too_large",
-            format!("attachments are limited to {} bytes (limits.max_attachment_bytes)", app.max_upload),
+            format!("attachments are limited to {max_upload} bytes (limits.max_attachment_bytes)"),
         )
     };
     let declared = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok());
-    if declared.is_some_and(|n| n > app.max_upload as u64) {
+    if declared.is_some_and(|n| n > max_upload as u64) {
         return too_large();
     }
-    let body = match read_body(body, app.max_upload, UPLOAD_IDLE_TIMEOUT, UPLOAD_TOTAL_TIMEOUT).await {
+    let body = match read_body(body, max_upload, UPLOAD_IDLE_TIMEOUT, UPLOAD_TOTAL_TIMEOUT).await {
         BodyRead::Complete(b) => b,
         BodyRead::TooLarge => return too_large(),
         BodyRead::TimedOut => {
@@ -472,6 +475,10 @@ struct Connection {
     /// Commands handed to the lane, and how many of them the lane has passed to their sessions.
     lane_sent: u64,
     lane_done: watch::Receiver<u64>,
+    /// This client shows browser pages in a pane of its own (`browser_client`).
+    dock: Option<browser_view::DockClaim>,
+    /// Its live view of a session's browser (`browser_view`).
+    viewer: Option<browser_view::Viewer>,
 }
 
 enum Flow {
@@ -514,6 +521,7 @@ impl Connection {
                     features: codado_core::protocol::FEATURES.iter().map(|f| (*f).to_owned()).collect(),
                     build: state.build.clone(),
                     exe: state.exe.clone(),
+                    app_container: state.app_container.clone(),
                 });
                 if let Flow::Close(_) = Self::send(&mut sink, response_frame(id, result)).await {
                     return;
@@ -538,6 +546,8 @@ impl Connection {
             lane_tx,
             lane_sent: 0,
             lane_done,
+            dock: None,
+            viewer: None,
         };
         let close = loop {
             let flow = tokio::select! {
@@ -626,6 +636,27 @@ impl Connection {
         Self::send(sink, ev.frame()).await
     }
 
+    /// Starts a live view whose frames and state go out on this socket.
+    fn start_viewer(&self, req: browser_view::ViewRequest) -> browser_view::Viewer {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let out = self.out_tx.clone();
+        tokio::spawn(async move {
+            while let Some(v) = rx.recv().await {
+                let event = match v {
+                    browser_view::ViewOut::Frame { session, tab, frame, data, width, height } => {
+                        codado_core::protocol::Event::BrowserFrame { session_id: session, tab, frame, data, width, height }
+                    }
+                    browser_view::ViewOut::State(state) => codado_core::protocol::Event::BrowserViewState { state },
+                };
+                let Ok(json) = serde_json::to_string(&codado_core::protocol::ServerFrame::Event { event }) else { continue };
+                if out.send(Outgoing::Frame(Utf8Bytes::from(json))).is_err() {
+                    break;
+                }
+            }
+        });
+        browser_view::Viewer::start(req, tx)
+    }
+
     async fn on_text<S>(&mut self, sink: &mut S, text: &str) -> Flow
     where
         S: SinkExt<WsMessage> + Unpin,
@@ -663,6 +694,7 @@ impl Connection {
                     features: codado_core::protocol::FEATURES.iter().map(|f| (*f).to_owned()).collect(),
                     build: self.state.build.clone(),
                     exe: self.state.exe.clone(),
+                    app_container: self.state.app_container.clone(),
                 });
                 Self::send(sink, response_frame(id, result)).await
             }
@@ -704,6 +736,52 @@ impl Connection {
                     Err(e) => Self::send(sink, response_frame(id, Err(hub_err(e)))).await,
                 }
             }
+            Command::BrowserClient { dock, home } => {
+                if let Some(home) = home.filter(|p| p.x.is_finite() && p.y.is_finite()) {
+                    browser_view::set_home(home);
+                }
+                if !dock {
+                    self.dock = None;
+                } else if self.dock.is_none() {
+                    self.dock = Some(browser_view::claim_dock());
+                }
+                Self::send(sink, response_frame(id, Ok(json!({})))).await
+            }
+            Command::BrowserView { session_id, tab, width, height, scale } => {
+                let state = browser_view::state_of(session_id.as_ref(), None);
+                if session_id.is_none() {
+                    self.viewer = None;
+                } else {
+                    let req = browser_view::ViewRequest { session: session_id, tab, width, height, scale };
+                    match &self.viewer {
+                        Some(v) => v.update(req),
+                        None => self.viewer = Some(self.start_viewer(req)),
+                    }
+                }
+                Self::send(sink, response_frame(id, to_value(state))).await
+            }
+            Command::BrowserViewAck { frame } => {
+                if let Some(v) = &self.viewer {
+                    v.ack(frame);
+                }
+                Self::send(sink, response_frame(id, Ok(json!({})))).await
+            }
+            Command::BrowserInput { session_id, tab, input } => {
+                let out = self.out_tx.clone();
+                tokio::spawn(async move {
+                    let result = browser_view::input(&session_id, tab.as_deref(), input).await.map(|()| json!({})).map_err(|e| ErrorInfo::new("browser", e));
+                    let _ = out.send(Outgoing::Frame(response_frame(id, result)));
+                });
+                Flow::Continue
+            }
+            Command::BrowserWindow { session_id, popped } => {
+                let out = self.out_tx.clone();
+                tokio::spawn(async move {
+                    let state = browser_view::set_popped(&session_id, popped).await;
+                    let _ = out.send(Outgoing::Frame(response_frame(id, to_value(state))));
+                });
+                Flow::Continue
+            }
             cmd @ (Command::SendMessage { .. }
             | Command::Abort { .. }
             | Command::DeleteSession { .. }
@@ -721,6 +799,7 @@ impl Connection {
             | Command::DiscardMessages { .. }
             | Command::RestoreMessages { .. }
             | Command::EraseMessages { .. }
+            | Command::RewindFiles { .. }
             | Command::SetWatch { .. }
             | Command::ClearWatch { .. }) => {
                 if let Command::DeleteSession { session_id } = &cmd {
@@ -802,9 +881,9 @@ async fn dispatch_ordered(hub: &SessionHub, cmd: Command) -> Ordered {
         Command::SetPermissionMode { session_id, mode } => {
             pending(hub.dispatch_set_permission_mode(&session_id, mode).await, unit)
         }
-        Command::RespondPermission { request_id, decision, note } => {
-            Ordered::Answered(hub.respond_permission(&request_id, decision, note).await.map(|()| json!({})).map_err(hub_err))
-        }
+        Command::RespondPermission { request_id, decision, note, pattern } => Ordered::Answered(
+            hub.respond_permission_with(&request_id, decision, note, pattern).await.map(|()| json!({})).map_err(hub_err),
+        ),
         Command::UpdateQueued { session_id, message_id, text } => pending(
             hub.dispatch_queue_edit(&session_id, message_id, crate::actor::QueueEdit::Text(text)).await,
             unit,
@@ -825,6 +904,11 @@ async fn dispatch_ordered(hub: &SessionHub, cmd: Command) -> Ordered {
             pending(hub.dispatch_restore_messages(&session_id, message_ids, allow_summary_reset).await, to_value)
         }
         Command::EraseMessages { session_id, message_ids } => pending(hub.dispatch_erase_messages(&session_id, message_ids).await, to_value),
+        Command::RewindFiles { session_id, message_id, rewind_id, overwrite, skip, conversation, allow_summary_reset } => {
+            let request =
+                crate::hub::RewindRequest { message_id, rewind_id, overwrite, skip, conversation, allow_summary_reset };
+            pending(hub.dispatch_rewind_files(&session_id, request).await, to_value)
+        }
         other => Ordered::Answered(execute(hub, other).await),
     }
 }
@@ -838,6 +922,9 @@ fn display_safe_name(name: &str) -> String {
 async fn execute(hub: &SessionHub, cmd: Command) -> Result<Value, ErrorInfo> {
     match cmd {
         Command::ListSessions => to_value(hub.list_sessions().await.map_err(hub_err)?),
+        Command::PreviewFileRewind { session_id, message_id, rewind_id } => {
+            to_value(hub.preview_file_rewind(&session_id, message_id, rewind_id).await.map_err(hub_err)?)
+        }
         Command::ForkSession { session_id, message_id, position, title, model, effort } => {
             let req = crate::forks::ForkRequest { message_id, position, title, model, effort };
             to_value(hub.fork_session(&session_id, req).await.map_err(hub_err)?)
@@ -853,6 +940,12 @@ async fn execute(hub: &SessionHub, cmd: Command) -> Result<Value, ErrorInfo> {
             hub.archive_session(&session_id, archived).await.map_err(hub_err)?;
             Ok(Value::Object(serde_json::Map::new()))
         }
+        Command::AgentWorktreeDiff { session_id } => to_value(hub.agent_worktree_diff(&session_id).await.map_err(hub_err)?),
+        Command::ResolveAgentWorktree { session_id, action } => to_value(hub.resolve_agent_worktree(&session_id, action).await.map_err(hub_err)?),
+        Command::SetAgentOptions { session_id, worktrees, manager } => {
+            to_value(hub.set_agent_options(&session_id, worktrees, manager).await.map_err(hub_err)?)
+        }
+        Command::GetAgentGroup { session_id } => to_value(hub.get_agent_group(&session_id).await.map_err(hub_err)?),
         Command::CreateSession { cwd, model, title, effort, permission_mode, parent_id, group_id, tags } => {
             let params = NewSession { cwd, model, title, effort, permission_mode, parent_id, group_id, tags };
             to_value(hub.create_session(params).await.map_err(hub_err)?)
@@ -863,17 +956,43 @@ async fn execute(hub: &SessionHub, cmd: Command) -> Result<Value, ErrorInfo> {
         Command::ListFiles { session_id, cwd, query, limit } => {
             to_value(hub.list_files(session_id.as_ref(), cwd.as_deref(), &query, limit).await.map_err(hub_err)?)
         }
-        Command::GetConfig => to_value(ConfigResult { config: hub.get_config() }),
-        Command::UpdateConfig { patch } => to_value(ConfigResult { config: hub.update_config(patch).await.map_err(hub_err)? }),
+        Command::GetConfig => to_value(ConfigResult { config: hub.get_config().await }),
+        Command::UpdateConfig { patch, base_revision } => {
+            to_value(ConfigResult { config: hub.update_config_at(patch, base_revision).await.map_err(hub_err)? })
+        }
+        Command::DismissConfigNotice { id } => to_value(ConfigResult { config: hub.dismiss_config_notice(&id).map_err(hub_err)? }),
         Command::SetApiKey { provider, key } => {
             to_value(hub.set_api_key(&provider, key.as_ref().map(ApiKey::as_str)).await.map_err(hub_err)?)
         }
         Command::TestProvider { provider } => to_value(hub.test_provider(&provider).await.map_err(hub_err)?),
         Command::ListSearchEngines => to_value(hub.list_search_engines()),
+        Command::ListMcpServers { cwd } => to_value(hub.list_mcp_servers(cwd.as_deref())),
+        Command::AddMcpServer { name, server } => to_value(hub.add_mcp_server(&name, server).await.map_err(hub_err)?),
+        Command::UpdateMcpServer { name, server } => to_value(hub.update_mcp_server(&name, server).await.map_err(hub_err)?),
+        Command::RemoveMcpServer { name } => hub.remove_mcp_server(&name).await.map(|()| json!({})).map_err(hub_err),
+        Command::RestartMcpServer { name, project } => to_value(hub.restart_mcp_server(&name, project.as_deref()).await.map_err(hub_err)?),
+        Command::McpServerLog { name, project } => to_value(hub.mcp_server_log(&name, project.as_deref()).map_err(hub_err)?),
+        Command::TrustMcpServer { project, name, allow, fingerprint } => {
+            to_value(hub.trust_mcp_server(&project, &name, allow, fingerprint.as_deref()).await.map_err(hub_err)?)
+        }
+        Command::McpSignIn { name, project } => to_value(hub.mcp_sign_in(&name, project.as_deref()).await.map_err(hub_err)?),
+        Command::McpSignOut { name, project } => hub.mcp_sign_out(&name, project.as_deref()).await.map(|()| json!({})).map_err(hub_err),
         Command::SetSearchKey { engine, key } => {
             to_value(hub.set_search_key(&engine, key.as_ref().map(ApiKey::as_str)).await.map_err(hub_err)?)
         }
         Command::TestSearchEngine { engine } => to_value(hub.test_search_engine(&engine).await.map_err(hub_err)?),
+        Command::BrowserStatus => to_value(hub.browser_status().await.map_err(hub_err)?),
+        Command::InstallBrowser => to_value(hub.install_browser().await.map_err(hub_err)?),
+        Command::ClearBrowserProfile => to_value(hub.clear_browser_profile().await.map_err(hub_err)?),
+        Command::SetSolverKey { service, key } => to_value(hub.set_solver_key(&service, key.as_ref().map(ApiKey::as_str)).await.map_err(hub_err)?),
+        Command::TestSolver { service } => to_value(hub.test_solver(&service).await.map_err(hub_err)?),
+        Command::SetBrowserLogin { name, site, username, password } => {
+            to_value(hub.set_browser_login(&name, &site, &username, password.as_ref().map(ApiKey::as_str)).await.map_err(hub_err)?)
+        }
+        Command::RemoveBrowserLogin { name } => to_value(hub.remove_browser_login(&name).await.map_err(hub_err)?),
+        Command::RevealBrowserLogin { name } => to_value(hub.reveal_browser_login(&name).await.map_err(hub_err)?),
+        Command::LspStatus => to_value(hub.lsp_status()),
+        Command::DesktopActivity => to_value(hub.desktop_activity()),
         Command::SearchSessions { query, limit } => {
             to_value(SearchSessionsResult { results: hub.search_sessions(&query, limit).await.map_err(hub_err)? })
         }

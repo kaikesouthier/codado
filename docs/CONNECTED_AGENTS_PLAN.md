@@ -1,6 +1,7 @@
 # Connected agents — a session and its agents as one working group
 
-Status: phase 1 built and tested (2026-11-11). Phase 2 is the next step.
+Status: phase 1 built and tested (2026-11-11); phase 2 built and tested (2026-12-14), apart from
+cross-machine agents (another plan).
 
 ## The idea
 
@@ -64,12 +65,43 @@ waits). Cost is already summed over the tree and shown to the user.
 - Config: `max_subagents` tree-wide, `max_agent_depth` default 3.
 - Daemon integration tests, and this doc.
 
-## Phase 2 — later
+## Phase 2 — built
 
-- A "manager" disposition for the root (guidance to orchestrate and rarely interrupt the user).
-- A shared tree workspace: a blackboard every member can read and append for broadcast coordination.
-- Desktop: the tree as a live graph — who is talking to whom, per-tree cost, link activity.
-- Cross-machine agents (SSH), per-agent worktrees.
+- **Manager disposition.** `set_agent_options { session_id, manager: true }` (desktop: "Manager mode"
+  in the header's "⋯" menu, with a Manager pill; TUI: `/manager on`) marks a top-level session in
+  `meta.agent_options`. Its system prompt is `SYSTEM_PROMPT` followed by `MANAGER_GUIDANCE`
+  (`prompt.rs`): orchestrate with agents, brief them completely, give parallel code changes
+  worktrees, use the board, interrupt the user rarely and only for what is theirs to decide. Only
+  the root's prompt changes; agents keep theirs. `SYSTEM_PROMPT` itself, and so its pinned hash, is
+  unchanged, and a manager's prompt is static too (one cached prefix). The wake budget
+  (`limits.agent_wakes`) stays as it is.
+- **The board.** `agent_board { action?: read|post, text?, since?, limit? }`: every member of a group
+  (the root and every agent below it, `explore` agents excepted: they stay isolated) reads the latest
+  posts or appends one (at most 4000 characters). Posts wake nobody; messaging is still
+  `agent_send`. It is a JSON-lines file in the root's saved-output folder, so it goes with the root;
+  at most 2000 posts per group. Read-only (`ReadOnly` kind: it touches only codado's own folder), so
+  it never asks.
+- **Links.** The daemon records what passes between members: spawns, messages (`agent_send`, the
+  lead's or a teammate's), reports, board posts and merges, as `AgentLink { from, to, kind, at, text }`,
+  sent as the `agent_link` event (`session_id` = the group's root) and kept in memory (the latest 200
+  per group, since the daemon started). `get_agent_group { session_id }` returns the root, the latest
+  100 board posts and those links.
+- **Desktop live graph.** "Group" in the agents strip opens a panel above it: the tree as a graph
+  (one row per member, its state and cost; edges carry message and report counts and light up for
+  ten seconds after traffic; teammate-to-teammate messages are dashed side edges), the group's total
+  cost, the latest activity in words (the graph's text alternative) and the board. Links arrive
+  live; the board reloads when someone posts.
+- **Per-agent worktrees:** [AGENT_WORKTREES_PLAN.md](AGENT_WORKTREES_PLAN.md).
+- **Not here:** cross-machine agents (SSH) are another plan's.
+
+Where it differs from the first sketch: the "shared tree workspace" is a board of short posts,
+not a shared folder (agents that need files share them through the repository or their worktrees);
+links are not persisted (the transcripts are the record).
+
+Tests: `agent_worktrees::the_group_shares_a_board_and_its_links_are_recorded`,
+`agent_worktrees::the_manager_disposition_changes_only_the_roots_system_prompt`, the profiles in
+`agents::`, `prompt.rs` unit tests, and the desktop's `worktrees.test.tsx` (graph, activity, board,
+the header toggles).
 
 ## Tests
 

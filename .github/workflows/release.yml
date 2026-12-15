@@ -1,0 +1,208 @@
+# Releases (docs/VERSIONING.md "Making a release"): a pushed `vX.Y.Z` tag builds the desktop app
+# from the tagged commit for Windows (NSIS installer) and Linux (AppImage and .deb), each with the
+# codado CLI stamped with that commit, writes SHA256SUMS.txt over all three and opens a DRAFT
+# release with the version's CHANGELOG section as notes. Signing and publishing the draft are a
+# person's steps, on their own computer (`node scripts/release-key.mjs sign vX.Y.Z`, then
+# `gh release edit`): installed apps see a release only once it is published (they read
+# `releases/latest`), and install it only when its SHA256SUMS.txt is signed by a key built into
+# them. The signing key never comes near this workflow.
+#
+# Every action is pinned to a commit (its tag in the comment), and the token that can write
+# releases is given only to the step that uses it.
+#
+# Re-running (or workflow_dispatch with a tag) replaces the files of a draft, never those of a
+# published release. The file names are a contract with the desktop app's updater
+# (apps/desktop/electron/updates.ts): codado-X.Y.Z-win-x64.exe, codado-X.Y.Z-linux-x86_64.AppImage,
+# codado-X.Y.Z-linux-amd64.deb, SHA256SUMS.txt and (added when signed) SHA256SUMS.txt.sig.
+name: release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The tag to build (vX.Y.Z); its draft release is created, or its files replaced
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    name: build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # The oldest glibc the app supports: the AppImage and the .deb run on anything newer.
+          - name: linux
+            os: ubuntu-22.04
+            bin: codado
+            targets: --linux AppImage deb
+          - name: windows
+            os: windows-latest
+            bin: codado.exe
+            targets: --win nsis
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: always
+      ELECTRON_CACHE: ${{ github.workspace }}/.cache/electron
+      ELECTRON_BUILDER_CACHE: ${{ github.workspace }}/.cache/electron-builder
+      # Authenticode signing of the Windows installer is not set up (docs/UPDATES_PLAN.md). Updates
+      # are signed another way: the maintainer signs SHA256SUMS.txt on their own computer.
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      npm_config_audit: 'false'
+      npm_config_fund: 'false'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+
+      - name: The tag names this version
+        run: |
+          version="$(node scripts/version.mjs)"
+          version="${version#codado }"
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::the tag $TAG does not match the version in Cargo.toml ($version)"
+            exit 1
+          fi
+
+      # An app built without a release key could never update itself.
+      - name: A release key is built in
+        run: node scripts/release-key.mjs check
+
+      # The stamp a local build of this checkout would get from git, written out so it never
+      # depends on how the runner checked the commit out (docs/VERSIONING.md "The build stamp").
+      - name: Build stamp
+        run: |
+          echo "CODADO_BUILD_COMMIT=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_ENV"
+          echo "CODADO_BUILD_COMMIT_TIME=$(git log -1 --format=%ct HEAD)" >> "$GITHUB_ENV"
+
+      - name: System packages (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fakeroot dpkg binutils
+
+      # ---- the codado CLI (bundled into the app as resources/bin/codado[.exe]) ----
+      # Pinned like ci.yml: the toolchain moves on purpose, together with the code.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12
+        with:
+          toolchain: 1.98.0
+      - name: Build the codado CLI
+        run: cargo build --release --locked -p codado
+      - name: The CLI carries the stamp
+        run: |
+          stamp="$(./target/release/${{ matrix.bin }} version --json)"
+          echo "$stamp"
+          node -e '
+            const s = JSON.parse(process.argv[1]);
+            const want = { commit: process.env.CODADO_BUILD_COMMIT, commit_time: Number(process.env.CODADO_BUILD_COMMIT_TIME) };
+            if (s.commit !== want.commit || s.commit_time !== want.commit_time || s.dirty) {
+              console.error(`::error::unexpected build stamp ${JSON.stringify(s)}, wanted ${JSON.stringify(want)} and a clean tree`);
+              process.exit(1);
+            }
+          ' "$stamp"
+
+      # ---- the desktop app ----
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Install
+        working-directory: apps/desktop
+        run: npm ci
+      - name: Build
+        working-directory: apps/desktop
+        run: npm run build
+      - name: Package
+        working-directory: apps/desktop
+        run: npx electron-builder --config electron-builder.yml ${{ matrix.targets }} --publish never
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ matrix.name }}
+          path: |
+            apps/desktop/release/*.exe
+            apps/desktop/release/*.AppImage
+            apps/desktop/release/*.deb
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: draft release
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*
+          path: files
+          merge-multiple: true
+
+      - name: Exactly the files the updater looks for
+        run: |
+          v="${TAG#v}"
+          ls -l files
+          for f in "codado-$v-win-x64.exe" "codado-$v-linux-x86_64.AppImage" "codado-$v-linux-amd64.deb"; do
+            [ -f "files/$f" ] || { echo "::error::missing files/$f"; exit 1; }
+          done
+          [ "$(ls files | wc -l)" -eq 3 ] || { echo "::error::expected three files"; exit 1; }
+
+      - name: SHA256SUMS.txt
+        run: |
+          node scripts/release-files.mjs sums files --out files/SHA256SUMS.txt
+          cat files/SHA256SUMS.txt
+          (cd files && sha256sum -c SHA256SUMS.txt)
+
+      - name: Notes
+        run: node scripts/release-files.mjs notes "$TAG" --out notes.md
+
+      # The only step that holds a token able to write releases.
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A version with a suffix (1.2.0-rc.1) is a pre-release: never `releases/latest`.
+          pre=""
+          case "$TAG" in *-*) pre="--prerelease" ;; esac
+          if draft="$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [ "$draft" != "true" ]; then
+              echo "::error::$TAG is already published; its files are not replaced"
+              exit 1
+            fi
+            if gh release view "$TAG" --json assets --jq '.assets[].name' | grep -qx 'SHA256SUMS.txt.sig'; then
+              echo "::error::$TAG is already signed; delete SHA256SUMS.txt.sig from the draft first if you mean to rebuild it (then sign it again)"
+              exit 1
+            fi
+            gh release upload "$TAG" files/* --clobber
+            gh release edit "$TAG" --notes-file notes.md
+          else
+            gh release create "$TAG" files/* --draft $pre --verify-tag --title "codado ${TAG#v}" --notes-file notes.md
+          fi
+          echo "Draft ready: $(gh release view "$TAG" --json url --jq .url)" >> "$GITHUB_STEP_SUMMARY"

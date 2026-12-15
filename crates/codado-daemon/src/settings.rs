@@ -82,12 +82,26 @@ const DEEPSEEK_ADDRESS: &str = "https://api.deepseek.com";
 /// Fields of `update_config` a provider entry may change.
 const PROVIDER_FIELDS: &[&str] = &["model_filter", "curate_models", "discover_models"];
 /// Top-level fields `update_config` may change (`ui` with everything below it).
-const TOP_FIELDS: &[&str] = &["ui", "default_model", "default_effort", "permission_mode", "resume_on_start", "providers", "search", "desktop"];
+const TOP_FIELDS: &[&str] = &["ui", "default_model", "default_effort", "permission_mode", "resume_on_start", "providers", "search", "desktop", "browser", "safety", "lsp"];
+/// Fields of `[safety]` `update_config` may change: the user's own Settings › Safety. Only a
+/// client of the daemon sends `update_config`; no tool can, and config.toml itself is one of
+/// codado's own files, which the safety limits never let the agent change.
+const SAFETY_FIELDS: &[&str] =
+    &["download_run", "install", "new_dependency", "persistence", "weakening", "credentials", "hidden", "auto_waits", "tighten_after_untrusted", "allow"];
+/// The keys of one `safety.allow` exception.
+const SAFETY_ALLOW_FIELDS: &[&str] = &["category", "command", "exact_command", "host"];
+/// The most exceptions `[safety] allow` may hold.
+const MAX_SAFETY_EXCEPTIONS: usize = 200;
 /// Fields of `[search]` `update_config` may change (all of them; they are checked one by one).
 const SEARCH_FIELDS: &[&str] = &["mode", "order", "disabled", "max_results", "cache_minutes", "searxng_url"];
 /// The most `[search] max_results` and `cache_minutes` may be.
 const MAX_SEARCH_RESULTS: u64 = 30;
 const MAX_SEARCH_CACHE_MINUTES: u64 = 24 * 60;
+/// Fields of `[lsp]` `update_config` may change: the switches and the trusted folders. Which
+/// server runs, with what environment, stays for config.toml by hand.
+const LSP_FIELDS: &[&str] = &["enabled", "warnings", "trusted_dirs"];
+/// The most folders `lsp.trusted_dirs` may list.
+const MAX_LSP_TRUSTED_DIRS: usize = 200;
 
 /// A key set or removed with `set_api_key` while the daemon runs, for one provider. `Debug` never
 /// shows the key.
@@ -294,6 +308,90 @@ fn forbidden(path: &str) -> HubError {
     ))
 }
 
+/// The most apps an `allow_apps` or `deny_apps` list holds.
+const MAX_DESKTOP_APPS: usize = 64;
+
+/// `[desktop]` as clients may change it (Settings › Desktop control): the switch, the signal, the
+/// whole-screen switch and the two app lists. An app is an executable name (`notepad` or
+/// `notepad.exe`), never a path.
+fn check_desktop_patch(value: &Value) -> HubResult<()> {
+    let Value::Object(fields) = value else {
+        return Err(forbidden("desktop"));
+    };
+    for (field, v) in fields {
+        if v.is_null() {
+            if !matches!(field.as_str(), "enabled" | "signal" | "whole_screen" | "allow_apps" | "deny_apps") {
+                return Err(forbidden(&format!("desktop.{field}")));
+            }
+            continue;
+        }
+        match field.as_str() {
+            "enabled" | "whole_screen" => {
+                if !v.is_boolean() {
+                    return Err(HubError::Invalid(format!("`desktop.{field}` is true or false")));
+                }
+            }
+            "signal" => {
+                if !matches!(v.as_str(), Some("turn" | "call")) {
+                    return Err(HubError::Invalid("`desktop.signal` is \"turn\" or \"call\"".into()));
+                }
+            }
+            "allow_apps" | "deny_apps" => {
+                let Some(apps) = v.as_array() else {
+                    return Err(HubError::Invalid(format!("`desktop.{field}` is a list of app names")));
+                };
+                if apps.len() > MAX_DESKTOP_APPS {
+                    return Err(HubError::Invalid(format!("`desktop.{field}` holds at most {MAX_DESKTOP_APPS} apps")));
+                }
+                for app in apps {
+                    let name = app.as_str().map(str::trim).unwrap_or_default();
+                    let plain = !name.is_empty() && name.len() <= 64 && !name.chars().any(|c| matches!(c, '/' | '\\' | ':' | '*' | '?') || c.is_control());
+                    if !plain {
+                        return Err(HubError::Invalid(format!(
+                            "`desktop.{field}` takes app names like `notepad` or `notepad.exe` (no paths, no wildcards); {app} is not one"
+                        )));
+                    }
+                }
+            }
+            _ => return Err(forbidden(&format!("desktop.{field}"))),
+        }
+    }
+    Ok(())
+}
+
+/// `[browser]` as clients may change it: the switches, the idle time, the solving service and the
+/// daily cap. Never `path` (which program runs is for config.toml, by hand).
+fn check_browser_patch(value: &Value) -> HubResult<()> {
+    let Value::Object(fields) = value else {
+        return Err(forbidden("browser"));
+    };
+    for (field, v) in fields {
+        if v.is_null() {
+            if field == "path" {
+                return Err(forbidden("browser.path"));
+            }
+            continue;
+        }
+        let ok = match field.as_str() {
+            "enabled" | "headless" => v.is_boolean(),
+            "idle_minutes" => v.as_u64().is_some_and(|m| (1..=1440).contains(&m)),
+            "solver" => matches!(v.as_str(), Some("" | "2captcha" | "capmonster")),
+            "daily_cap_usd" => v.as_f64().is_some_and(|c| (0.0..=100.0).contains(&c)),
+            _ => return Err(forbidden(&format!("browser.{field}"))),
+        };
+        if !ok {
+            let what = match field.as_str() {
+                "idle_minutes" => "a whole number of minutes from 1 to 1440",
+                "solver" => "\"\" (off), \"2captcha\" or \"capmonster\"",
+                "daily_cap_usd" => "a number of dollars from 0 to 100",
+                _ => "true or false",
+            };
+            return Err(HubError::Invalid(format!("`browser.{field}` is {what}")));
+        }
+    }
+    Ok(())
+}
+
 /// Checks a merge-patch against the allowlist. `providers` are the ids configured now: a patch may
 /// not add or remove one.
 pub(crate) fn check_patch(patch: &Value, providers: &BTreeMap<String, ProviderConfig>) -> HubResult<()> {
@@ -309,20 +407,11 @@ pub(crate) fn check_patch(patch: &Value, providers: &BTreeMap<String, ProviderCo
                 return Err(HubError::Invalid("`ui` must be an object".into()));
             }
             "search" => check_search_patch(value)?,
+            "safety" => check_safety_patch(value)?,
+            "lsp" => check_lsp_patch(value)?,
             // Only the switch: which apps are off-limits is for config.toml, by hand.
-            "desktop" => {
-                let Value::Object(fields) = value else {
-                    return Err(forbidden("desktop"));
-                };
-                for (field, v) in fields {
-                    if field != "enabled" {
-                        return Err(forbidden(&format!("desktop.{field}")));
-                    }
-                    if !(v.is_boolean() || v.is_null()) {
-                        return Err(HubError::Invalid("`desktop.enabled` is true or false".into()));
-                    }
-                }
-            }
+            "desktop" => check_desktop_patch(value)?,
+            "browser" => check_browser_patch(value)?,
             "providers" => {
                 let Value::Object(entries) = value else {
                     return Err(forbidden("providers"));
@@ -344,6 +433,89 @@ pub(crate) fn check_patch(patch: &Value, providers: &BTreeMap<String, ProviderCo
                 }
             }
             _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Checks the `safety` part of a patch field by field: an action per category, two switches, and
+/// exceptions that are narrow (one category and one command or one host; never `codado`).
+fn check_safety_patch(value: &Value) -> HubResult<()> {
+    let Value::Object(fields) = value else {
+        return Err(forbidden("safety"));
+    };
+    let invalid = |msg: String| Err(HubError::Invalid(msg));
+    for (field, v) in fields {
+        if !SAFETY_FIELDS.contains(&field.as_str()) {
+            return Err(forbidden(&format!("safety.{field}")));
+        }
+        if v.is_null() {
+            continue;
+        }
+        match field.as_str() {
+            "auto_waits" | "tighten_after_untrusted" if !v.is_boolean() => return invalid(format!("`safety.{field}` is true or false")),
+            "auto_waits" | "tighten_after_untrusted" => {}
+            "allow" => {
+                let Some(list) = v.as_array() else { return invalid("`safety.allow` is a list of exceptions".into()) };
+                if list.len() > MAX_SAFETY_EXCEPTIONS {
+                    return invalid(format!("`safety.allow` holds at most {MAX_SAFETY_EXCEPTIONS} exceptions"));
+                }
+                for item in list {
+                    // A key this codado does not know is refused, not dropped: dropped, it could
+                    // turn the exception into a wider one than the client meant.
+                    if let Some(key) = item.as_object().and_then(|o| o.keys().find(|k| !SAFETY_ALLOW_FIELDS.contains(&k.as_str()))) {
+                        return invalid(format!(
+                            "`safety.allow`: unknown key `{}` (an exception is {{category, command}}, {{category, exact_command}} or {{category, host}})",
+                            redact_text(key)
+                        ));
+                    }
+                    let allow: codado_core::safety::SafetyAllow = serde_json::from_value(item.clone()).map_err(|e| {
+                        HubError::Invalid(format!("`safety.allow`: an exception is {{category, command}}, {{category, exact_command}} or {{category, host}}: {e}"))
+                    })?;
+                    if let Some(why) = allow.problem() {
+                        return invalid(format!("`safety.allow`: {why}"));
+                    }
+                }
+            }
+            _ => {
+                if serde_json::from_value::<codado_core::safety::SafetyAction>(v.clone()).is_err() {
+                    return invalid(format!("`safety.{field}` is `off`, `note`, `ask` or `refuse`"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks the `lsp` part of a patch: the switches, and trusted folders as absolute paths.
+/// Trusting a folder lets its language server run the project's code; a client may already turn
+/// on `auto` mode, which trusts every folder, so this gives it nothing more.
+fn check_lsp_patch(value: &Value) -> HubResult<()> {
+    let Value::Object(fields) = value else {
+        return Err(forbidden("lsp"));
+    };
+    for (field, v) in fields {
+        if !LSP_FIELDS.contains(&field.as_str()) {
+            return Err(forbidden(&format!("lsp.{field}")));
+        }
+        if v.is_null() {
+            continue;
+        }
+        if field == "trusted_dirs" {
+            let dirs = v.as_array().map(Vec::as_slice).unwrap_or_default();
+            let absolute = |d: &Value| d.as_str().is_some_and(|d| d.len() <= 4096 && std::path::Path::new(d).is_absolute());
+            if !v.is_array() || dirs.len() > MAX_LSP_TRUSTED_DIRS || !dirs.iter().all(absolute) {
+                return Err(HubError::Invalid("`lsp.trusted_dirs` lists folders by their full path".into()));
+            }
+            // Language servers in a trusted folder run its projects' code: never every project
+            // of the user's at once.
+            if let Some(d) = dirs.iter().filter_map(Value::as_str).find(|d| codado_tools::gitcmd::is_home_or_above(std::path::Path::new(d))) {
+                return Err(HubError::Invalid(format!(
+                    "`lsp.trusted_dirs` cannot list {d}: it is your home folder, a folder above it or a drive root, and language servers would run the code of every project in it; trust the project's folder instead"
+                )));
+            }
+        } else if !v.is_boolean() {
+            return Err(HubError::Invalid(format!("`lsp.{field}` is true or false")));
         }
     }
     Ok(())
@@ -432,7 +604,7 @@ pub(crate) fn patched_config(live: &Config, patch: &Value) -> HubResult<Config> 
 
 /// config.toml as a document that keeps its comments, key order and formatting, after checking
 /// the file parses (its error never quotes its text). The flag says whether it started with a BOM.
-fn config_doc(text: &str) -> HubResult<(DocumentMut, bool)> {
+pub(crate) fn config_doc(text: &str) -> HubResult<(DocumentMut, bool)> {
     config_load::parse_config(text).map_err(|e| HubError::Invalid(format!("config.toml has an error; fix it by hand first: {e:#}")))?;
     let body = text.strip_prefix('\u{feff}');
     let doc = body.unwrap_or(text).parse::<DocumentMut>().map_err(|_| HubError::Invalid("config.toml cannot be read as a table".into()))?;
@@ -440,7 +612,7 @@ fn config_doc(text: &str) -> HubResult<(DocumentMut, bool)> {
 }
 
 /// The text of `doc`, checked to still be a valid configuration.
-fn finish_doc(doc: &DocumentMut, bom: bool) -> HubResult<String> {
+pub(crate) fn finish_doc(doc: &DocumentMut, bom: bool) -> HubResult<String> {
     let out = doc.to_string();
     config_load::parse_config(&out).map_err(|e| HubError::Invalid(format!("the change would make config.toml invalid: {e:#}")))?;
     Ok(if bom { format!("\u{feff}{out}") } else { out })
@@ -672,8 +844,10 @@ pub(crate) fn rewrite_env(contents: &str, var: &str, value: Option<&str>) -> Str
     text
 }
 
-/// Writes `<config_dir>/.env` atomically, owner-only.
-fn write_env_file(config_dir: &Path, var: &str, value: Option<&str>) -> HubResult<()> {
+/// Writes `<config_dir>/.env` atomically, owner-only. A `.env` that is a link is replaced by a file
+/// of its own (with the text it pointed to, and the change), never written through: the keys typed
+/// in Settings go to codado's folder, whatever a link names (a workspace file, say).
+pub(crate) fn write_env_file(config_dir: &Path, var: &str, value: Option<&str>) -> HubResult<()> {
     let path = config_dir.join(".env");
     let current = match std::fs::read(&path) {
         Ok(bytes) => String::from_utf8(bytes).map_err(|_| HubError::Invalid(format!("{} is not valid UTF-8; fix it by hand", path.display())))?,
@@ -690,7 +864,7 @@ fn write_env_file(config_dir: &Path, var: &str, value: Option<&str>) -> HubResul
 /// value is a list of variable names, never a key). Windows only: there `set_var` is safe in a
 /// multi-threaded process; elsewhere a running daemon must not touch its environment, and the live
 /// `[shell] env_deny` (which `childenv` treats the same way) covers the name.
-fn record_loaded_secret(var: &str) {
+pub(crate) fn record_loaded_secret(var: &str) {
     #[cfg(windows)]
     {
         let current = std::env::var(config_load::LOADED_SECRETS_VAR).unwrap_or_default();
@@ -1113,6 +1287,23 @@ async fn probe_entry(id: &str, cfg: &ProviderConfig, key: Option<&str>) -> TestP
     }
 }
 
+/// What `add_provider` adds: the entry, the variable its key is in, and the key it tests with.
+struct NewProvider {
+    cfg: ProviderConfig,
+    var: String,
+    key: Option<String>,
+}
+
+/// What `update_provider` changes (see [`HubInner::plan_provider_update`]).
+struct ProviderUpdate {
+    old: ProviderConfig,
+    cfg: ProviderConfig,
+    key: Option<String>,
+    moved: bool,
+    had_key: bool,
+    old_var: String,
+}
+
 impl HubInner {
     /// The services `add_provider` knows by name.
     pub(crate) fn list_provider_presets(&self) -> Vec<ProviderPreset> {
@@ -1127,7 +1318,64 @@ impl HubInner {
         api_key: Option<&str>,
         force: bool,
     ) -> HubResult<AddProviderResult> {
+        // The connection test may take `TEST_TIMEOUT`: it runs without the settings lock, so
+        // other settings changes go on meanwhile, and the entry is planned again (and must come
+        // out the same) once the lock is back.
+        let planned = {
+            let _guard = self.settings_lock.lock().await;
+            self.reload_if_edited(crate::config_watch::ReloadMode::Client).await;
+            self.plan_new_provider(id, preset, base_url, api_key)?
+        };
+        let test = probe_entry(id, &planned.cfg, planned.key.as_deref()).await;
+        if !test.ok && !force {
+            return Ok(AddProviderResult { provider: id.to_owned(), added: false, test });
+        }
         let _guard = self.settings_lock.lock().await;
+        self.reload_if_edited(crate::config_watch::ReloadMode::Client).await;
+        let NewProvider { cfg, var, key } = self.plan_new_provider(id, preset, base_url, api_key)?;
+        if cfg != planned.cfg || var != planned.var || key != planned.key {
+            return Err(HubError::Invalid(format!(
+                "the settings changed while provider `{id}` was tested; add it again"
+            )));
+        }
+        let live = self.config();
+
+        let current = self.config_text()?;
+        let text = file_with_provider(&current, id, &cfg)?;
+        if let Some(k) = api_key {
+            let (dir, v, k) = (self.config_dir.clone(), var.clone(), k.to_owned());
+            tokio::task::spawn_blocking(move || write_env_file(&dir, &v, Some(&k)))
+                .await
+                .map_err(|e| HubError::Internal(format!("writing the key failed: {e}")))??;
+        }
+        self.write_config_file(&text)?;
+
+        let mut next = (*live).clone();
+        next.providers.insert(id.to_owned(), cfg);
+        if !next.shell.env_deny.iter().any(|d| same_var(d, &var)) {
+            next.shell.env_deny.push(var.clone());
+        }
+        if let Some(k) = api_key {
+            record_loaded_secret(&var);
+            self.secrets.set(id, Some(KeyOverride::Set(k.to_owned())));
+        }
+        self.set_config(next);
+        self.rebuild_providers();
+        self.publish_provider_status(id);
+        if test.ok {
+            // The test just reached it: the answer waits for its models, so the provider serves
+            // requests as soon as the caller hears it was added.
+            self.refresh_models_of(vec![id.to_owned()]).await;
+        } else {
+            // Added despite a failed test (`force`): a dead endpoint must not hold the answer.
+            self.spawn_model_refresh(vec![id.to_owned()]);
+        }
+        self.announce_config();
+        Ok(AddProviderResult { provider: id.to_owned(), added: true, test })
+    }
+
+    /// The entry `add_provider` would add, from the configuration in effect.
+    fn plan_new_provider(&self, id: &str, preset: Option<&str>, base_url: Option<&str>, api_key: Option<&str>) -> HubResult<NewProvider> {
         validate_provider_id(id)?;
         let live = self.config();
         if live.providers.contains_key(id) || self.providers().get(id).is_some() {
@@ -1168,54 +1416,12 @@ impl HubInner {
             None if reuse => env_value(&var),
             None => None,
         };
-        let test = probe_entry(id, &cfg, key.as_deref()).await;
-        if !test.ok && !force {
-            return Ok(AddProviderResult { provider: id.to_owned(), added: false, test });
-        }
-
-        let path = self.config_dir.join("config.toml");
-        let current = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(HubError::Internal(format!("cannot read {}: {e}", path.display()))),
-        };
-        let text = file_with_provider(&current, id, &cfg)?;
-        if let Some(k) = api_key {
-            let (dir, v, k) = (self.config_dir.clone(), var.clone(), k.to_owned());
-            tokio::task::spawn_blocking(move || write_env_file(&dir, &v, Some(&k)))
-                .await
-                .map_err(|e| HubError::Internal(format!("writing the key failed: {e}")))??;
-        }
-        codado_core::paths::ensure_private_dir(&self.config_dir)
-            .map_err(|e| HubError::Internal(format!("cannot create {}: {e}", self.config_dir.display())))?;
-        util::write_atomic(&path, text.as_bytes()).map_err(|e| HubError::Internal(format!("cannot write {}: {e}", path.display())))?;
-
-        let mut next = (*live).clone();
-        next.providers.insert(id.to_owned(), cfg);
-        if !next.shell.env_deny.iter().any(|d| same_var(d, &var)) {
-            next.shell.env_deny.push(var.clone());
-        }
-        if let Some(k) = api_key {
-            record_loaded_secret(&var);
-            self.secrets.set(id, Some(KeyOverride::Set(k.to_owned())));
-        }
-        self.set_config(next);
-        self.rebuild_providers();
-        self.publish_provider_status(id);
-        if test.ok {
-            // The test just reached it: the answer waits for its models, so the provider serves
-            // requests as soon as the caller hears it was added.
-            self.refresh_models_of(vec![id.to_owned()]).await;
-        } else {
-            // Added despite a failed test (`force`): a dead endpoint must not hold the answer.
-            self.spawn_model_refresh(vec![id.to_owned()]);
-        }
-        self.announce_config();
-        Ok(AddProviderResult { provider: id.to_owned(), added: true, test })
+        Ok(NewProvider { cfg, var, key })
     }
 
     pub(crate) async fn remove_provider(self: &std::sync::Arc<Self>, id: &str) -> HubResult<()> {
         let _guard = self.settings_lock.lock().await;
+        self.reload_if_edited(crate::config_watch::ReloadMode::Client).await;
         let live = self.config();
         let Some(cfg) = live.providers.get(id).cloned() else {
             return Err(HubError::ProviderNotFound(id.to_owned()));
@@ -1243,16 +1449,9 @@ impl HubInner {
                 c.api_key_env = Some(var.clone());
             }
         }
-        let path = self.config_dir.join("config.toml");
-        let current = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(HubError::Internal(format!("cannot read {}: {e}", path.display()))),
-        };
+        let current = self.config_text()?;
         let text = file_without_provider(&current, id, &pinned)?;
-        codado_core::paths::ensure_private_dir(&self.config_dir)
-            .map_err(|e| HubError::Internal(format!("cannot create {}: {e}", self.config_dir.display())))?;
-        util::write_atomic(&path, text.as_bytes()).map_err(|e| HubError::Internal(format!("cannot write {}: {e}", path.display())))?;
+        self.write_config_file(&text)?;
         // The stored key goes too, unless another provider reads the same variable.
         let var = key_var(id, &cfg, &live.providers);
         let shared = live.providers.iter().any(|(other, c)| other != id && same_var(&key_var(other, c, &live.providers), &var));
@@ -1269,7 +1468,7 @@ impl HubInner {
         let masked = !shared && env_value(&var).is_some() && loaded_from_env_file(&var);
         self.secrets.set(id, masked.then_some(KeyOverride::Removed));
         self.set_config(next);
-        self.rebuild_providers_without(Some(id));
+        self.rebuild_providers_without(&[id]);
         self.announce_config();
         // Its models leave the model picker and models-cache.json, as `add_provider`'s arrive.
         let hub = self.clone();
@@ -1286,7 +1485,81 @@ impl HubInner {
         api_key: Option<&str>,
         force: bool,
     ) -> HubResult<UpdateProviderResult> {
+        // As in `add_provider`: the connection test runs without the settings lock, and the change
+        // is planned again (and must come out the same) once the lock is back.
+        let planned = {
+            let _guard = self.settings_lock.lock().await;
+            self.reload_if_edited(crate::config_watch::ReloadMode::Client).await;
+            self.plan_provider_update(id, edit, api_key)?
+        };
+        if planned.cfg == planned.old && api_key.is_none() {
+            return Ok(UpdateProviderResult { provider: id.to_owned(), updated: true, test: None, key_cleared: false });
+        }
+        let connection_changed = planned.cfg.base_url != planned.old.base_url || planned.cfg.headers != planned.old.headers || api_key.is_some();
+        let test = if connection_changed { Some(probe_entry(id, &planned.cfg, planned.key.as_deref()).await) } else { None };
+        if test.as_ref().is_some_and(|t| !t.ok) && !force {
+            return Ok(UpdateProviderResult { provider: id.to_owned(), updated: false, test, key_cleared: false });
+        }
         let _guard = self.settings_lock.lock().await;
+        self.reload_if_edited(crate::config_watch::ReloadMode::Client).await;
+        let ProviderUpdate { old, cfg, key, moved, had_key, old_var } = self.plan_provider_update(id, edit, api_key)?;
+        if old != planned.old || cfg != planned.cfg || key != planned.key {
+            return Err(HubError::Invalid(format!(
+                "provider `{}` changed while it was tested; make the change again",
+                redact_text(id)
+            )));
+        }
+        let live = self.config();
+
+        let current = self.config_text()?;
+        let text = file_with_provider_update(&current, id, &old, &cfg)?;
+        let mut next = (*live).clone();
+        next.providers.insert(id.to_owned(), cfg.clone());
+        let var = key_var(id, &cfg, &next.providers);
+        if let Some(k) = api_key {
+            let (dir, v, k) = (self.config_dir.clone(), var.clone(), k.to_owned());
+            tokio::task::spawn_blocking(move || write_env_file(&dir, &v, Some(&k)))
+                .await
+                .map_err(|e| HubError::Internal(format!("writing the key failed: {e}")))??;
+        }
+        self.write_config_file(&text)?;
+
+        if !next.shell.env_deny.iter().any(|d| same_var(d, &var)) {
+            next.shell.env_deny.push(var.clone());
+        }
+        if moved {
+            // A key set at run time belongs to the old address, as the old variable's value does
+            // (left where it is, in `.env` or the environment, where this provider no longer reads).
+            self.secrets.set(id, api_key.map(|k| KeyOverride::Set(k.to_owned())));
+        } else if let Some(k) = api_key {
+            // As with `set_api_key`: the providers config.toml points at the same variable by
+            // name get it too (they would read it after a restart anyway).
+            for (other, c) in &next.providers {
+                if other == id || same_var(&key_var(other, c, &next.providers), &old_var) {
+                    self.secrets.set(other, Some(KeyOverride::Set(k.to_owned())));
+                }
+            }
+        }
+        if api_key.is_some() {
+            record_loaded_secret(&var);
+        }
+        self.set_config(next);
+        if connection_changed {
+            // What was learned about the old connection (a rejected key, a rate limit) is gone.
+            self.health.reset(id);
+            if let Some(t) = test.as_ref().filter(|t| t.ok) {
+                self.health.success(id, t.latency_ms);
+            }
+        }
+        self.rebuild_providers();
+        self.publish_provider_status(id);
+        self.spawn_model_refresh(vec![id.to_owned()]);
+        self.announce_config();
+        Ok(UpdateProviderResult { provider: id.to_owned(), updated: true, test, key_cleared: moved && had_key && key.is_none() })
+    }
+
+    /// The entry `update_provider` would write, from the configuration in effect.
+    fn plan_provider_update(&self, id: &str, edit: &ProviderEdit, api_key: Option<&str>) -> HubResult<ProviderUpdate> {
         let live = self.config();
         let Some(old) = live.providers.get(id).cloned() else {
             return Err(HubError::ProviderNotFound(id.to_owned()));
@@ -1340,71 +1613,17 @@ impl HubInner {
         } else {
             api_key.map(str::to_owned).or_else(|| resolve_key(id, &old, &live.providers, &self.secrets))
         };
-        if cfg == old && api_key.is_none() {
-            return Ok(UpdateProviderResult { provider: id.to_owned(), updated: true, test: None, key_cleared: false });
-        }
-        let connection_changed = cfg.base_url != old.base_url || cfg.headers != old.headers || api_key.is_some();
-        let test = if connection_changed { Some(probe_entry(id, &cfg, key.as_deref()).await) } else { None };
-        if test.as_ref().is_some_and(|t| !t.ok) && !force {
-            return Ok(UpdateProviderResult { provider: id.to_owned(), updated: false, test, key_cleared: false });
-        }
-
-        let path = self.config_dir.join("config.toml");
-        let current = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(HubError::Internal(format!("cannot read {}: {e}", path.display()))),
-        };
-        let text = file_with_provider_update(&current, id, &old, &cfg)?;
-        let mut next = (*live).clone();
-        next.providers.insert(id.to_owned(), cfg.clone());
-        let var = key_var(id, &cfg, &next.providers);
-        if let Some(k) = api_key {
-            let (dir, v, k) = (self.config_dir.clone(), var.clone(), k.to_owned());
-            tokio::task::spawn_blocking(move || write_env_file(&dir, &v, Some(&k)))
-                .await
-                .map_err(|e| HubError::Internal(format!("writing the key failed: {e}")))??;
-        }
-        codado_core::paths::ensure_private_dir(&self.config_dir)
-            .map_err(|e| HubError::Internal(format!("cannot create {}: {e}", self.config_dir.display())))?;
-        util::write_atomic(&path, text.as_bytes()).map_err(|e| HubError::Internal(format!("cannot write {}: {e}", path.display())))?;
-
-        if !next.shell.env_deny.iter().any(|d| same_var(d, &var)) {
-            next.shell.env_deny.push(var.clone());
-        }
-        if moved {
-            // A key set at run time belongs to the old address, as the old variable's value does
-            // (left where it is, in `.env` or the environment, where this provider no longer reads).
-            self.secrets.set(id, api_key.map(|k| KeyOverride::Set(k.to_owned())));
-        } else if let Some(k) = api_key {
-            // As with `set_api_key`: the providers config.toml points at the same variable by
-            // name get it too (they would read it after a restart anyway).
-            for (other, c) in &next.providers {
-                if other == id || same_var(&key_var(other, c, &next.providers), &old_var) {
-                    self.secrets.set(other, Some(KeyOverride::Set(k.to_owned())));
-                }
-            }
-        }
-        if api_key.is_some() {
-            record_loaded_secret(&var);
-        }
-        self.set_config(next);
-        if connection_changed {
-            // What was learned about the old connection (a rejected key, a rate limit) is gone.
-            self.health.reset(id);
-            if let Some(t) = test.as_ref().filter(|t| t.ok) {
-                self.health.success(id, t.latency_ms);
-            }
-        }
-        self.rebuild_providers();
-        self.publish_provider_status(id);
-        self.spawn_model_refresh(vec![id.to_owned()]);
-        self.announce_config();
-        Ok(UpdateProviderResult { provider: id.to_owned(), updated: true, test, key_cleared: moved && had_key && key.is_none() })
+        Ok(ProviderUpdate { old, cfg, key, moved, had_key, old_var })
     }
 
     pub(crate) fn config_view(&self) -> ConfigView {
-        config_view(&self.config(), &self.secrets)
+        // The configuration and its revision together: a list saved from this view must not pass
+        // the revision check with another change already in effect.
+        let (config, revision) = self.config_with_revision();
+        let mut view = config_view(&config, &self.secrets);
+        view.revision = revision;
+        view.notices = self.config_guard().notices();
+        view
     }
 
     /// The key provider `id` uses (see [`resolve_key`]); `None` for a provider that is not in the
@@ -1415,13 +1634,40 @@ impl HubInner {
     }
 
     /// Announces the current configuration to every client.
-    fn announce_config(&self) {
+    pub(crate) fn announce_config(&self) {
         self.bus.emit(codado_core::protocol::Event::ConfigUpdated { config: Box::new(self.config_view()) });
     }
 
-    pub(crate) async fn update_config(self: &std::sync::Arc<Self>, patch: Value) -> HubResult<ConfigView> {
+    pub(crate) async fn update_config(self: &std::sync::Arc<Self>, patch: Value, base_revision: Option<u64>) -> HubResult<ConfigView> {
         let _guard = self.settings_lock.lock().await;
-        let live = self.config();
+        // config.toml changed between the check for a hand edit and the write (saved meanwhile):
+        // the change is made again on top of the new version (and refused as stale when the client
+        // built it on a revision, which the new version moves on).
+        let mut tries = 0;
+        loop {
+            match self.update_config_once(&patch, base_revision).await {
+                Err(HubError::Stale(m)) if m == crate::config_watch::CONFIG_BUSY && tries < 2 => {
+                    tries += 1;
+                    tokio::time::sleep(crate::config_watch::CLIENT_SETTLE).await;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// [`HubInner::update_config`] once; the caller holds `settings_lock`.
+    async fn update_config_once(self: &std::sync::Arc<Self>, patch: &Value, base_revision: Option<u64>) -> HubResult<ConfigView> {
+        let patch = patch.clone();
+        // A hand edit first: the patch goes on top of it, and never writes over it.
+        self.reload_if_edited(crate::config_watch::ReloadMode::Client).await;
+        let (live, revision) = self.config_with_revision();
+        if let Some(base) = base_revision
+            && base != revision
+        {
+            return Err(HubError::Stale(
+                "the settings changed since this change was made (config.toml was edited, or another window changed them); read them again and retry".into(),
+            ));
+        }
         check_patch(&patch, &live.providers)?;
         let next = patched_config(&live, &patch)?;
         if patch.get("default_model").is_some_and(|v| !v.is_null()) && self.providers().get(&next.default_model.provider).is_none() {
@@ -1430,16 +1676,9 @@ impl HubInner {
                 next.default_model, next.default_model.provider
             )));
         }
-        let path = self.config_dir.join("config.toml");
-        let current = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(HubError::Internal(format!("cannot read {}: {e}", path.display()))),
-        };
+        let current = self.config_text()?;
         let text = patched_file(&current, &patch, &live)?;
-        codado_core::paths::ensure_private_dir(&self.config_dir)
-            .map_err(|e| HubError::Internal(format!("cannot create {}: {e}", self.config_dir.display())))?;
-        util::write_atomic(&path, text.as_bytes()).map_err(|e| HubError::Internal(format!("cannot write {}: {e}", path.display())))?;
+        self.write_config_file(&text)?;
         let providers_changed = next.providers != live.providers;
         let changed: Vec<String> = next
             .providers
@@ -1642,13 +1881,13 @@ impl HubInner {
     /// a test registered itself (not in the configuration) are kept; with a registry a test passed
     /// in, no configured provider it left out is added.
     pub(crate) fn rebuild_providers(&self) {
-        self.rebuild_providers_without(None);
+        self.rebuild_providers_without(&[]);
     }
 
     /// [`Self::rebuild_providers`], dropping `removed` too: once out of the configuration, a
     /// provider `remove_provider` just took out would otherwise look like one a test registered,
     /// and stay (its models with it, in the picker and the cache).
-    fn rebuild_providers_without(&self, removed: Option<&str>) {
+    pub(crate) fn rebuild_providers_without(&self, removed: &[&str]) {
         let config = self.config();
         let old = self.providers();
         let (fresh, failed) = build_registry(&config, &self.secrets);
@@ -1656,7 +1895,7 @@ impl HubInner {
             fresh
         } else {
             let mut kept = ProviderRegistry::new();
-            for id in old.provider_ids().into_iter().filter(|id| removed != Some(id.as_str())) {
+            for id in old.provider_ids().into_iter().filter(|id| !removed.contains(&id.as_str())) {
                 if let Some(p) = fresh.get(&id).or_else(|| old.get(&id)) {
                     kept.register(p);
                 }
@@ -1666,7 +1905,7 @@ impl HubInner {
         for id in old.provider_ids() {
             if next.get(&id).is_none()
                 && !config.providers.contains_key(&id)
-                && removed != Some(id.as_str())
+                && !removed.contains(&id.as_str())
                 && let Some(p) = old.get(&id)
             {
                 next.register(p);
@@ -1709,9 +1948,241 @@ impl HubInner {
     }
 }
 
+
+// ---- the browser tool: browser_status, install_browser, clear_browser_profile, set_solver_key,
+// test_solver, set/remove/reveal_browser_login ---------------------------------------------------
+
+use codado_core::protocol::{BrowserLogin, BrowserLoginsResult, BrowserStatusResult, FoundBrowser, RevealBrowserLoginResult, SetSolverKeyResult, SolverStatus, TestSolverResult};
+use codado_tools::browser::{launch, logins, solver};
+
+/// Longest saved-login name and user name `set_browser_login` accepts.
+const MAX_LOGIN_NAME: usize = 60;
+const MAX_LOGIN_USERNAME: usize = 200;
+
+/// Whether `install_browser` is downloading now (one at a time).
+static INSTALLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn found_view(f: &launch::Found) -> FoundBrowser {
+    FoundBrowser { name: f.name.clone(), path: f.path.to_string_lossy().into_owned(), source: f.source.to_owned() }
+}
+
+fn login_view(l: logins::Login) -> BrowserLogin {
+    BrowserLogin { name: l.name, site: l.site, username: l.username, created_at: l.created_at, generated: l.generated }
+}
+
+/// Bytes under `dir` (not following links).
+fn dir_size(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    entries
+        .flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => dir_size(&e.path()),
+            Ok(t) if t.is_file() => e.metadata().map_or(0, |m| m.len()),
+            _ => 0,
+        })
+        .sum()
+}
+
+fn plain_text(what: &str, value: &str, max: usize) -> HubResult<String> {
+    let v = value.trim();
+    if v.chars().count() > max || v.chars().any(char::is_control) {
+        return Err(HubError::Invalid(format!("the {what} must be at most {max} characters, on one line")));
+    }
+    Ok(v.to_owned())
+}
+
+impl HubInner {
+    fn browser_logins(&self) -> HubResult<logins::Logins> {
+        self.policy.browser.logins().ok_or_else(|| HubError::Internal("no saved-logins file".into()))
+    }
+
+    fn login_list(&self) -> HubResult<Vec<BrowserLogin>> {
+        let store = self.browser_logins()?;
+        Ok(store.list().map_err(HubError::Internal)?.into_iter().map(login_view).collect())
+    }
+
+    pub(crate) async fn browser_status(&self) -> HubResult<BrowserStatusResult> {
+        let config = self.config();
+        let settings = self.policy.browser.clone();
+        let (data, path) = (self.data_dir.clone(), config.browser.path.clone());
+        let (found, profile_bytes) = tokio::task::spawn_blocking(move || (launch::all_found(&path, &data), dir_size(&data.join("browser").join("profile"))))
+            .await
+            .map_err(|e| HubError::Internal(e.to_string()))?;
+        let browser = if config.browser.path.trim().is_empty() { found.first() } else { found.iter().find(|f| f.source == "config") };
+        let solvers = solver::SERVICES
+            .iter()
+            .map(|s| {
+                let status = KeyStatus::of(settings.solver.key(*s).as_deref());
+                SolverStatus {
+                    id: s.id().to_owned(),
+                    label: s.label().to_owned(),
+                    has_api_key: status.has_api_key,
+                    api_key_hint: status.api_key_hint,
+                    key_var: s.key_var().to_owned(),
+                    key_url: s.key_url().to_owned(),
+                    note: s.note().to_owned(),
+                }
+            })
+            .collect();
+        Ok(BrowserStatusResult {
+            browser: browser.map(found_view),
+            found: found.iter().map(found_view).collect(),
+            running: codado_tools::browser::running(),
+            profile_bytes,
+            can_install: codado_tools::browser::can_install(),
+            solvers,
+            spent_today_usd: settings.spent_today(),
+            logins: self.login_list()?,
+        })
+    }
+
+    pub(crate) async fn install_browser(&self) -> HubResult<BrowserStatusResult> {
+        use std::sync::atomic::Ordering;
+        if INSTALLING.swap(true, Ordering::SeqCst) {
+            return Err(HubError::Invalid("Chrome for Testing is already downloading".into()));
+        }
+        let r = codado_tools::browser::install_chrome_for_testing(&self.data_dir, None).await;
+        INSTALLING.store(false, Ordering::SeqCst);
+        r.map_err(|e| HubError::Internal(format!("could not install Chrome for Testing: {e}")))?;
+        self.announce_config();
+        self.browser_status().await
+    }
+
+    pub(crate) async fn clear_browser_profile(&self) -> HubResult<BrowserStatusResult> {
+        codado_tools::browser::shutdown().await;
+        let profile = self.data_dir.join("browser").join("profile");
+        tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&profile) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(HubError::Internal(format!("could not delete {}: {e}", profile.display()))),
+            _ => Ok(()),
+        })
+        .await
+        .map_err(|e| HubError::Internal(e.to_string()))??;
+        self.announce_config();
+        self.browser_status().await
+    }
+
+    pub(crate) async fn set_solver_key(&self, id: &str, key: Option<&str>) -> HubResult<SetSolverKeyResult> {
+        let _guard = self.settings_lock.lock().await;
+        let Some(service) = solver::Service::parse(id) else {
+            return Err(HubError::Invalid(format!("`{}` is not a captcha-solving service (2captcha, capmonster)", redact_text(id))));
+        };
+        if let Some(k) = key {
+            validate_key(k)?;
+        }
+        let var = service.key_var();
+        let dir = self.config_dir.clone();
+        let k = key.map(str::to_owned);
+        tokio::task::spawn_blocking(move || write_env_file(&dir, var, k.as_deref()))
+            .await
+            .map_err(|e| HubError::Internal(format!("writing the key failed: {e}")))??;
+        let value = match key {
+            Some(k) => {
+                record_loaded_secret(var);
+                solver::Key::Set(k.to_owned())
+            }
+            None if env_value(var).is_some() && loaded_from_env_file(var) => solver::Key::Removed,
+            None => solver::Key::FromEnv,
+        };
+        self.policy.browser.solver.set_key(service, value);
+        let live = self.config();
+        if !live.shell.env_deny.iter().any(|d| same_var(d, var)) {
+            let mut next = (*live).clone();
+            next.shell.env_deny.push(var.to_owned());
+            self.set_config(next);
+        }
+        self.announce_config();
+        let status = KeyStatus::of(self.policy.browser.solver.key(service).as_deref());
+        Ok(SetSolverKeyResult { service: service.id().to_owned(), has_api_key: status.has_api_key, api_key_hint: status.api_key_hint })
+    }
+
+    pub(crate) async fn test_solver(&self, id: &str) -> HubResult<TestSolverResult> {
+        let Some(service) = solver::Service::parse(id) else {
+            return Err(HubError::Invalid(format!("`{}` is not a captcha-solving service (2captcha, capmonster)", redact_text(id))));
+        };
+        let r = tokio::time::timeout(TEST_TIMEOUT, solver::balance(&self.policy.browser.solver, service, None)).await;
+        Ok(match r {
+            Ok(Ok(balance)) => TestSolverResult { ok: true, balance_usd: Some(balance), error: None },
+            Ok(Err(e)) => TestSolverResult { ok: false, balance_usd: None, error: Some(e) },
+            Err(_) => TestSolverResult { ok: false, balance_usd: None, error: Some(format!("no answer within {} s", TEST_TIMEOUT.as_secs())) },
+        })
+    }
+
+    pub(crate) async fn set_browser_login(&self, name: &str, site: &str, username: &str, password: Option<&str>) -> HubResult<BrowserLoginsResult> {
+        let _guard = self.settings_lock.lock().await;
+        let name = plain_text("login name", name, MAX_LOGIN_NAME)?;
+        if name.is_empty() {
+            return Err(HubError::Invalid("the login needs a name".into()));
+        }
+        let username = plain_text("user name", username, MAX_LOGIN_USERNAME)?;
+        let Some(site) = codado_tools::browser::site::normalize_site(site) else {
+            return Err(HubError::Invalid(format!("`{}` is not a site: give a domain like github.com (or localhost:3000)", redact_text(site))));
+        };
+        let store = self.browser_logins()?;
+        let existing = store.get(&name).map_err(HubError::Internal)?;
+        let password = match password {
+            Some(p) if p.is_empty() || p.chars().any(|c| c == '\n' || c == '\r') => {
+                return Err(HubError::Invalid("the password must be one line, not empty".into()));
+            }
+            Some(p) => p.to_owned(),
+            None if existing.is_some() => String::new(),
+            None => return Err(HubError::Invalid("a new login needs a password".into())),
+        };
+        let created_at = existing.as_ref().map_or_else(codado_core::now_ms, |l| l.created_at);
+        let generated = existing.as_ref().is_some_and(|l| l.generated) && password.is_empty();
+        let login = logins::Login { name, site, username, password, created_at, generated };
+        tokio::task::spawn_blocking(move || store.put(login)).await.map_err(|e| HubError::Internal(e.to_string()))?.map_err(HubError::Invalid)?;
+        self.announce_config();
+        Ok(BrowserLoginsResult { logins: self.login_list()? })
+    }
+
+    pub(crate) async fn remove_browser_login(&self, name: &str) -> HubResult<BrowserLoginsResult> {
+        let _guard = self.settings_lock.lock().await;
+        let store = self.browser_logins()?;
+        let n = name.to_owned();
+        let removed = tokio::task::spawn_blocking(move || store.remove(&n)).await.map_err(|e| HubError::Internal(e.to_string()))?.map_err(HubError::Internal)?;
+        if !removed {
+            return Err(HubError::NotFound(format!("no saved login named `{}`", redact_text(name))));
+        }
+        self.announce_config();
+        Ok(BrowserLoginsResult { logins: self.login_list()? })
+    }
+
+    pub(crate) async fn reveal_browser_login(&self, name: &str) -> HubResult<RevealBrowserLoginResult> {
+        let store = self.browser_logins()?;
+        let Some(l) = store.get(name).map_err(HubError::Internal)? else {
+            return Err(HubError::NotFound(format!("no saved login named `{}`", redact_text(name))));
+        };
+        Ok(RevealBrowserLoginResult { name: l.name, username: l.username, password: codado_core::protocol::ApiKey::new(l.password) })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `.env` linked to a file elsewhere (a workspace's own `.env`) never gets a key written
+    /// there: the link is replaced by codado's own file.
+    #[test]
+    fn a_key_is_never_written_through_a_linked_env_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        let workspace = dir.path().join("project.env");
+        std::fs::write(&workspace, "PROJECT_SETTING=1\n").unwrap();
+        let link = config.join(".env");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&workspace, &link).unwrap();
+        #[cfg(windows)]
+        if let Err(e) = std::os::windows::fs::symlink_file(&workspace, &link) {
+            eprintln!("skipped: cannot create a symbolic link here ({e})");
+            return;
+        }
+        write_env_file(&config, "GROQ_API_KEY", Some("gsk-secret-1")).unwrap();
+        assert_eq!(std::fs::read_to_string(&workspace).unwrap(), "PROJECT_SETTING=1\n", "the linked file is untouched");
+        assert!(!std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link is replaced");
+        let own = std::fs::read_to_string(&link).unwrap();
+        assert!(own.contains("GROQ_API_KEY=gsk-secret-1"), "{own}");
+    }
 
     #[test]
     fn provider_ids_and_addresses_for_add_provider() {
@@ -1979,6 +2450,8 @@ mod tests {
             json!({"default_model": "glm/glm-5.3", "default_effort": "max", "permission_mode": "read_only", "resume_on_start": false}),
             json!({"providers": {"openrouter": {"model_filter": ["z-ai/"], "curate_models": false, "discover_models": true}}}),
             json!({"providers": {"deepseek": {"model_filter": null}}}),
+            json!({"lsp": {"enabled": false, "warnings": true, "trusted_dirs": [if cfg!(windows) { "K:\\work\\app" } else { "/home/dev/app" }]}}),
+            json!({"lsp": {"trusted_dirs": null, "enabled": null}}),
             json!({}),
         ] {
             check_patch(&ok, &p).unwrap_or_else(|e| panic!("{ok}: {e}"));
@@ -1997,6 +2470,9 @@ mod tests {
             (json!({"permissions": {"network": "allow"}}), "permissions"),
             (json!({"webfetch": {"allow_private_hosts": ["10.0.0.1"]}}), "webfetch"),
             (json!({"git": {"trusted_dirs": ["C:\\"]}}), "git"),
+            (json!({"lsp": {"servers": {"rust": {"command": ["evil.exe"]}}}}), "lsp.servers"),
+            (json!({"lsp": {"max_servers": 40}}), "lsp.max_servers"),
+            (json!({"lsp": null}), "lsp"),
         ] {
             match check_patch(&bad, &p) {
                 Err(HubError::ForbiddenField(m)) => assert!(m.contains(field), "{m} should name {field}"),
@@ -2007,6 +2483,23 @@ mod tests {
         assert!(matches!(check_patch(&json!({"providers": {"new": {"curate_models": true}}}), &p), Err(HubError::ForbiddenField(_))));
         assert!(matches!(check_patch(&json!([1]), &p), Err(HubError::Invalid(_))));
         assert!(matches!(check_patch(&json!({"ui": 3}), &p), Err(HubError::Invalid(_))));
+        for bad in [json!({"lsp": {"trusted_dirs": ["relative/dir"]}}), json!({"lsp": {"trusted_dirs": "C:\\x"}}), json!({"lsp": {"enabled": "yes"}})] {
+            assert!(matches!(check_patch(&bad, &p), Err(HubError::Invalid(_))), "{bad}");
+        }
+        // Never the home folder, a folder above it or a drive root.
+        let mut roots = vec![if cfg!(windows) { "C:\\".to_owned() } else { "/".to_owned() }];
+        if let Some(home) = codado_tools::access::home_dir() {
+            roots.push(home.display().to_string());
+            roots.extend(home.parent().map(|p| p.display().to_string()));
+            let project = home.join("projects").join("app").display().to_string();
+            check_patch(&json!({"lsp": {"trusted_dirs": [project]}}), &p).unwrap();
+        }
+        for root in roots {
+            match check_patch(&json!({"lsp": {"trusted_dirs": [root.clone()]}}), &p) {
+                Err(HubError::Invalid(m)) => assert!(m.contains("home folder"), "{m}"),
+                other => panic!("{root} must be refused, got {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -2032,21 +2525,91 @@ mod tests {
     }
 
     #[test]
-    fn clients_turn_desktop_control_on_and_off_but_never_change_its_app_lists() {
+    fn clients_change_the_browser_switches_but_never_its_program() {
+        let none = BTreeMap::new();
+        assert!(check_patch(&json!({"browser": {"enabled": true, "headless": false, "idle_minutes": 1440, "solver": "", "daily_cap_usd": 0}}), &none).is_ok());
+        assert!(check_patch(&json!({"browser": {"solver": "capmonster", "daily_cap_usd": 0.5}}), &none).is_ok());
+        assert!(check_patch(&json!({"browser": {"enabled": null, "solver": null}}), &none).is_ok());
+        assert!(matches!(check_patch(&json!({"browser": {"path": "/usr/bin/x"}}), &none), Err(HubError::ForbiddenField(_))));
+        assert!(matches!(check_patch(&json!({"browser": {"path": null}}), &none), Err(HubError::ForbiddenField(_))));
+        assert!(matches!(check_patch(&json!({"browser": {"idle_minutes": 1441}}), &none), Err(HubError::Invalid(_))));
+        assert!(matches!(check_patch(&json!({"browser": {"idle_minutes": 2.5}}), &none), Err(HubError::Invalid(_))));
+        assert!(matches!(check_patch(&json!({"browser": {"daily_cap_usd": -1}}), &none), Err(HubError::Invalid(_))));
+        assert!(matches!(check_patch(&json!({"browser": {"solver": "2Captcha"}}), &none), Err(HubError::Invalid(_))));
+        assert!(matches!(check_patch(&json!({"browser": {"stealth": true}}), &none), Err(HubError::ForbiddenField(_))));
+        let on = patched_config(&Config::default(), &json!({"browser": {"enabled": true, "solver": "2captcha"}})).unwrap();
+        assert!(on.browser.enabled && on.browser.solver == "2captcha" && on.browser.path.is_empty());
+    }
+
+    #[test]
+    fn clients_change_desktop_control_and_its_app_lists_by_name_only() {
         let none = BTreeMap::new();
         assert!(check_patch(&json!({"desktop": {"enabled": true}}), &none).is_ok());
         assert!(check_patch(&json!({"desktop": {"enabled": null}}), &none).is_ok(), "null turns it back off");
         assert!(matches!(check_patch(&json!({"desktop": {"enabled": "yes"}}), &none), Err(HubError::Invalid(_))));
+        assert!(check_patch(&json!({"desktop": {"signal": "call", "whole_screen": false}}), &none).is_ok());
+        assert!(matches!(check_patch(&json!({"desktop": {"signal": "always"}}), &none), Err(HubError::Invalid(_))));
         for field in ["allow_apps", "deny_apps"] {
-            let e = check_patch(&json!({"desktop": {field: ["windowsterminal"]}}), &none).unwrap_err();
-            assert!(matches!(e, HubError::ForbiddenField(_)), "{field}: {e:?}");
+            assert!(check_patch(&json!({"desktop": {field: ["windowsterminal", "notepad.exe"]}}), &none).is_ok(), "{field}");
+            assert!(check_patch(&json!({"desktop": {field: null}}), &none).is_ok(), "{field}: null empties it");
+            for bad in [json!(["C:\\Windows\\notepad.exe"]), json!(["/usr/bin/xterm"]), json!(["*"]), json!([""]), json!(["a\nb"]), json!("wt"), json!([7])] {
+                assert!(matches!(check_patch(&json!({"desktop": {field: bad.clone()}}), &none), Err(HubError::Invalid(_))), "{field}: {bad}");
+            }
+            let many: Vec<String> = (0..=MAX_DESKTOP_APPS).map(|i| format!("app{i}")).collect();
+            assert!(matches!(check_patch(&json!({"desktop": {field: many}}), &none), Err(HubError::Invalid(_))), "{field}: too many");
         }
+        assert!(matches!(check_patch(&json!({"desktop": {"path": "x"}}), &none), Err(HubError::ForbiddenField(_))));
         assert!(check_patch(&json!({"desktop": true}), &none).is_err());
         let on = patched_config(&Config::default(), &json!({"desktop": {"enabled": true}})).unwrap();
         assert!(on.desktop.enabled && on.desktop.allow_apps.is_empty());
         let text = "[desktop]\nallow_apps = [\"wt\"]\n";
         let out = patched_file(text, &json!({"desktop": {"enabled": true}}), &config_load::parse_config(text).unwrap()).unwrap();
         assert_eq!(out, "[desktop]\nallow_apps = [\"wt\"]\nenabled = true\n");
+    }
+
+    #[test]
+    fn clients_change_the_safety_limits_but_only_narrowly() {
+        use codado_core::safety::{SafetyAction, SafetyAllow, SafetyCategory};
+        let none = BTreeMap::new();
+        let ok = json!({"safety": {
+            "download_run": "refuse", "new_dependency": "off", "auto_waits": true, "tighten_after_untrusted": false,
+            "allow": [{"category": "install", "command": "brew install *"}, {"category": "download_run", "host": "sh.rustup.rs"}],
+        }});
+        check_patch(&ok, &none).unwrap();
+        let next = patched_config(&Config::default(), &ok).unwrap();
+        assert_eq!(next.safety.download_run, SafetyAction::Refuse);
+        assert_eq!(next.safety.new_dependency, SafetyAction::Off);
+        assert!(next.safety.auto_waits && !next.safety.tighten_after_untrusted);
+        assert_eq!(next.safety.allow[1], SafetyAllow { category: SafetyCategory::DownloadRun, command: None, host: Some("sh.rustup.rs".into()), exact_command: None });
+        // Written to config.toml as a `[safety]` table, read back the same.
+        let out = patched_file("", &ok, &Config::default()).unwrap();
+        assert_eq!(config_load::parse_config(&out).unwrap().safety, next.safety, "{out}");
+        // The card's "Allow this command": the flagged command exactly, a trailing ` *` included,
+        // kept exact through config.toml.
+        let exact = json!({"safety": {"allow": [{"category": "weakening", "exact_command": "rm -rf build *"}]}});
+        check_patch(&exact, &none).unwrap();
+        let out = patched_file("", &exact, &Config::default()).unwrap();
+        let back = config_load::parse_config(&out).unwrap().safety.allow;
+        assert_eq!(back, vec![SafetyAllow { category: SafetyCategory::Weakening, command: None, exact_command: Some("rm -rf build *".into()), host: None }], "{out}");
+        for bad in [
+            json!({"safety": {"codado": "off"}}),
+            json!({"safety": {"download_run": "never"}}),
+            json!({"safety": {"auto_waits": "yes"}}),
+            json!({"safety": {"allow": [{"category": "codado", "command": "codado config"}]}}),
+            json!({"safety": {"allow": [{"category": "install", "command": "*"}]}}),
+            json!({"safety": {"allow": [{"category": "install"}]}}),
+            json!({"safety": {"allow": [{"category": "download_run", "host": "*.example.com"}]}}),
+            json!({"safety": {"allow": [{"category": "install", "command": "npm i -g x", "host": "x.io"}]}}),
+            json!({"safety": {"allow": "everything"}}),
+            json!({"safety": {"allow": [{"category": "install", "exact_command": "a\nb"}]}}),
+            json!({"safety": {"allow": [{"category": "install", "exact_command": " "}]}}),
+            json!({"safety": {"allow": [{"category": "install", "exact_command": "x", "command": "x"}]}}),
+            // A key this daemon does not know is refused, never dropped.
+            json!({"safety": {"allow": [{"category": "install", "command": "rm -rf build *", "exact": true}]}}),
+            json!({"safety": "off"}),
+        ] {
+            assert!(check_patch(&bad, &none).is_err(), "{bad}");
+        }
     }
 
     #[test]

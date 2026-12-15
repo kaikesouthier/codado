@@ -3,8 +3,11 @@
  * and permission UI. Pure functions over protocol types. Owner: data lane.
  */
 import { relativeToCwd } from './format';
+import { own } from './own';
 import type {
   AttachmentMeta,
+  BrowserCaptchaMetadata,
+  BrowserMetadata,
   EditMetadata,
   GlobMetadata,
   GrepMetadata,
@@ -34,7 +37,14 @@ export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
  * The agent tools (`task`, `agent_read`, `agent_wait`, …) are outlined cards too, though some only
  * read: their header links to the agent and shows its live status.
  */
-export const MUTATING_TOOLS: ReadonlySet<string> = new Set(['edit', 'write', 'shell', 'job_kill', 'task', 'ask_user', 'agent_send', 'agent_stop', 'agent_manage', 'agent_delete', 'desktop']);
+export const MUTATING_TOOLS: ReadonlySet<string> = new Set(['edit', 'write', 'shell', 'job_kill', 'task', 'ask_user', 'agent_send', 'agent_stop', 'agent_manage', 'agent_delete', 'agent_merge', 'agent_board', 'desktop', 'browser']);
+
+/** The `desktop` tool and the names models call it by (the daemon maps them to `desktop`). */
+const DESKTOP_TOOL_NAMES: ReadonlySet<string> = new Set(['desktop', 'computer', 'computer_use', 'screen']);
+
+export function isDesktopTool(name: string | null | undefined): boolean {
+  return !!name && DESKTOP_TOOL_NAMES.has(name);
+}
 
 export function isReadOnlyTool(name: string): boolean {
   return READ_ONLY_TOOLS.has(name);
@@ -44,40 +54,52 @@ export function isTerminalState(state: ToolState): boolean {
   return state === 'completed' || state === 'error' || state === 'denied' || state === 'aborted';
 }
 
-const VERBS: Record<string, { live: string; done: string; streaming?: string }> = {
-  read: { live: 'Reading', done: 'Read' },
-  grep: { live: 'Searching', done: 'Search' },
-  glob: { live: 'Finding', done: 'Find' },
-  list: { live: 'Listing', done: 'Listed' },
-  webfetch: { live: 'Fetching', done: 'Fetched' },
-  web_search: { live: 'Searching web', done: 'Searched web' },
-  file_outline: { live: 'Outlining', done: 'Outlined' },
-  find_symbol: { live: 'Finding symbols', done: 'Found symbols' },
-  git: { live: 'Running git', done: 'Git' },
-  todo: { live: 'Planning', done: 'Plan' },
-  job_output: { live: 'Reading job', done: 'Job output' },
-  edit: { live: 'Editing', done: 'Edited', streaming: 'Edit' },
-  write: { live: 'Writing', done: 'Wrote', streaming: 'Write' },
-  shell: { live: 'Running', done: 'Ran', streaming: 'Run' },
-  job_kill: { live: 'Stopping', done: 'Stopped', streaming: 'Stop job' },
-  task: { live: 'Delegating', done: 'Delegated', streaming: 'Delegate' },
-  ask_user: { live: 'Asking', done: 'Asked user', streaming: 'Ask user' },
-  agent_read: { live: 'Checking', done: 'Checked', streaming: 'Check' },
-  agent_send: { live: 'Messaging', done: 'Messaged', streaming: 'Message' },
-  agent_wait: { live: 'Waiting for', done: 'Waited for', streaming: 'Wait for' },
-  agent_stop: { live: 'Stopping', done: 'Stopped', streaming: 'Stop' },
-  agent_manage: { live: 'Tidying', done: 'Tidied', streaming: 'Tidy' },
-  agent_delete: { live: 'Deleting', done: 'Deleted', streaming: 'Delete' },
-  desktop: { live: 'Controlling', done: 'Controlled', streaming: 'Control' },
+/**
+ * Header verbs: `live` while a call runs, `done` once it completed, `act` (the plain verb) in
+ * every other state: before it runs (streaming, pending, waiting for permission) and when it did
+ * not run to the end (failed, denied, stopped). A failed call never reads as done ("Run cargo test
+ * · failed", not "Ran").
+ */
+const VERBS: Record<string, { live: string; done: string; act: string }> = {
+  read: { live: 'Reading', done: 'Read', act: 'Read' },
+  grep: { live: 'Searching', done: 'Search', act: 'Search' },
+  glob: { live: 'Finding', done: 'Find', act: 'Find' },
+  list: { live: 'Listing', done: 'Listed', act: 'List' },
+  webfetch: { live: 'Fetching', done: 'Fetched', act: 'Fetch' },
+  web_search: { live: 'Searching web', done: 'Searched web', act: 'Search web' },
+  file_outline: { live: 'Outlining', done: 'Outlined', act: 'Outline' },
+  find_symbol: { live: 'Finding symbols', done: 'Found symbols', act: 'Find symbols' },
+  git: { live: 'Running git', done: 'Git', act: 'Git' },
+  todo: { live: 'Planning', done: 'Plan', act: 'Plan' },
+  job_output: { live: 'Reading job', done: 'Job output', act: 'Read job' },
+  edit: { live: 'Editing', done: 'Edited', act: 'Edit' },
+  write: { live: 'Writing', done: 'Wrote', act: 'Write' },
+  shell: { live: 'Running', done: 'Ran', act: 'Run' },
+  job_kill: { live: 'Stopping', done: 'Stopped', act: 'Stop job' },
+  task: { live: 'Delegating', done: 'Delegated', act: 'Delegate' },
+  ask_user: { live: 'Asking', done: 'Asked user', act: 'Ask user' },
+  agent_read: { live: 'Checking', done: 'Checked', act: 'Check' },
+  agent_send: { live: 'Messaging', done: 'Messaged', act: 'Message' },
+  agent_wait: { live: 'Waiting for', done: 'Waited for', act: 'Wait for' },
+  agent_stop: { live: 'Stopping', done: 'Stopped', act: 'Stop' },
+  agent_manage: { live: 'Tidying', done: 'Tidied', act: 'Tidy' },
+  agent_delete: { live: 'Deleting', done: 'Deleted', act: 'Delete' },
+  agent_merge: { live: 'Resolving', done: 'Resolved', act: 'Resolve' },
+  agent_board: { live: 'Using the board', done: 'Board', act: 'Board' },
+  desktop: { live: 'Controlling', done: 'Controlled', act: 'Control' },
+  browser: { live: 'Browsing', done: 'Browsed', act: 'Browse' },
 };
 
-/** Verb for the tool header: present tense while running, past tense when done. */
+/**
+ * Verb for the tool header: present tense while running, past tense once completed, and the plain
+ * verb otherwise (not run yet, failed, denied or stopped), so a failed call never reads as done.
+ */
 export function toolVerb(name: string, state: ToolState): string {
-  const v = VERBS[name];
+  const v = own(VERBS, name);
   if (!v) return name.charAt(0).toUpperCase() + name.slice(1);
-  if (state === 'streaming' || state === 'pending' || state === 'awaiting_permission') return v.streaming ?? v.done;
   if (state === 'running') return v.live;
-  return v.done;
+  if (state === 'completed') return v.done;
+  return v.act;
 }
 
 /** Display name of a tool for line 2 ("Shell · cargo bench …"). */
@@ -106,9 +128,12 @@ export function toolDisplayName(name: string): string {
     agent_stop: 'Agent',
     agent_manage: 'Agent',
     agent_delete: 'Agent',
+    agent_merge: 'Worktree',
+    agent_board: 'Board',
     desktop: 'Desktop',
+    browser: 'Browser',
   };
-  return map[name] ?? name;
+  return own(map, name) ?? name;
 }
 
 /** Tolerant parse of `ToolCallPart.input` (raw JSON, possibly partial while streaming). */
@@ -136,7 +161,9 @@ export function toolTarget(part: ToolCallPart, cwd?: string): string {
     if (q) return q.split('\n')[0]!;
     return part.title ? part.title.replace(/^Ask:\s*"([\s\S]*)"$/, '$1') : '';
   }
-  if (part.title) return part.name === 'task' || part.name === 'desktop' || part.name.startsWith('agent_') ? part.title : cwd ? relativeToCwd(part.title, cwd) : part.title;
+  if (part.title) return part.name === 'task' || part.name === 'desktop' || part.name === 'browser' || part.name.startsWith('agent_') ? part.title : cwd ? relativeToCwd(part.title, cwd) : part.title;
+  // The daemon titles it "github.com: navigate, fill e4, click e9"; before that, the first site it opens.
+  if (part.name === 'browser') return browserHost(part.input) ?? 'browser';
   const input = parseToolInput(part);
   if (!input) return '';
   const path = str(input.path) ?? str(input.file_path);
@@ -179,6 +206,12 @@ export function toolTarget(part: ToolCallPart, cwd?: string): string {
       return agentTargets(input);
     case 'agent_manage':
       return [str(input.action), agentTargets(input)].filter(Boolean).join(' ');
+    // "merge <agent>" (keep, discard).
+    case 'agent_merge':
+      return [str(input.action) ?? 'merge', str(input.agent_id)].filter(Boolean).join(' ');
+    // A post's first line, or "read".
+    case 'agent_board':
+      return str(input.text)?.split('\n')[0] ?? 'read';
     case 'agent_wait': {
       const ids = Array.isArray(input.agent_ids) ? input.agent_ids.filter((x): x is string => typeof x === 'string' && !!x) : [];
       return ids.length === 1 ? ids[0]! : ids.length ? `${ids.length} agents` : 'running agents';
@@ -216,11 +249,87 @@ export function symbolCounts(part: ToolCallPart): { definitions: number; referen
   };
 }
 
-/** The screenshots (and zooms) a `desktop` call returned, in order. */
-export function desktopShots(part: ToolCallPart): AttachmentMeta[] {
-  if (part.name !== 'desktop' || !part.output) return [];
+/** `https://www.github.com/login` → `github.com`; `http://localhost:3000/` → `localhost:3000`. */
+export function urlHost(url: string): string {
+  const u = url.trim();
+  const m = /^[a-z][a-z0-9+.-]*:\/\/(?:[^@/?#]*@)?([^/?#]*)/i.exec(u);
+  return (m ? m[1]! : u.split(/[/?#]/)[0]!).toLowerCase().replace(/^www\./, '');
+}
+
+/**
+ * The host of the first page a `browser` call opens (its first `navigate` or `new_tab` with a
+ * url), from the input as it stands: whole, or still streaming (then read loosely: the actions
+ * are flat objects, so each `{` starts one). Null when it opens none (yet).
+ */
+export function browserHost(input: string): string | null {
+  const opens = (a: unknown): a is { url: string } => {
+    const o = a as Record<string, unknown> | null;
+    return !!o && typeof o === 'object' && (o.action === 'navigate' || o.action === 'new_tab') && typeof o.url === 'string' && !!o.url.trim();
+  };
+  const parsed = parseToolInput({ input });
+  if (parsed) {
+    const first = (Array.isArray(parsed.actions) ? parsed.actions : []).find(opens);
+    return first ? urlHost(first.url) || null : null;
+  }
+  for (const chunk of input.split('{').slice(2)) {
+    if (!/"action"\s*:\s*"(?:navigate|new_tab)"/.test(chunk)) continue;
+    const m = /"url"\s*:\s*"((?:[^"\\]|\\.)*)/.exec(chunk);
+    if (m?.[1]) return urlHost(m[1].replace(/\\\//g, '/')) || null;
+  }
+  return null;
+}
+
+/** The tools whose screenshots show above the call's text (image attachments on the output). */
+const SHOT_TOOLS: ReadonlySet<string> = new Set(['desktop', 'browser']);
+
+/** The screenshots (and zooms) a `desktop` or `browser` call returned, in order. */
+export function toolShots(part: ToolCallPart): AttachmentMeta[] {
+  if (!SHOT_TOOLS.has(part.name) || !part.output) return [];
   return part.output.attachments.filter((a) => a.kind.type === 'image');
 }
+
+/** The address a `browser` call's tab ended on, when the tool reported it. */
+export function browserUrl(part: ToolCallPart): string | null {
+  if (part.name !== 'browser') return null;
+  const url = metadataOf<BrowserMetadata>(part).url;
+  return typeof url === 'string' && url.trim() ? url.trim() : null;
+}
+
+/** What a paid captcha solve cost: "$0.0015", "$0.003", "$0.12". */
+export function formatSolveCost(usd: number): string {
+  if (!Number.isFinite(usd) || usd <= 0) return '$0';
+  return usd >= 0.01 ? `$${usd.toFixed(2)}` : `$${Number(usd.toFixed(5))}`;
+}
+
+/** "captcha passed (free)", "captcha solved · $0.0015", "captcha failed"; null without one. */
+export function captchaText(c: BrowserCaptchaMetadata | null | undefined): string | null {
+  if (!c || typeof c !== 'object') return null;
+  switch (c.state) {
+    case 'passed':
+      if (c.method === 'solve') return typeof c.cost_usd === 'number' && c.cost_usd > 0 ? `captcha solved · ${formatSolveCost(c.cost_usd)}` : 'captcha solved';
+      if (c.method === 'handoff') return 'captcha passed';
+      return 'captcha passed (free)';
+    case 'waiting':
+      return 'captcha waiting';
+    case 'challenge':
+      return 'captcha challenge left';
+    case 'failed':
+      return 'captcha failed';
+    case 'none':
+      // `captcha` found none on the page.
+      return null;
+    default:
+      return c.state ? `captcha ${c.state}` : null;
+  }
+}
+
+/** How a hand-off to the user ended, as the header says it. */
+const HANDOFF_TEXT: Record<string, string> = {
+  done: 'handed back',
+  solved: 'solved by you',
+  timeout: 'hand-off timed out',
+  skipped: 'hand-off skipped',
+};
 
 export interface DiffStat {
   added: number;
@@ -331,6 +440,21 @@ export function toolMeta(part: ToolCallPart): string {
       const bits: string[] = [];
       if (Array.isArray(md.actions) && md.actions.length) bits.push(plural(md.actions.length, 'action', 'actions'));
       if (typeof md.screenshots === 'number' && md.screenshots > 0) bits.push(plural(md.screenshots, 'screenshot', 'screenshots'));
+      return bits.join(' · ');
+    }
+    case 'browser': {
+      // "4 actions · 1 screenshot · 2 page errors · captcha solved · $0.0015", and how a hand-off or the batch ended.
+      const md = metadataOf<BrowserMetadata>(part);
+      const bits: string[] = [];
+      const actions = typeof md.actions === 'number' ? md.actions : Array.isArray(md.actions) ? md.actions.length : 0;
+      if (actions > 0) bits.push(plural(actions, 'action', 'actions'));
+      if (typeof md.screenshots === 'number' && md.screenshots > 0) bits.push(plural(md.screenshots, 'screenshot', 'screenshots'));
+      if (typeof md.errors === 'number' && md.errors > 0) bits.push(plural(md.errors, 'page error', 'page errors'));
+      const captcha = captchaText(md.captcha);
+      if (captcha) bits.push(captcha);
+      if (typeof md.handoff === 'string' && md.handoff) bits.push(own(HANDOFF_TEXT, md.handoff) ?? `hand-off ${md.handoff}`);
+      if (md.stopped === 'site') bits.push('stopped: new site');
+      else if (md.stopped === 'dialog') bits.push('stopped: dialog');
       return bits.join(' · ');
     }
     case 'ask_user': {

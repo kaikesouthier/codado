@@ -18,6 +18,18 @@ export const SHELL_IPC = {
    * (`<binary> upgrade`) onto the plan's binary. Resolves `DaemonRestartResult`.
    */
   restartDaemonWithHandoff: 'codado:restart-daemon-handoff',
+  /** Updates (docs/UPDATES_PLAN.md), preload → main (invoke, trusted frames only): `UpdateState`. */
+  updateGetState: 'codado:update-get-state',
+  /** "Check now": resolves `UpdateState` after the check. */
+  updateCheck: 'codado:update-check',
+  /** The user's click: download, verify and install. Resolves `UpdateInstallResult`. */
+  updateInstall: 'codado:update-install',
+  /** preload → main (send): the "updated" notice was shown. */
+  updateDismissNotice: 'codado:update-dismiss-notice',
+  /** preload → main (send): quit and start the app again (after a `.deb` install). */
+  relaunchApp: 'codado:relaunch-app',
+  /** main → preload (webContents.send): payload `UpdateState`. */
+  updateState: 'codado:update-state',
 } as const;
 
 /** What `SHELL_IPC.restartDaemon` resolves with (`CodadoPreloadApi.restartDaemon`). */

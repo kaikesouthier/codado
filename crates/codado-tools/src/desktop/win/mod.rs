@@ -48,9 +48,9 @@ fn worker() -> Sender<Job> {
                     while let Ok(job) = rx.recv() {
                         b.names.clear();
                         // A panic in one call must not take the worker (and every later call)
-                        // down with it.
+                        // down with it. The indicator stays when a call leaves it dimmed (until
+                        // its turn ends); a call that ends while it acts hides it (`signal.rs`).
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&mut b)));
-                        overlay::hide();
                     }
                 })
                 .expect("the desktop worker thread starts");
@@ -77,6 +77,16 @@ pub fn unavailable() -> Option<String> {
 
 pub fn hotkey_label() -> Option<String> {
     overlay::hotkey_label()
+}
+
+/// The windows on the screen, top first.
+pub fn list_windows() -> Option<Vec<WindowInfo>> {
+    Some(sys::list_windows(&mut sys::ProcessNames::default()))
+}
+
+/// Hides the indicator (without waiting for it).
+pub fn hide_indicator() {
+    overlay::hide();
 }
 
 /// A friendly app name ("calculator", "word") that is no running executable but the title (or
@@ -179,10 +189,9 @@ impl Backend for WinBackend {
     }
 
     fn overlay(&mut self, o: Option<Overlay>) {
-        match o {
-            Some(o) => overlay::show(&o.label, o.rect),
-            None => overlay::hide(),
-        }
+        let acting = o.as_ref().is_some_and(|o| o.acting);
+        let n = super::signal::set(o, overlay::post);
+        overlay::wait(n, acting);
     }
 
     fn now_ms(&mut self) -> u64 {

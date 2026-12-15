@@ -712,16 +712,20 @@ impl Tool for ShellTool {
     }
 
     /// Built from the same reading of the arguments `run` applies (aliases, key spellings,
-    /// coercions): the full script text, where it runs and whether it is a background job.
+    /// coercions): the full script text, whether it is a background job, and where it runs. The
+    /// folder is always the last line (`(in <folder>)`), after `(background job)`: clients read the
+    /// folder from that line only, so a command cannot show a folder of its own.
     fn permission(&self, input: &Value, ctx: &ToolCtx) -> PermissionInfo {
         let Some(args) = parsed(input) else { return unreadable("Run", input) };
         let mut detail = args.command.clone();
-        if let Some(dir) = args.workdir.as_deref().filter(|d| !d.trim().is_empty()) {
-            detail.push_str(&format!("\n(in {})", ctx.resolve(dir).display()));
-        }
         if args.background {
             detail.push_str("\n(background job)");
         }
+        let dir = match args.workdir.as_deref().filter(|d| !d.trim().is_empty()) {
+            Some(dir) => ctx.resolve(dir),
+            None => ctx.cwd.clone(),
+        };
+        detail.push_str(&format!("\n(in {})", dir.display()));
         PermissionInfo {
             title: format!("Run: {}", self.title(input).unwrap_or_default()),
             detail,

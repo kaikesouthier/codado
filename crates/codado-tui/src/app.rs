@@ -5,7 +5,7 @@ mod input;
 mod resync;
 mod ui;
 
-use crate::commands::SlashCommand;
+use crate::commands::{McpCmd, SlashCommand};
 use crate::editor::{Editor, PasteBlock};
 use crate::mentions::FileIndex;
 use crate::overlays::{ImageState, ImageViewer, ModelPicker, Overlay, SessionSwitcher, ViewerProto};
@@ -13,7 +13,7 @@ use crate::paste::PasteBurst;
 use crate::sidebar;
 use crate::status::ConnState;
 use codado_client::{ClientEvent, SyncedSnapshot};
-use codado_core::protocol::{Delta, Event, NoticeLevel, SessionSnapshot};
+use codado_core::protocol::{AgentMeta, Delta, Event, NoticeLevel, SessionSnapshot, WorktreeAction, WorktreeState};
 use codado_core::state::SessionView;
 use codado_core::{
     AttachmentId, AttachmentKind, AttachmentMeta, Delivery, Effort, Message, MessageId, MessageOrigin, ModelInfo, ModelRef, Part,
@@ -57,6 +57,12 @@ pub enum Action {
     PasteClipboard { session_id: Option<SessionId> },
     Abort(SessionId),
     RespondPermission { request_id: RequestId, decision: PermissionDecision, note: Option<String> },
+    /// "Always allow" with one of the request's broader choices (an MCP server's every tool).
+    AllowAlwaysWide { request_id: RequestId, pattern: String },
+    /// `/mcp …` for the session's directory (its project's `.mcp.json` servers).
+    Mcp { cwd: String, op: McpCmd },
+    /// Approve or refuse a project's MCP server after the user saw its entry (`fingerprint`).
+    TrustMcp { project: String, name: String, allow: bool, fingerprint: String },
     SetModel { session_id: SessionId, model: ModelRef, effort: Option<Effort> },
     SetPermissionMode { session_id: SessionId, mode: PermissionMode },
     CompactSession { session_id: SessionId, focus: Option<String> },
@@ -64,8 +70,17 @@ pub enum Action {
     ForkSession { session_id: SessionId, message_id: MessageId },
     /// That message and what followed leave the context; its text comes back as `PastedText`.
     RewindSession { session_id: SessionId, message_id: MessageId },
+    /// What rewinding the files to just before that message would do (a notice).
+    PreviewFileRewind { session_id: SessionId, message_id: MessageId },
+    /// Rewinds the files to just before `message_id`, or undoes the rewind `rewind_id`; conflicts
+    /// are kept (docs/CHECKPOINTS_PLAN.md).
+    RewindFiles { session_id: SessionId, message_id: Option<MessageId>, rewind_id: Option<String> },
     RenameSession { session_id: SessionId, title: String },
     DeleteSession(SessionId),
+    /// An agent's worktree: `None` shows its changes (`/worktree`).
+    ResolveWorktree { session_id: SessionId, action: Option<WorktreeAction> },
+    /// A session's agent defaults (`/worktrees`, `/manager`); `None` keeps a value.
+    SetAgentOptions { session_id: SessionId, worktrees: Option<bool>, manager: Option<bool> },
     Quit,
     /// Re-fetch live model lists from every provider (`refresh_models`).
     RefreshModels,
@@ -96,6 +111,10 @@ pub enum ActionResult {
     Error(String),
     /// Informational message for the notice area.
     Info(String),
+    /// Lines to read in a panel of their own (`/mcp`).
+    Text { title: String, lines: Vec<String> },
+    /// Lines to read, then `action` if the user confirms with `y` (`/mcp trust`).
+    Confirm { title: String, lines: Vec<String>, yes: String, action: Box<Action> },
     /// `AttachPath` failed (e.g. a pasted path that is not a file).
     AttachFailed { path: String, error: String },
     /// File list for `@` completion.
@@ -638,6 +657,8 @@ impl App {
             ActionResult::PastedText(text) => self.insert_paste(text, &mut out),
             ActionResult::Error(e) => self.notice(NoticeLevel::Error, e),
             ActionResult::Info(m) => self.notice(NoticeLevel::Info, m),
+            ActionResult::Text { title, lines } => self.overlay = Some(Overlay::Text { title, lines, scroll: 0 }),
+            ActionResult::Confirm { title, lines, yes, action } => self.overlay = Some(Overlay::Confirm { title, lines, yes, action, scroll: 0 }),
             ActionResult::AttachFailed { path, error } => match self.paste_fallback.remove(&path) {
                 Some(text) => {
                     self.composer.editor.paste(&text);
@@ -1279,6 +1300,33 @@ impl App {
                     }
                 }
             }
+            SlashCommand::RewindFiles { apply } => {
+                if let Some(sid) = sid {
+                    let last = self.loaded_messages(&sid).iter().rev().find(|m| m.role == Role::User && m.origin == MessageOrigin::User).map(|m| m.id.clone());
+                    match last {
+                        None => self.notice(NoticeLevel::Warn, "no message to rewind the files to".into()),
+                        Some(_) if apply && self.is_busy(&sid) => {
+                            self.notice(NoticeLevel::Warn, "stop the running turn before rewinding files".into());
+                        }
+                        Some(message_id) if apply => {
+                            out.push(Action::RewindFiles { session_id: sid, message_id: Some(message_id), rewind_id: None });
+                        }
+                        Some(message_id) => out.push(Action::PreviewFileRewind { session_id: sid, message_id }),
+                    }
+                }
+            }
+            SlashCommand::RewindUndo => {
+                if let Some(sid) = sid {
+                    let latest = self.session(&sid).and_then(|s| {
+                        codado_core::protocol::FileRewindRecord::list_from_meta(&s.meta).into_iter().find(|r| r.undone_at.is_none())
+                    });
+                    match latest {
+                        None => self.notice(NoticeLevel::Warn, "no file rewind to undo".into()),
+                        Some(_) if self.is_busy(&sid) => self.notice(NoticeLevel::Warn, "stop the running turn before undoing".into()),
+                        Some(r) => out.push(Action::RewindFiles { session_id: sid, message_id: None, rewind_id: Some(r.id) }),
+                    }
+                }
+            }
             SlashCommand::Rename(title) => {
                 if let Some(sid) = sid {
                     if let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) {
@@ -1288,6 +1336,9 @@ impl App {
                 }
             }
             SlashCommand::Delete => self.confirm_delete(),
+            SlashCommand::Worktree(action) => self.worktree_command(action, out),
+            SlashCommand::Worktrees(on) => self.agent_options(Some(on), None, out),
+            SlashCommand::Manager(on) => self.agent_options(None, Some(on), out),
             SlashCommand::Attach(path) => {
                 let path = self.resolve_path(&path);
                 out.push(Action::AttachPath { session_id: sid, path });
@@ -1296,6 +1347,7 @@ impl App {
             SlashCommand::Thinking => self.toggle_reasoning(),
             SlashCommand::Tools => self.toggle_tools(),
             SlashCommand::Help => self.overlay = Some(Overlay::Help { scroll: 0 }),
+            SlashCommand::Mcp(op) => out.push(Action::Mcp { cwd: self.session_cwd(), op }),
             SlashCommand::Quit => {
                 self.quit = true;
                 out.push(Action::Quit);
@@ -1380,6 +1432,37 @@ impl App {
             out.push(Action::ListModels);
         }
         self.overlay = Some(Overlay::Models(ModelPicker::new(current, &self.models)));
+    }
+
+    /// `/worktree`: only for an agent with a git worktree; Merge and Discard wait for it to finish.
+    fn worktree_command(&mut self, action: Option<WorktreeAction>, out: &mut Vec<Action>) {
+        let Some(s) = self.current_session() else { return };
+        let wt = AgentMeta::from_meta(&s.meta).and_then(|a| a.worktree);
+        let Some(wt) = wt else {
+            self.notice(NoticeLevel::Warn, "this session is not an agent with a git worktree".into());
+            return;
+        };
+        let id = s.id.clone();
+        if matches!(action, Some(WorktreeAction::Merge | WorktreeAction::Discard)) && self.is_busy(&id) {
+            self.notice(NoticeLevel::Warn, "the agent is still running: wait for it or stop it (Esc) first".into());
+            return;
+        }
+        if action.is_some() && matches!(wt.state, WorktreeState::Merged | WorktreeState::Discarded) {
+            let done = if wt.state == WorktreeState::Merged { "merged" } else { "discarded" };
+            self.notice(NoticeLevel::Info, format!("{} was already {done}", wt.branch));
+            return;
+        }
+        out.push(Action::ResolveWorktree { session_id: id, action });
+    }
+
+    /// `/worktrees`, `/manager`: defaults of a top-level session (an agent takes its lead's).
+    fn agent_options(&mut self, worktrees: Option<bool>, manager: Option<bool>, out: &mut Vec<Action>) {
+        let Some(s) = self.current_session() else { return };
+        if s.parent_id.is_some() && AgentMeta::from_meta(&s.meta).is_some() {
+            self.notice(NoticeLevel::Warn, "agents take these from their lead: set them in the top-level session".into());
+            return;
+        }
+        out.push(Action::SetAgentOptions { session_id: s.id.clone(), worktrees, manager });
     }
 
     fn confirm_delete(&mut self) {
@@ -1476,6 +1559,19 @@ impl App {
         let Some((req, _)) = self.pending_for_current() else { return };
         let id = req.id.clone();
         out.push(Action::RespondPermission { request_id: id.clone(), decision, note });
+        if let Some(st) = self.current_state_mut() {
+            st.pending.retain(|r| r.id != id);
+        }
+        self.perm_note = None;
+        self.dirty = true;
+    }
+
+    /// "Always allow" with the request's first broader choice (an MCP server: every tool of it).
+    fn allow_always_wide(&mut self, out: &mut Vec<Action>) {
+        let Some((req, _)) = self.pending_for_current() else { return };
+        let Some(pattern) = req.always_options.first().map(|o| o.pattern.clone()) else { return };
+        let id = req.id.clone();
+        out.push(Action::AllowAlwaysWide { request_id: id.clone(), pattern });
         if let Some(st) = self.current_state_mut() {
             st.pending.retain(|r| r.id != id);
         }

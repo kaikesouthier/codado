@@ -14,6 +14,8 @@ export interface MenuItem {
   description?: ReactNode;
   /** Shows a check on the right (current choice). */
   checked?: boolean;
+  /** With `checked`: an on/off setting of its own (`menuitemcheckbox`), not one of a set of choices. */
+  toggle?: boolean;
   onSelect(): void;
 }
 
@@ -66,7 +68,7 @@ export function Menu({ trigger, items, align = 'start', side = 'bottom', open, o
               <DropdownMenu.Item
                 key={i}
                 // Never pass role={undefined}: it would override Radix's role="menuitem".
-                role={typeof it.checked === 'boolean' ? 'menuitemradio' : 'menuitem'}
+                role={typeof it.checked === 'boolean' ? (it.toggle ? 'menuitemcheckbox' : 'menuitemradio') : 'menuitem'}
                 aria-checked={typeof it.checked === 'boolean' ? it.checked : undefined}
                 disabled={it.disabled}
                 onSelect={it.onSelect}

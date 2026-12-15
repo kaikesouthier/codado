@@ -2,6 +2,7 @@ import { memo } from 'react';
 import type { SessionId } from '@/lib/protocol/types';
 import { cx } from '../common';
 import { ImageRow, ProseRow, ThinkingRow } from './AssistantMessage';
+import { RowBoundary } from './Contained';
 import { useTranscript } from './context';
 import { DiscardedAttempt } from './DiscardedAttempt';
 import { EndFooter } from './EndFooter';
@@ -29,11 +30,18 @@ const GAP: Record<Row['gap'], string> = { turn: 'tx-gap-turn', block: 'tx-gap-bl
  */
 export const TranscriptRow = memo(function TranscriptRow({ row, sessionId }: TranscriptRowProps) {
   // The status row pads itself (it is often empty: zero height, no gap).
-  if (row.kind === 'status') return <StatusRow sessionId={sessionId} row={row} />;
+  if (row.kind === 'status')
+    return (
+      <RowBoundary rowKey={row}>
+        <StatusRow sessionId={sessionId} row={row} />
+      </RowBoundary>
+    );
   return (
     <div className={cx('tx-row', GAP[row.gap])}>
       <div className="col">
-        <RowBody row={row} sessionId={sessionId} />
+        <RowBoundary rowKey={row}>
+          <RowBody row={row} sessionId={sessionId} />
+        </RowBoundary>
       </div>
     </div>
   );

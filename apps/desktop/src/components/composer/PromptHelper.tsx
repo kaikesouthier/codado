@@ -161,7 +161,7 @@ export function PromptHelperPanel({ composerKey, sessionId, cwd, state, onUse, o
       aria-label="Optimize prompt"
       data-prompt-helper
       onKeyDown={onKeyDownCapture}
-      className="mb-2 flex max-h-[min(45vh,calc(100vh-420px))] flex-col rounded-2xl border border-border bg-raised shadow-composer"
+      className="mb-2 flex max-h-[min(45vh,calc(100vh-470px))] flex-col rounded-2xl border border-border bg-raised shadow-composer"
     >
       <header className="flex h-9 shrink-0 items-center gap-1.5 border-b border-border-subtle px-3 text-xs text-fg-3">
         <Sparkles size={14} strokeWidth={1.75} className="text-accent" aria-hidden />

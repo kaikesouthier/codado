@@ -39,8 +39,11 @@ crates/
                            webfetch, job_output, job_kill, web_search, ask_user,
                            file_outline, git, find_symbol, task. Path safety, output caps, file-time tracking.
   codado-store/            SQLite persistence (dedicated thread + command queue) + blob store.
+  codado-mcp/              Model Context Protocol client: JSON-RPC, stdio / Streamable HTTP /
+                           legacy SSE transports, OAuth, server names; a test server (feature).
   codado-daemon/           session manager, agent loop, permissions, history→request converter,
-                           axum HTTP/WS server, daemon.json discovery file.
+                           axum HTTP/WS server, daemon.json discovery file; `mcp/` runs the
+                           shared MCP servers (docs/MCP_PLAN.md).
   codado-tui/              ratatui client: app state, virtualized transcript, markdown, input editor,
                            sessions sidebar, permission overlay, attachments/clipboard, WS client.
   codado/                  the `codado` binary (CLI entry): `codado` (TUI, autostarts daemon),
@@ -320,6 +323,11 @@ cache_minutes = 15                     # 0 keeps nothing
 searxng_url = ""                       # your own SearXNG server
 [git]
 trusted_dirs = []                      # folders where the daemon may run `git status` at session start
+[checkpoints]                          # what write/edit replaced, for "Rewind files" (docs/CHECKPOINTS_PLAN.md)
+enabled = true
+max_file_mb = 8                        # larger prior content is not kept (that file cannot be rewound)
+session_budget_mb = 256                # over it, a session's oldest kept content goes first
+keep_days = 30                         # 0: kept as long as the session
 [ui]                                   # client settings; unknown keys are kept
 theme = "dark"                         # dark | light | system (desktop)
 font_size = 14
@@ -345,7 +353,7 @@ it sets (another `profile` replaces it), and `enabled = false` removes a provide
 codado loaded (`CODADO_LOADED_SECRETS`), a user or system variable, the shell that launched the
 daemon, or a configured `api_key_env` (the daemon adds each one to `[shell] env_deny`). On top of
 that, any variable whose name ends like a credential (`*_API_KEY`, `*_TOKEN`, `*_SECRET`,
-`*_PASSWORD`...) is removed unless listed in `[shell] env_passthrough`, which never overrides the
+`*_PASSWORD`...) or is one (`TOKEN`, `API_KEY`, `PASSWORD`, `SECRET`...) is removed unless listed in `[shell] env_passthrough`, which never overrides the
 provider keys. All of it goes through one function, `codado_tools::childenv`; the daemon's own
 `git` starts with an empty environment plus an allowlist (`childenv::essential_env`).
 
@@ -400,15 +408,18 @@ reads, so every decision is made by the daemon on what a call will actually do):
   call starts the targets are computed again and the call is refused if they changed since the
   decision or since the user approved it, or if the session was switched to `read_only` meanwhile.
   The shell prompt shows the full script text, the resolved workdir and the background flag, taken
-  from the normalized arguments; a call whose prompt would be empty never reaches the user as an
-  empty request.
+  from the normalized arguments; its last line is always `(in <folder>)`, the only line a client
+  reads as the folder (a command cannot fake one); a call whose prompt would be empty never reaches
+  the user as an empty request.
 - Windows network and device paths (`\\server\share`, `//host/x`, `\\?\UNC\...`, `\\.\pipe\...`, `NUL`,
   `COM1`...) ask (are refused in `read_only`) before any file-system call: looking them up would
   already contact the remote machine with the user's credentials. File tools also refuse them.
 - Reads. Secret-named files (`.env` variants, SSH/cloud/CLI credential files, `*.pem`, `*.key`,
   `*.tfvars`, `.git/config`, shell history...) and anything under a protected location (codado's data
   and config directories incl. `daemon.json`, `codado.db` and `.env`, `~/.ssh`, `~/.aws`, `~/.kube`,
-  `~/.docker`, `~/.gnupg`, `~/.config/gh` and gcloud, browser profiles) ask outside `auto`.
+  `~/.docker`, `~/.gnupg`, `~/.config/gh` and gcloud, browser profiles, token and credential files
+  in a dot-folder of the home directory) ask outside `auto`. On Windows, links are followed one
+  step at a time and a link to a network share is reported as that network path without opening it.
   `grep`, `glob` and `list` skip secret-named files and protected directories while walking and say
   how many they skipped; naming such a file explicitly asks. A plain read outside the session
   directory does not ask (sibling repositories and dependency sources are legitimate reads) unless
@@ -417,13 +428,15 @@ reads, so every decision is made by the daemon on what a call will actually do):
   path (never `*` or a directory rule) can allow them: anything inside a `.git` directory (config,
   hooks, attributes), CI workflows, `.vscode`/`.idea`/`.husky`/`.devcontainer`, `.cargo/config*`,
   `.envrc`, `AGENTS.md`/`CLAUDE.md`, `.mcp.json`, shell start-up files, `.gitconfig`, `.npmrc`,
-  credential files and codado's own state. Matching is by whole path component (so `.gitignore` and
+  `.hg`, `.claude/settings*.json`, `.yarnrc*`, `Directory.Build.*`, `conftest.py`,
+  `.pre-commit-config.yaml`, credential files and codado's own state. Matching is by whole path component (so `.gitignore` and
   `src/git/config.rs` stay ordinary), case-insensitive on Windows, ignoring trailing dots and
   spaces and refusing `:stream` suffixes. `accept_edits` is not a sandbox: edits to build scripts,
   manifests and tests still run on the next build.
 - `webfetch` is a network tool. Outside `auto` it asks the first time per host (host and a non-default
   port are one grant) and always asks for URLs that can carry data out (query string, fragment,
-  credentials, an unusually long host name). In `read_only` mode `[permissions] network` decides:
+  credentials, an unusually long host name, a path with a segment over 64 characters, a hex or
+  base64-looking segment of 32 or more, or over 200 characters in all). In `read_only` mode `[permissions] network` decides:
   `ask` (default), `deny` or `allow`. The prompt shows the full normalized URL. The tool itself
   refuses loopback, private (RFC 1918), CGNAT, link-local, unique-local, multicast, documentation
   and cloud-metadata addresses (including IPv4-mapped, NAT64 and 6to4 spellings and names such as
@@ -437,8 +450,13 @@ reads, so every decision is made by the daemon on what a call will actually do):
   family), the host for webfetch, and for shell either a read-only command prefix from a short
   allowlist (`ls`, `pwd`, `git status|log|diff|show`, `cargo check|clippy|test|build`, `npm test`...)
   or the exact command text; a prefix rule never covers a chain, pipe, redirection or
-  substitution, one matcher decides, and a rule never follows a command to another working
-  directory. `*` is the "any call" rule of tools other than `shell` and `webfetch`, and never covers a
+  substitution, nor options that write, run programs or change configuration (`git --output`,
+  `git -c`, `cargo --config`, `cargo -Z`, `npm --script-shell`...) or a path outside the session
+  folder; one matcher decides, and a rule never follows a command to another working directory.
+  Approving one call answers only the other waiting calls the new rule allows. A path rule names
+  exactly one path: a pattern with `*` or `?` is never stored for the path tools (such a call is
+  offered once) and such rules stored by older versions are dropped when a session loads. `*` is
+  the "any call" rule of the other tools (an MCP tool, the browser's sites) and never covers a
   protected path.
 - Prompt text. Control characters, bidi overrides and zero-width characters in a request's title or
   detail are replaced by visible escapes (`\x1b`, `\u{202e}`), the request carries a warning, and a
@@ -524,6 +542,10 @@ so no crate creates a private directory with a plain `create_dir_all`).
 All paths resolve relative to the session cwd; absolute paths allowed. Every tool returns errors as
 `ToolOutput { is_error: true }` with an actionable message — never panics.
 
+MCP servers' tools (`mcp__<server>__<tool>`) are not in this registry: the daemon adds them to a
+session's `ToolProfile` per turn (`crates/codado-daemon/src/mcp/`, `HubInner::turn_profile`), with
+`mcp_search` in their place when their schemas would crowd the context. See docs/MCP_PLAN.md.
+
 ## Storage (crates/codado-store)
 
 SQLite (rusqlite, bundled) in `<data_dir>/codado.db`, WAL, `synchronous=NORMAL`, one dedicated
@@ -531,7 +553,10 @@ writer thread fed by a channel; reads via a small pool of read-only connections.
 `sessions`, `messages (session_id, seq)`, `parts (message_id, idx) data JSON`, `attachments`
 (metadata), `meta` (schema version), and since v2 the search tables (`search_fts`, `search_docs`,
 `search_pending`). Blobs (attachment bytes, full tool outputs) are files at
-`<data_dir>/blobs/<sha[0..2]>/<sha256>` — content-addressed, written once.
+`<data_dir>/blobs/<sha[0..2]>/<sha256>` — content-addressed, written once. `file_changes` holds the
+file history for "Rewind files" (one row per change `write`, `edit` or a rewind made, its prior
+content a blob; docs/CHECKPOINTS_PLAN.md); it is created outside the numbered migrations, purged
+with its session and counted as a reference by the blob sweep.
 API is async (`Store` handle, cheap `Clone`). Append-only in spirit: streaming parts are upserted by
 `(message_id, idx)`; nothing ever rewrites a whole session.
 

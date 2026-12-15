@@ -38,6 +38,7 @@ enum Kind {
     Job,
     Task,
     Desktop,
+    Browser,
     Other,
 }
 
@@ -56,6 +57,7 @@ impl Kind {
             "job_output" | "job_kill" => Self::Job,
             "task" | "subagent" => Self::Task,
             "desktop" | "computer" | "computer_use" => Self::Desktop,
+            "browser" => Self::Browser,
             _ => Self::Other,
         }
     }
@@ -130,7 +132,50 @@ fn first_line(s: &str) -> (Cow<'_, str>, bool) {
     }
 }
 
-fn derive_title(kind: Kind, fields: &[Field], cwd: &str) -> String {
+/// `https://www.GitHub.com/login` → `github.com`; `http://localhost:3000/` → `localhost:3000`.
+fn url_host(url: &str) -> String {
+    let u = url.trim();
+    let rest = match u.split_once("://") {
+        Some((scheme, rest))
+            if !scheme.is_empty() && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c)) =>
+        {
+            rest
+        }
+        _ => u,
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h).to_ascii_lowercase();
+    match host.strip_prefix("www.") {
+        Some(h) => h.to_owned(),
+        None => host,
+    }
+}
+
+/// The host of the first page a `browser` call opens (its first `navigate` or `new_tab` with a
+/// url), from the arguments as they stand: whole, or still streaming (then read loosely: the
+/// actions are flat objects, so each `{` starts one).
+fn browser_host(input: &str) -> Option<String> {
+    let opens = |action: Option<&str>| matches!(action, Some("navigate" | "new_tab"));
+    let host = |url: &str| Some(url_host(url)).filter(|h| !h.is_empty());
+    if let Ok(v) = serde_json::from_str::<Value>(input) {
+        let actions = v.get("actions").and_then(Value::as_array)?;
+        let url = actions
+            .iter()
+            .filter(|a| opens(a.get("action").and_then(Value::as_str)))
+            .find_map(|a| a.get("url").and_then(Value::as_str).filter(|u| !u.trim().is_empty()))?;
+        return host(url);
+    }
+    input.split('{').skip(2).find_map(|chunk| {
+        let fields = partial_json::string_fields(&format!("{{{chunk}"));
+        let action = partial_json::field(&fields, "action").filter(|f| f.complete).map(|f| f.value.as_str());
+        if !opens(action) {
+            return None;
+        }
+        partial_json::field(&fields, "url").and_then(|f| host(&f.value))
+    })
+}
+
+fn derive_title(kind: Kind, fields: &[Field], cwd: &str, input: &str) -> String {
     let get = |k: &str| partial_json::field(fields, k).map(|f| f.value.as_str()).filter(|v| !v.trim().is_empty());
     let t = match kind {
         Kind::Read | Kind::Write | Kind::Edit | Kind::List => get("path")
@@ -153,6 +198,8 @@ fn derive_title(kind: Kind, fields: &[Field], cwd: &str) -> String {
         Kind::Todo => None,
         // The daemon titles a call "notepad: click e2, type"; while it streams, the app.
         Kind::Desktop => Some(get("app").unwrap_or("screen").to_owned()),
+        // The daemon titles it "github.com: navigate, fill e4"; before that, the first site it opens.
+        Kind::Browser => Some(browser_host(input).unwrap_or_else(|| "browser".to_owned())),
         Kind::Other => ["path", "file_path", "command", "pattern", "url", "query", "name", "description"]
             .iter()
             .find_map(|k| get(k))
@@ -233,6 +280,40 @@ fn numbered_lines(content: &str) -> u64 {
             digits > 0 && t.as_bytes().get(digits) == Some(&b'\t')
         })
         .count() as u64
+}
+
+/// What a paid captcha solve cost: `$0.0015`, `$0.00145`, `$0.12`.
+fn solve_cost(usd: f64) -> String {
+    if !usd.is_finite() || usd <= 0.0 {
+        return "$0".to_owned();
+    }
+    if usd >= 0.01 {
+        return format!("${usd:.2}");
+    }
+    let s = format!("{usd:.5}");
+    format!("${}", s.trim_end_matches('0').trim_end_matches('.'))
+}
+
+/// `metadata.captcha` of a `browser` call: "captcha passed (free)", "captcha solved · $0.0015"...
+fn captcha_stat(c: &Value, theme: &Theme) -> Option<Stat> {
+    let state = c.get("state").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+    let method = c.get("method").and_then(Value::as_str).unwrap_or("auto");
+    Some(match state {
+        "passed" => match method {
+            "solve" => match c.get("cost_usd").and_then(Value::as_f64).filter(|v| *v > 0.0) {
+                Some(cost) => Stat::new(format!("captcha solved · {}", solve_cost(cost)), theme.tool_ok),
+                None => Stat::new("captcha solved", theme.tool_ok),
+            },
+            "handoff" => Stat::new("captcha passed", theme.tool_ok),
+            _ => Stat::new("captcha passed (free)", theme.tool_ok),
+        },
+        "waiting" => Stat::new("captcha waiting", theme.warning),
+        "challenge" => Stat::new("captcha challenge left", theme.warning),
+        "failed" => Stat::new("captcha failed", theme.tool_err),
+        // `captcha` found none on the page.
+        "none" => return None,
+        other => Stat::new(format!("captcha {other}"), theme.dim),
+    })
 }
 
 fn stats(tc: &ToolCallPart, kind: Kind, theme: &Theme) -> Vec<Stat> {
@@ -342,6 +423,39 @@ fn stats(tc: &ToolCallPart, kind: Kind, theme: &Theme) -> Vec<Stat> {
                 out.push(Stat::new(fmt::duration_ms(d), theme.dim));
             }
         }
+        Kind::Browser => {
+            if let Some(m) = meta {
+                if let Some(n) = meta_u64(m, &["actions"]).filter(|n| *n > 0) {
+                    out.push(Stat::new(fmt::plural(n, "action", "actions"), theme.dim));
+                }
+                if let Some(n) = meta_u64(m, &["screenshots"]).filter(|n| *n > 0) {
+                    out.push(Stat::new(fmt::plural(n, "screenshot", "screenshots"), theme.dim));
+                }
+                // Uncaught JavaScript errors the page threw after the call's actions.
+                if let Some(n) = meta_u64(m, &["errors"]).filter(|n| *n > 0) {
+                    out.push(Stat::new(fmt::plural(n, "page error", "page errors"), theme.tool_err));
+                }
+                if let Some(s) = m.get("captcha").and_then(|c| captcha_stat(c, theme)) {
+                    out.push(s);
+                }
+                match meta_str(m, &["handoff"]) {
+                    Some("done") => out.push(Stat::new("handed back", theme.dim)),
+                    Some("solved") => out.push(Stat::new("solved by you", theme.dim)),
+                    Some("timeout") => out.push(Stat::new("hand-off timed out", theme.warning)),
+                    Some("skipped") => out.push(Stat::new("hand-off skipped", theme.dim)),
+                    Some(other) => out.push(Stat::new(format!("hand-off {other}"), theme.dim)),
+                    None => {}
+                }
+                match meta_str(m, &["stopped"]) {
+                    Some("site") => out.push(Stat::new("stopped: new site", theme.warning)),
+                    Some("dialog") => out.push(Stat::new("stopped: dialog", theme.warning)),
+                    _ => {}
+                }
+            }
+            if let Some(d) = duration(tc, meta).filter(|d| *d >= 1000) {
+                out.push(Stat::new(fmt::duration_ms(d), theme.dim));
+            }
+        }
         Kind::WebFetch | Kind::Job | Kind::Other => {
             if let Some(d) = duration(tc, meta).filter(|d| *d >= 1000) {
                 out.push(Stat::new(fmt::duration_ms(d), theme.dim));
@@ -380,7 +494,7 @@ fn header(tc: &ToolCallPart, kind: Kind, ctx: &ToolCtx<'_>, width: usize, fields
                 t.to_owned()
             }
         })
-        .unwrap_or_else(|| derive_title(kind, fields, ctx.cwd));
+        .unwrap_or_else(|| derive_title(kind, fields, ctx.cwd, &tc.input));
     let (title, _) = first_line(&title_src);
     let title = wrap::sanitize(&title).into_owned();
     let name = wrap::sanitize(&tc.name).into_owned();
@@ -502,7 +616,7 @@ fn completed_body(tc: &ToolCallPart, kind: Kind, ctx: &ToolCtx<'_>, width: usize
             }
         }
         Kind::Todo => {}
-        Kind::Task | Kind::Desktop | Kind::Other => {
+        Kind::Task | Kind::Desktop | Kind::Browser | Kind::Other => {
             let rows = if expanded { EXPANDED_ROWS } else { OTHER_ROWS };
             head_rows(&o.content, rows, !expanded, width, theme.tool_output, theme, lines);
         }
@@ -842,5 +956,114 @@ mod tests {
         assert_eq!(Kind::of("bash"), Kind::Shell);
         assert_eq!(Kind::of("mcp__x__y"), Kind::Other);
         assert_eq!(Kind::of("desktop"), Kind::Desktop);
+        assert_eq!(Kind::of("browser"), Kind::Browser);
+    }
+
+    fn call(name: &str, input: &str, state: ToolState, title: Option<&str>, metadata: Value) -> ToolCallPart {
+        ToolCallPart {
+            call_id: "c1".into(),
+            name: name.into(),
+            input: input.into(),
+            state,
+            title: title.map(Into::into),
+            output: Some(codado_core::ToolOutput { metadata, ..Default::default() }),
+            started_at: Some(1_000),
+            ended_at: Some(3_500),
+            extra: Value::Null,
+        }
+    }
+
+    fn stat_texts(tc: &ToolCallPart) -> Vec<String> {
+        stats(tc, Kind::of(&tc.name), &Theme::dark()).into_iter().map(|s| s.text).collect()
+    }
+
+    fn title_of(input: &str) -> String {
+        derive_title(Kind::Browser, &partial_json::string_fields(input), "", input)
+    }
+
+    #[test]
+    fn browser_titles() {
+        // Whole arguments: the first navigate / new_tab, not a url some other action names.
+        let input = r#"{"actions":[{"action":"wait_for","url":"https://late.test/"},{"action":"navigate","url":"https://www.GitHub.com/signup?x=1"}]}"#;
+        assert_eq!(title_of(input), "github.com");
+        assert_eq!(title_of(r#"{"actions":[{"action":"new_tab","url":"http://localhost:5173/"}]}"#), "localhost:5173");
+        assert_eq!(title_of(r#"{"actions":[{"action":"click","ref":"e9"}]}"#), "browser");
+        assert_eq!(title_of(""), "browser");
+        // Still streaming.
+        assert_eq!(
+            title_of(
+                r#"{"tab":"t2","actions":[{"action":"click","ref":"e1","at":[1,2]},{"action":"navigate","url":"https:\/\/docs.rs\/ser"#
+            ),
+            "docs.rs"
+        );
+        assert_eq!(title_of(r#"{"actions":[{"action":"wait_for","url":"https://x.test/"#), "browser");
+        assert_eq!(title_of(r#"{"actions":[{"action":"navi"#), "browser");
+        assert_eq!(url_host("https://user:pw@Sub.Example.com:8443/a?b#c"), "sub.example.com:8443");
+        assert_eq!(url_host("example.org/path"), "example.org");
+    }
+
+    #[test]
+    fn browser_header_keeps_the_daemon_title() {
+        let tc = call(
+            "browser",
+            "{}",
+            ToolState::Completed,
+            Some("github.com: navigate, fill e4, click e9"),
+            serde_json::json!({"actions": 3}),
+        );
+        let theme = Theme::dark();
+        let ctx = ToolCtx { theme: &theme, cwd: r"C:\repo", expanded: false };
+        let (line, _) = header(&tc, Kind::Browser, &ctx, 120, &[]);
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(text.contains("browser github.com: navigate, fill e4, click e9"), "{text}");
+        assert!(text.contains("3 actions"), "{text}");
+        assert!(text.contains("2.5s"), "{text}");
+    }
+
+    #[test]
+    fn browser_stats() {
+        let s = |md: Value| stat_texts(&call("browser", "{}", ToolState::Completed, None, md));
+        assert_eq!(s(serde_json::json!({"actions": 3, "screenshots": 1})), ["3 actions", "1 screenshot", "2.5s"]);
+        assert_eq!(
+            s(serde_json::json!({"actions": 2, "captcha": {"kind": "turnstile", "state": "passed", "method": "auto"}})),
+            ["2 actions", "captcha passed (free)", "2.5s"]
+        );
+        assert_eq!(
+            s(
+                serde_json::json!({"actions": 1, "captcha": {"kind": "recaptcha_v2", "state": "passed", "method": "solve", "cost_usd": 0.0015, "service": "2captcha"}})
+            ),
+            ["1 action", "captcha solved · $0.0015", "2.5s"]
+        );
+        assert_eq!(
+            s(serde_json::json!({"captcha": {"state": "challenge", "method": "auto"}})),
+            ["captcha challenge left", "2.5s"]
+        );
+        assert_eq!(s(serde_json::json!({"captcha": {"state": "waiting"}})), ["captcha waiting", "2.5s"]);
+        assert_eq!(s(serde_json::json!({"actions": 1, "screenshots": 1, "errors": 2})), ["1 action", "1 screenshot", "2 page errors", "2.5s"]);
+        assert_eq!(s(serde_json::json!({"actions": 1, "errors": 1})), ["1 action", "1 page error", "2.5s"]);
+        assert_eq!(
+            s(serde_json::json!({"captcha": {"state": "failed", "method": "solve"}})),
+            ["captcha failed", "2.5s"]
+        );
+        assert_eq!(
+            s(
+                serde_json::json!({"actions": 1, "captcha": {"state": "passed", "method": "handoff"}, "handoff": "solved"})
+            ),
+            ["1 action", "captcha passed", "solved by you", "2.5s"]
+        );
+        assert_eq!(s(serde_json::json!({"handoff": "done"})), ["handed back", "2.5s"]);
+        assert_eq!(s(serde_json::json!({"handoff": "timeout"})), ["hand-off timed out", "2.5s"]);
+        assert_eq!(s(serde_json::json!({"handoff": "skipped"})), ["hand-off skipped", "2.5s"]);
+        assert_eq!(s(serde_json::json!({"actions": 2, "stopped": "site"})), ["2 actions", "stopped: new site", "2.5s"]);
+        assert_eq!(s(serde_json::json!({"actions": ["captcha (free)"], "captcha": {"kind": null, "state": "none", "method": "auto"}})), ["1 action", "2.5s"]);
+        assert_eq!(s(serde_json::json!({"actions": ["click e3"], "stopped": "dialog"})), ["1 action", "stopped: dialog", "2.5s"]);
+        assert_eq!(solve_cost(0.00145), "$0.00145");
+        assert_eq!(solve_cost(0.00299), "$0.00299");
+        assert_eq!(solve_cost(0.12), "$0.12");
+        // Waiting for permission: nothing but that.
+        assert_eq!(
+            stat_texts(&call("browser", "{}", ToolState::AwaitingPermission, None, Value::Null)),
+            ["awaiting permission"]
+        );
     }
 }

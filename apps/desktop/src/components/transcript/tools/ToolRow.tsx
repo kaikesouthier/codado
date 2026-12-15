@@ -7,6 +7,7 @@ import { metadataOf, toolDurationMs, toolMeta, toolTimeoutMs } from '@/lib/tools
 import { useUiValue } from '@/lib/uiState';
 import { cx } from '../../common';
 import { ReadPreview } from './ReadPreview';
+import { safetyReport } from './SafetyCard';
 import { denialNote, headerTarget, isImageRead, stateVerb } from './toolText';
 import { ToolStateSlot } from './ToolStateSlot';
 
@@ -58,6 +59,7 @@ export function StateMeta({ part }: { part: ToolCallPart }) {
     case 'running':
       return <RunningMeta part={part} />;
     case 'denied': {
+      if (safetyReport(part)?.outcome === 'refused') return <span className="tx-meta-note">by a safety limit</span>;
       const note = denialNote(part);
       return (
         <span className="tx-meta-note">

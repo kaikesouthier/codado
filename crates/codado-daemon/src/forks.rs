@@ -113,9 +113,26 @@ fn fork_note(files: &[String], ran_commands: bool) -> Option<String> {
 /// The queued note about a removal, if the removed work calls for one.
 pub(crate) fn queued_removal_note(removed: &[Message], removed_at: i64) -> Option<QueuedMessage> {
     let (files, ran) = work_in(removed);
+    removal_note_message(removal_note(&files, ran)?, removed_at)
+}
+
+/// The queued note about a removal that came with a rewind of the files (docs/CHECKPOINTS_PLAN.md):
+/// it names only the changed files the rewind did not cover (`covered` says which it did); the
+/// rewind's own note names the rest, and the commands.
+pub(crate) fn queued_rewound_removal_note(
+    removed: &[Message],
+    removed_at: i64,
+    covered: &dyn Fn(&str) -> bool,
+) -> Option<QueuedMessage> {
+    let (mut files, _) = work_in(removed);
+    files.retain(|f| !covered(f));
+    removal_note_message(removal_note(&files, false)?, removed_at)
+}
+
+fn removal_note_message(text: String, removed_at: i64) -> Option<QueuedMessage> {
     Some(QueuedMessage {
         id: MessageId::new(),
-        text: removal_note(&files, ran)?,
+        text,
         attachments: Vec::new(),
         delivery: codado_core::Delivery::Queue,
         origin: MessageOrigin::System,
@@ -190,6 +207,9 @@ pub(crate) fn plan_fork(source: &Session, messages: &[Message], req: &ForkReques
             }
         }
     }
+    // A fork of an agent in a git worktree works in that worktree (`meta.agent` is not copied):
+    // the agent's write guard comes along.
+    crate::worktree::inherit(&source.meta, &mut meta);
     // A fork point before the summary's end needs no summary: the raw messages exist, and
     // auto-compaction runs on the next send if they do not fit.
     if let Some(mut c) = CompactionState::from_meta(&source.meta) {
@@ -439,6 +459,26 @@ mod tests {
         assert_eq!(p.session.parent_id.as_ref().unwrap().as_str(), "src");
         assert_eq!(p.session.group_id.as_deref(), Some("g"));
         assert_eq!(p.session.effort, Effort::High);
+        assert!(!meta.contains_key(crate::worktree::GUARD_META_KEY));
+    }
+
+    #[test]
+    fn a_fork_of_an_agent_in_a_worktree_keeps_its_write_guard() {
+        let mut agent = source();
+        agent.cwd = "/wt/1".into();
+        codado_core::protocol::AgentMeta {
+            worktree: Some(codado_core::protocol::AgentWorktree { path: "/wt/1".into(), repo: "/lead".into(), ..Default::default() }),
+            ..Default::default()
+        }
+        .store_in(&mut agent.meta);
+        let p = plan_fork(&agent, &chat(), &req("m6", ForkPosition::After), 50).unwrap();
+        assert!(p.session.meta.get(codado_core::protocol::AGENT_META_KEY).is_none(), "a fork is not an agent");
+        let guards = crate::worktree::guards(&p.session.meta);
+        assert_eq!(guards, crate::worktree::guards(&agent.meta));
+        assert_eq!((guards[0].path.as_str(), guards[0].repo.as_str()), ("/wt/1", "/lead"));
+        // A fork of the fork too.
+        let again = plan_fork(&p.session, &p.messages, &req(p.messages[0].id.as_str(), ForkPosition::After), 60).unwrap();
+        assert_eq!(crate::worktree::guards(&again.session.meta), guards);
     }
 
     #[test]

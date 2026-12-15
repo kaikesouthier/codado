@@ -7,12 +7,14 @@ pub mod ctx;
 pub mod gitcmd;
 pub mod privdir;
 pub mod registry;
+pub mod safety;
 pub mod testing;
 pub mod walk;
 
 mod agents;
 mod args;
 mod ask_user;
+pub mod browser;
 pub mod desktop;
 mod edit;
 mod file_outline;
@@ -24,6 +26,7 @@ mod grep;
 mod jobs;
 pub mod jobjournal;
 mod list;
+pub mod lsp;
 mod netguard;
 mod perm;
 mod process;
@@ -36,32 +39,45 @@ mod web_search;
 mod webfetch;
 mod write;
 
-pub use access::{ToolPolicy, WalkFilter, comparable, is_network_path, is_secret_file, is_within, real_path};
-pub use agents::{AGENT_TOOL_NAMES, AgentDeleteTool, AgentManageTool, AgentReadTool, AgentSendTool, AgentStopTool, AgentWaitTool};
+pub use access::{GitSettings, ToolPolicy, WalkFilter, comparable, is_network_path, is_secret_file, is_within, real_path};
+pub use agents::{
+    AGENT_TOOL_NAMES, AgentBoardTool, AgentDeleteTool, AgentManageTool, AgentMergeTool, AgentReadTool, AgentSendTool, AgentStopTool, AgentWaitTool,
+};
 pub use args::parse_tool_arguments;
 pub use ask_user::AskUserTool;
+pub use browser::{BrowserSettings, BrowserTool};
 pub use desktop::{DesktopSettings, DesktopTool};
 pub use ctx::{
-    AGENTS_UNAVAILABLE, AgentManageAction, AgentManageRequest, AgentTargets, AgentReadRequest, AgentSendRequest, AgentWaitRequest, FileStatus, FileTimes, OutputSink, SubagentKind,
+    AGENTS_UNAVAILABLE, AgentBoardRequest, AgentManageAction, AgentManageRequest, AgentMergeRequest, AgentTargets, AgentReadRequest, AgentSendRequest, AgentWaitRequest, FileStatus, FileTimes, ImageTally, OutputSink, SubagentKind, FileEdit, FileHistory,
     SubagentRequest, SubagentRunner, ToolCtx, WaitUntil, resolve_path_as,
 };
 pub use edit::EditTool;
 pub use file_outline::FileOutlineTool;
 pub use find_symbol::FindSymbolTool;
+pub use fsutil::lock_path;
 pub use git::GitTool;
 pub use glob::GlobTool;
 pub use grep::GrepTool;
 pub use jobs::{JobEvent, JobExit, JobInfo, JobKillTool, JobOutputTool, JobRegistry};
 pub use list::ListTool;
-pub use perm::{shell_pattern, shell_pattern_matches};
+pub use perm::{shell_pattern, shell_pattern_matches, shell_rule_covers};
+pub use process::{ProcessTree, spawn_tree};
 pub use read::ReadTool;
 pub use registry::ToolRegistry;
 pub use shell::ShellTool;
 pub use task::TaskTool;
+pub use text::truncate_middle;
 pub use todo::TodoTool;
 pub use web_search::{Engine as SearchEngine, SearchEndpoints, SearchKey, SearchRuntime, WebSearchTool, test_engine as test_search_engine};
 pub use webfetch::WebFetchTool;
 pub use write::WriteTool;
+
+/// Unified diff of two LF texts as `write` and `edit` show it (at most `max_lines` lines), with
+/// the number of lines added and removed.
+pub fn text_diff(old: &str, new: &str, label: &str, max_lines: usize) -> (String, usize, usize) {
+    let d = fsutil::unified_diff(old, new, label, max_lines);
+    (d.unified, d.added, d.removed)
+}
 
 use async_trait::async_trait;
 use codado_core::chat::ToolSpec;
@@ -109,6 +125,13 @@ pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
 
     fn kind(&self) -> ToolKind;
+
+    /// The kind of this call, for the permission layer: [`Tool::kind`] unless the arguments make
+    /// a read-only tool change something (`task` with a git worktree). `input` is normalized.
+    fn kind_for(&self, input: &Value) -> ToolKind {
+        let _ = input;
+        self.kind()
+    }
 
     /// Short UI label for a call, e.g. the path or the command. `input` may be invalid.
     fn title(&self, input: &Value) -> Option<String>;

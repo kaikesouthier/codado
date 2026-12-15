@@ -9,7 +9,8 @@
 //! 2. names recorded in `CODADO_LOADED_SECRETS` (variables codado loaded from `.env` files) and
 //!    that list itself;
 //! 3. any variable whose name ends like a credential (`*_API_KEY`, `*_TOKEN`, `*_SECRET`,
-//!    `*_PASSWORD`...), unless it is listed in `[shell] env_passthrough`.
+//!    `*_PASSWORD`...) or is one (`TOKEN`, `API_KEY`, `PASSWORD`...), unless it is listed in
+//!    `[shell] env_passthrough`.
 //!
 //! `env_passthrough` never overrides sources 1 and 2.
 
@@ -56,10 +57,11 @@ fn upper(name: &OsStr) -> String {
     name.to_string_lossy().to_uppercase()
 }
 
-/// Whether a variable name looks like a credential (see the module documentation).
+/// Whether a variable name looks like a credential (see the module documentation): it ends with
+/// one of [`SECRET_SUFFIXES`] or is one without the leading `_` (a bare `TOKEN`).
 pub fn looks_like_secret(name: &str) -> bool {
     let name = name.to_uppercase();
-    SECRET_SUFFIXES.iter().any(|s| name.ends_with(s)) || PROVIDER_KEY_VARS.contains(&name.as_str())
+    SECRET_SUFFIXES.iter().any(|s| name.ends_with(s) || name == s[1..]) || PROVIDER_KEY_VARS.contains(&name.as_str())
 }
 
 /// Names (as spelled in the environment) a child must not inherit, given the variables that are
@@ -149,7 +151,11 @@ mod tests {
         for n in ["DEEPSEEK_API_KEY", "my_api_key", "GH_TOKEN", "NPM_TOKEN", "AWS_SESSION_TOKEN", "AWS_SECRET_ACCESS_KEY", "DB_PASSWORD", "CLIENT_SECRET", "GOOGLE_APPLICATION_CREDENTIALS", "OPENAI_API_KEY"] {
             assert!(looks_like_secret(n), "{n}");
         }
-        for n in ["PATH", "HOME", "TOKENIZERS_PARALLELISM", "KEYBOARD", "CODADO_SESSION_ID", "SECRETARY", "RUST_LOG"] {
+        // Bare credential names, with no prefix.
+        for n in ["TOKEN", "token", "API_KEY", "APIKEY", "PASSWORD", "PASSWD", "SECRET", "ACCESS_TOKEN", "ACCESS_KEY", "SECRET_KEY", "PRIVATE_KEY", "CREDENTIALS"] {
+            assert!(looks_like_secret(n), "{n}");
+        }
+        for n in ["PATH", "HOME", "TOKENIZERS_PARALLELISM", "KEYBOARD", "CODADO_SESSION_ID", "SECRETARY", "RUST_LOG", "KEY", "PASS", "TOKENS", "_"] {
             assert!(!looks_like_secret(n), "{n}");
         }
     }

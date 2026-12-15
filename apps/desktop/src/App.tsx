@@ -7,11 +7,13 @@ import { LiveAnnouncer } from './components/app/LiveAnnouncer';
 import { NotificationBridge } from './components/app/NotificationBridge';
 import { ThemeController } from './components/app/ThemeController';
 import { Toasts } from './components/app/Toasts';
+import { UpdateNotice } from './components/app/UpdateNotice';
 import { TooltipProvider } from './components/common';
 import { WatchDialog } from './components/watch/WatchDialog';
 import { installAwayTracker } from './components/empty/away';
 import { ModelPicker } from './components/models/ModelPicker';
 import { CommandPalette } from './components/palette/CommandPalette';
+import { FileRewindHost } from './components/transcript/FileRewindDialog';
 
 /**
  * Root composition (DESIGN.md §3): frame + global overlays. Owner: lane "ui".
@@ -31,7 +33,9 @@ export function App() {
         <CommandPalette />
         <ModelPicker />
         <Toasts />
+        <UpdateNotice />
         <WatchDialog />
+        <FileRewindHost />
         <DropZone />
         <LiveAnnouncer />
       </TooltipProvider>

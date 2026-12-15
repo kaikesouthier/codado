@@ -6,7 +6,7 @@ import type { PermissionRequest, Session, SessionId } from '@/lib/protocol/types
 import { useUiValue } from '@/lib/uiState';
 import { Tooltip } from '../common';
 import { openSession, TRAY_COLLAPSED_KEY, useActivePane, type PaneId } from '../app/route';
-import { PermissionCard } from '../transcript';
+import { PermissionBoundary, PermissionCard } from '../transcript';
 
 /** Requests the tray may show: sessions not on screen (neither pane), oldest first. */
 export function trayRequests(all: readonly PermissionRequest[], onScreen: ReadonlyArray<SessionId | null>): PermissionRequest[] {
@@ -46,7 +46,9 @@ export function ApprovalTray({ currentSessionId, pane = 'main' }: { currentSessi
   if (split && pane !== activePane) return null;
   return (
     <div className="group/tray relative mb-2.5">
-      <PermissionCard request={top} variant="tray" sessionTitle={who.title} agent={who.agent} moreCount={others.length - 1} onOpenSession={() => openSession(top.session_id)} />
+      <PermissionBoundary request={top}>
+        <PermissionCard request={top} variant="tray" sessionTitle={who.title} agent={who.agent} moreCount={others.length - 1} onOpenSession={() => openSession(top.session_id)} />
+      </PermissionBoundary>
       <Tooltip content="Hide to the header (approvals stay pending)" side="left">
         <button
           type="button"

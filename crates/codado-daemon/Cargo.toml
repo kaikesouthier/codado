@@ -11,6 +11,8 @@ codado-provider = { workspace = true }
 codado-tools = { workspace = true }
 codado-store = { workspace = true }
 codado-client = { workspace = true }
+codado-mcp = { workspace = true }
+sha2 = { workspace = true }
 async-trait = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
@@ -22,6 +24,7 @@ tower-http = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
+serde_ignored = { workspace = true }
 toml_edit = { workspace = true }
 url = { workspace = true }
 thiserror = { workspace = true }
@@ -33,7 +36,11 @@ bytes = { workspace = true }
 base64 = { workspace = true }
 image = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
 [dev-dependencies]
+codado-mcp = { workspace = true, features = ["testserver"] }
 tempfile = { workspace = true }
 reqwest = { workspace = true }
 tokio-tungstenite = { workspace = true }

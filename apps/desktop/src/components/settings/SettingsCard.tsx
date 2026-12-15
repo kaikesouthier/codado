@@ -113,8 +113,11 @@ export function useSaveState(): SaveState {
   return useUiValue<SaveState>(SAVE_KEY, 'idle')[0];
 }
 
-/** Run a settings write (autosave): shows "Saving…" → "All changes saved", or a toast on failure. */
-export async function saveSetting<T>(what: string, run: () => Promise<T>): Promise<T | null> {
+/**
+ * Run a settings write (autosave): shows "Saving…" → "All changes saved", or a toast on failure.
+ * With `onError` the failure's message goes there instead of a toast (an editor that shows it inline).
+ */
+export async function saveSetting<T>(what: string, run: () => Promise<T>, onError?: (message: string) => void): Promise<T | null> {
   pending++;
   setUiValue<SaveState>(SAVE_KEY, 'saving');
   try {
@@ -124,7 +127,9 @@ export async function saveSetting<T>(what: string, run: () => Promise<T>): Promi
   } catch (e) {
     pending--;
     setUiValue<SaveState>(SAVE_KEY, 'error');
-    pushToast({ kind: 'error', title: `Couldn't save ${what}`, body: e instanceof Error ? e.message : String(e), ttl: 8000 });
+    const message = e instanceof Error ? e.message : String(e);
+    if (onError) onError(message);
+    else pushToast({ kind: 'error', title: `Couldn't save ${what}`, body: message, ttl: 8000 });
     return null;
   }
 }

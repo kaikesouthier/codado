@@ -35,6 +35,26 @@ pub struct SubagentRequest {
     /// `context: "summary"`: the agent starts with a summary of this session's conversation ahead
     /// of the prompt instead of a blank context. Ignored when continuing an agent.
     pub share_context: bool,
+    /// `worktree`: the agent works in a git worktree of its own (`None`: the session's default,
+    /// `set_agent_options`). Ignored for `explore` agents and when continuing an agent.
+    pub worktree: Option<bool>,
+    /// `carry_changes`: the lead's uncommitted changes are copied into the worktree.
+    pub carry_changes: bool,
+}
+
+/// `agent_merge`: what to do with an agent's git worktree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentMergeRequest {
+    pub agent_id: String,
+    pub action: codado_core::protocol::WorktreeAction,
+}
+
+/// `agent_board`: read the group's board, or post on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentBoardRequest {
+    /// Posts after `since` (a seq), at most `limit`.
+    Read { since: Option<u64>, limit: usize },
+    Post { text: String },
 }
 
 /// `agent_read`: one agent's progress, or (without `agent_id`) every agent of the session.
@@ -155,6 +175,35 @@ pub trait SubagentRunner: Send + Sync {
         let _ = (targets, ctx);
         ToolOutput::error(AGENTS_UNAVAILABLE)
     }
+
+    async fn merge_agent(&self, req: AgentMergeRequest, ctx: ToolCtx) -> ToolOutput {
+        let _ = (req, ctx);
+        ToolOutput::error(AGENTS_UNAVAILABLE)
+    }
+
+    async fn board(&self, req: AgentBoardRequest, ctx: ToolCtx) -> ToolOutput {
+        let _ = (req, ctx);
+        ToolOutput::error(AGENTS_UNAVAILABLE)
+    }
+}
+
+/// One change `write` or `edit` made to a file: its whole content before and what the tool wrote.
+/// The daemon keeps it so the user can rewind the file (docs/CHECKPOINTS_PLAN.md).
+pub struct FileEdit {
+    /// As the tool resolved it.
+    pub path: PathBuf,
+    /// `None`: the file did not exist.
+    pub before: Option<Vec<u8>>,
+    pub after: Vec<u8>,
+}
+
+/// Where `write` and `edit` report the changes they made (see [`FileEdit`]). Called once per change
+/// that happened, after the write, while the tool still holds the path's lock, so a path's changes
+/// arrive in the order they were made. A change that did not happen (an error, identical content)
+/// is not reported. Recording never fails the call: an implementation logs its own errors.
+#[async_trait]
+pub trait FileHistory: Send + Sync {
+    async fn record(&self, edit: FileEdit);
 }
 
 /// What the agent tools answer where no session can start or reach agents.
@@ -188,6 +237,32 @@ pub struct ToolCtx {
     pub subagent: Option<Arc<dyn SubagentRunner>>,
     /// User note or answer (e.g. from permission response / ask_user).
     pub user_note: Option<String>,
+    /// The session's permission mode when the call was approved (the `browser` tool stops a call
+    /// whose page wanders onto a site it was not approved for, except in auto mode).
+    pub mode: codado_core::PermissionMode,
+    /// Keeps what `write` and `edit` replace, for rewinding (`None`: nothing is kept).
+    pub history: Option<Arc<dyn FileHistory>>,
+    /// The images of the conversation the model is sent, as the call started (filled for
+    /// `desktop` calls): `desktop` sends only the changed part of a window while the full image
+    /// that part belongs to is surely still among them.
+    pub images: ImageTally,
+}
+
+/// Image attachments in the part of a conversation the model is sent: how many, and about how
+/// many bytes of base64 they take in a request. Grows as images come in; a conversation cut short
+/// (compaction, removed messages) has fewer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImageTally {
+    pub count: u64,
+    pub bytes: u64,
+}
+
+impl ImageTally {
+    /// Counts one more image of `size` bytes (in a request, base64: 4 bytes for every 3).
+    pub fn add(&mut self, size: u64) {
+        self.count += 1;
+        self.bytes += size.div_ceil(3) * 4;
+    }
 }
 
 impl ToolCtx {

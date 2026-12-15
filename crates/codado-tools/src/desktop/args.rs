@@ -186,6 +186,51 @@ impl Action {
             },
         }
     }
+
+    /// The line for the permission prompt: like `label`, but typed text and set values are shown
+    /// whole (up to `PROMPT_TEXT` characters), with every Enter and Tab visible.
+    pub fn prompt_label(&self) -> String {
+        let (what, text) = match self {
+            Action::Type { text } => ("type".to_owned(), text),
+            Action::SetValue { r, value } => (format!("set {r} to"), value),
+            _ => return self.label(),
+        };
+        let count = text.chars().count();
+        let more = if count > PROMPT_TEXT { format!(" ({count} characters)") } else { String::new() };
+        format!("{what} \"{}\"{more}", visible(text, PROMPT_TEXT))
+    }
+}
+
+/// Characters of typed text the permission prompt shows.
+pub const PROMPT_TEXT: usize = 400;
+
+/// Text as the permission prompt shows it: a line break (it presses Enter) as ⏎, a Tab as ⇥,
+/// other control and invisible formatting characters as �; cut after `max` characters with "…".
+pub fn visible(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars().peekable();
+    let mut n = 0;
+    while let Some(c) = chars.next() {
+        if n == max {
+            out.push('…');
+            break;
+        }
+        n += 1;
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('⏎');
+            }
+            '\n' => out.push('⏎'),
+            '\t' => out.push('⇥'),
+            '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}' => out.push('\u{fffd}'),
+            c if c.is_control() => out.push('\u{fffd}'),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,6 +254,9 @@ pub struct Batch {
     pub actions: Vec<(Action, bool)>,
     /// Attach a screenshot of the end state.
     pub screenshot: bool,
+    /// The call asked for that screenshot itself (its last action is `screenshot`): the whole
+    /// target, even after actions (which otherwise attach only the part that changed).
+    pub full_screenshot: bool,
 }
 
 impl Batch {
@@ -238,6 +286,9 @@ impl Batch {
         }
         o.insert("actions".into(), Value::Array(self.actions.iter().map(|(a, s)| action_json(a, *s)).collect()));
         o.insert("screenshot".into(), json!(self.screenshot));
+        if self.full_screenshot {
+            o.insert("full_screenshot".into(), json!(true));
+        }
         Value::Object(o)
     }
 }
@@ -657,14 +708,17 @@ pub fn parse(input: &Value) -> Result<Batch, String> {
     let only_lists = !actions.is_empty() && actions.iter().all(|(a, _)| matches!(a, Action::Apps | Action::Windows | Action::Elements { .. }));
     let ends_with_shot = matches!(actions.last(), Some((Action::Screenshot, _)));
     let mut screenshot = get(&o, &["screenshot", "return_screenshot", "capture"]).and_then(as_bool).unwrap_or(!only_lists);
+    let mut full_screenshot = get(&o, &["full_screenshot"]).and_then(as_bool).unwrap_or(false);
     if ends_with_shot {
         actions.pop();
         screenshot = true;
+        full_screenshot = true;
     }
+    let full_screenshot = full_screenshot && screenshot;
     if actions.iter().any(|(a, _)| *a == Action::Apps) && app.is_some() {
         return Err("Error: `apps` lists every app with an open window; call it without `app`.".to_owned());
     }
-    Ok(Batch { app, window, monitor, coords, actions, screenshot })
+    Ok(Batch { app, window, monitor, coords, actions, screenshot, full_screenshot })
 }
 
 #[cfg(test)]
@@ -710,6 +764,12 @@ mod tests {
         assert!(b.only_lists_apps());
         let b = parse(&json!({"app": "x", "actions": ["screenshot"]})).unwrap();
         assert!(b.actions.is_empty() && b.screenshot);
+        // A trailing screenshot action asks for the whole target, after actions too.
+        let b = parse(&json!({"app": "x", "actions": [{"action": "key", "keys": "a"}, "screenshot"]})).unwrap();
+        assert!(b.screenshot && b.full_screenshot && b.actions.len() == 1);
+        assert_eq!(parse(&b.to_json()).unwrap(), b, "kept by the canonical form");
+        let b = parse(&json!({"app": "x", "actions": [{"action": "key", "keys": "a"}]})).unwrap();
+        assert!(b.screenshot && !b.full_screenshot);
         let b = parse(&json!({"app": "x", "actions": [{"action": "click", "ref": "[e3]"}], "screenshot": false})).unwrap();
         assert!(!b.screenshot && b.acts());
         assert_eq!(parse(&json!({"app": "x", "coords": "norm1000"})).unwrap().coords, Coords::Norm1000);

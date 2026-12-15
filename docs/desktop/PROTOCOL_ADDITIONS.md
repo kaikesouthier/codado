@@ -38,8 +38,9 @@ rests and the cache, and spends a search on engines that charge.
 ### get_config / update_config / set_api_key / test_provider — Settings
 ```jsonc
 { "type": "get_config" } → { "config": ConfigView }
-{ "type": "update_config", "patch": { "default_model": "openrouter/z-ai/glm-5.3", "ui": { "theme": "dark" } } }
+{ "type": "update_config", "patch": { "default_model": "openrouter/z-ai/glm-5.3", "ui": { "theme": "dark" } }, "base_revision": 3 }
   → { "config": ConfigView }        // JSON merge-patch on config.toml; api keys rejected here
+{ "type": "dismiss_config_notice", "id": "loosened" } → { "config": ConfigView }
 { "type": "set_api_key", "provider": "openrouter", "key": "sk-or-…" }   // key null = remove
   → { "provider": "openrouter", "has_api_key": true, "api_key_hint": "sk-or-…b1a" }
 { "type": "test_provider", "provider": "deepseek" }
@@ -53,6 +54,42 @@ sent back to any client, logged, or included in events.
 
 `Config.ui` gains `theme: "dark" | "light" | "system"` (default **"dark"**), `font_size: u8`
 (default 14), `notifications: bool` (default true). Unknown ui keys are preserved.
+
+**Edits by hand** (`crates/codado-daemon/src/config_watch.rs`). config.toml is read again when it
+changes (checked every second, and before every settings command), so a hand edit applies without a
+restart and every client hears `config_updated`. Everything applies to what comes next except
+`[webfetch]`, which waits for the next start (logged); a new `[shell]` program runs the next
+command, and the shell tool's description names it from the next start. A new version applies only
+once it has settled (read the same twice; a client's check reads it again after 200 ms), and a file
+that suddenly became empty only after it stayed so for 3 seconds (an editor truncating it before it
+writes). A file that does not parse keeps the running settings, and `update_config` refuses to write
+over it until it is fixed. A change is made on exactly the text the settings in effect were parsed
+from: when config.toml on disk is another version not applied yet, `update_config` (and the
+provider and MCP server commands) answer `stale` ("try again in a moment") and write nothing.
+`ConfigView.revision` moves on with every change that reaches the daemon, and is always read with
+the configuration it belongs to; an `update_config` with `base_revision` (optional) is refused
+`stale` when the settings moved since, so a client rebuilds a list change on the settings as they
+are now instead of dropping what a hand edit added.
+`ConfigView.notices` (`{id, kind, title, items, at}`, kind `loosened` | `unknown_keys` | `invalid`)
+are what the user should know about the file. `loosened` (id `loosened`) is one standing notice: every
+safety-relevant setting that is less strict than the ones the user last acknowledged (changes made
+through a client are acknowledged as they are made; dismissing the notice acknowledges the settings
+in effect; kept in the store, so it survives restarts), including another program, arguments,
+environment, folder, address or headers for the shell, a language server, a provider or an MCP
+server (compared as SHA-256 fingerprints, never shown). `unknown_keys` lists keys the parser ignored
+(collected while it parses, whatever their value, with a "did you mean"), `invalid` an edit that does
+not parse. Each stays until `dismiss_config_notice`. The writes follow a symbolic link to config.toml
+and replace the file it points at, keeping the link; a `.env` that is a link is replaced by a file of
+codado's own (keys are never written where a link points).
+
+`hello.features` has `safety_exact` when `safety.allow` entries may be `{category, exact_command}`:
+one command matched exactly as written, never as a prefix (a trailing ` *` is part of it). A client
+sends one only to such a daemon; an older daemon sees an entry with neither `command` nor `host`,
+which it refuses and which covers nothing. Unknown keys in an entry are refused, so no entry can
+mean more than its sender meant.
+
+`hello` carries `app_container` when the daemon runs inside a packaged (MSIX) Windows app: such an
+app has its own copy of AppData, so that daemon reads another config.toml and keeps other sessions.
 
 ### search_sessions
 ```jsonc
@@ -205,7 +242,8 @@ the dependent UI instead of breaking it.
 Everything above is implemented in codado-daemon (typed in `codado_core::protocol` /
 `codado_core::config`, helpers in codado-client). Details a client can rely on:
 - Errors: an unknown command type → `unknown_command`; a known type with bad fields →
-  `bad_request`; `forbidden_field` (update_config), `provider_not_found` (set_api_key,
+  `bad_request`; `forbidden_field` (update_config), `stale` (update_config with an old
+  `base_revision`), `provider_not_found` (set_api_key,
   test_provider), `not_found` (a queued message already delivered or removed, an unknown allow
   rule id), `invalid` (bad values: a key that fails validation, an empty queued text, a relative or
   protected directory for list_files, a malformed patch value), `session_not_found`.
@@ -569,3 +607,32 @@ brings them back; refused (`invalid`) while any of them runs, `session_not_found
 Archiving is not activity: `updated_at` does not move. `list_sessions` still returns archived sessions
 (marked) and search still finds them; clients leave them out of their default lists. The desktop shows
 them under Sidebar › Group and sort › Archived sessions; the TUI leaves them out.
+
+## The browser in the app (2026-12-14)
+
+Per connection, never stored or broadcast (design: [../BROWSER_PLAN.md](../BROWSER_PLAN.md) §11).
+
+```jsonc
+// This client shows browser pages in a pane (dock) or not; where it is (physical px on Windows).
+// Re-sent after every hello: the claim lasts for the connection.
+{ "type": "browser_client", "dock": true, "home": { "x": 1200, "y": 700 } }          // -> {}
+// One live view per connection; session_id null stops it. tab null: follow the agent's tab.
+{ "type": "browser_view", "session_id": "ses_…", "tab": null, "width": 720, "height": 900, "scale": 1.5 }
+                                                                     // -> BrowserViewState
+{ "type": "browser_view_ack", "frame": 7 }                           // -> {}; the next frame waits for it
+{ "type": "browser_input", "session_id": "ses_…", "tab": null,
+  "input": { "kind": "mouse", "action": "down", "x": 412.5, "y": 233, "button": "left",
+             "buttons": 1, "click_count": 1, "modifiers": 0 } }      // -> {} or an error
+  // kinds: mouse (move|down|up), wheel {delta_x, delta_y}, key {action, key, code, key_code,
+  // text, location, repeat}, text, navigate {url}, back, forward, reload, stop,
+  // dialog {accept, text}; modifiers: Alt 1, Ctrl 2, Meta 4, Shift 8; x, y in the page's CSS px
+{ "type": "browser_window", "session_id": "ses_…", "popped": true }  // -> BrowserViewState
+```
+
+Events, only to the connection that holds the view: `browser_frame { session_id, tab, frame,
+data (base64 JPEG), width, height (the page's CSS size the picture covers) }` and
+`browser_view_state { state }`, where `BrowserViewState` is `{ session_id, running, tabs: [{ name,
+title, url, private }], current, viewing, headless, docked, popped, busy, handoff, dialog: { kind,
+message } | null }`. Older daemons answer `unknown_command`: the app logs it, the browser stays its
+own window (nothing parks it) and the pane stays empty. The app's choice is Settings › Browser ›
+*Show the browser* (`browserPane`: `app` or `window`; `window` sends `dock: false`).

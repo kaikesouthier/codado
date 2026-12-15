@@ -53,6 +53,13 @@ pub fn command(dir: &Path) -> tokio::process::Command {
         "log.showSignature=false".to_owned(),
         "credential.helper=".to_owned(),
         "safe.bareRepository=explicit".to_owned(),
+        // Never sign: a commit or merge would run the signature program the configuration names.
+        "commit.gpgSign=false".to_owned(),
+        "tag.gpgSign=false".to_owned(),
+        "gpg.program=false".to_owned(),
+        "gpg.ssh.program=false".to_owned(),
+        "gpg.x509.program=false".to_owned(),
+        "gpg.ssh.defaultKeyCommand=false".to_owned(),
     ] {
         cmd.arg("-c").arg(setting);
     }
@@ -95,10 +102,38 @@ pub fn trusted_root(dir: &Path, config: &GitConfig) -> Option<PathBuf> {
 /// `GIT_CEILING_DIRECTORIES` names `root`'s parent, so git does not search there or above.
 pub fn confine(cmd: &mut tokio::process::Command, root: &Path) {
     let Some(parent) = root.parent().filter(|p| !p.as_os_str().is_empty()) else { return };
-    let ceiling = parent.to_string_lossy();
+    ceiling(cmd, parent);
+}
+
+/// Keeps git's repository discovery below the home folder: a repository there or above it (a
+/// dotfiles repository in the home folder) is never taken for the repository of a folder inside
+/// it. A command started in the home folder itself still finds a repository there: callers that
+/// must not use one check the top level with [`is_home_or_above`].
+pub fn below_home(cmd: &mut tokio::process::Command) {
+    if let Some(home) = crate::access::home_dir().filter(|h| h.is_absolute()) {
+        ceiling(cmd, &home);
+    }
+}
+
+/// `GIT_CEILING_DIRECTORIES=<dir>`: git does not search `dir` or above for a repository (it still
+/// looks in the folder it starts in).
+fn ceiling(cmd: &mut tokio::process::Command, dir: &Path) {
+    let ceiling = dir.to_string_lossy();
     // Git compares its own forward-slash form on Windows.
     let ceiling = if cfg!(windows) { ceiling.replace('\\', "/") } else { ceiling.into_owned() };
     cmd.env("GIT_CEILING_DIRECTORIES", ceiling);
+}
+
+/// Whether `dir` is the home folder, a folder above it, or the root of a file system (a drive, a
+/// share): never one project. Neither a repository top an agent's worktree is cut from nor a folder
+/// whose language servers may run (they would run the code of every project below it). Symlinks
+/// are followed on both sides.
+pub fn is_home_or_above(dir: &Path) -> bool {
+    let real = crate::real_path(dir);
+    if real.parent().is_none() {
+        return true;
+    }
+    crate::access::home_dir().is_some_and(|home| crate::is_within(&crate::real_path(&home), &real))
 }
 
 #[cfg(test)]
@@ -120,6 +155,11 @@ mod tests {
             "core.quotepath=off",
             "credential.helper=",
             "column.ui=never",
+            "commit.gpgSign=false",
+            "tag.gpgSign=false",
+            "gpg.program=false",
+            "gpg.ssh.program=false",
+            "gpg.x509.program=false",
         ] {
             assert!(has(setting), "missing -c {setting}: {args:?}");
         }
@@ -158,5 +198,24 @@ mod tests {
         let ceiling = cmd.as_std().get_envs().find(|(k, _)| *k == "GIT_CEILING_DIRECTORIES").and_then(|(_, v)| v);
         let expected = crate::real_path(dir.path()).to_string_lossy().replace('\\', if cfg!(windows) { "/" } else { "\\" });
         assert_eq!(ceiling.map(|v| v.to_string_lossy().into_owned()), Some(expected));
+    }
+
+    #[test]
+    fn the_home_folder_its_ancestors_and_roots_are_never_one_project() {
+        let root = if cfg!(windows) { Path::new(r"C:\") } else { Path::new("/") };
+        assert!(is_home_or_above(root));
+        #[cfg(windows)]
+        assert!(is_home_or_above(Path::new(r"\\server\share")));
+        if let Some(home) = crate::access::home_dir() {
+            assert!(is_home_or_above(&home));
+            assert!(is_home_or_above(home.parent().unwrap_or(&home)));
+            assert!(!is_home_or_above(&home.join("projects").join("app")));
+            let mut cmd = command(&home);
+            below_home(&mut cmd);
+            let ceiling = cmd.as_std().get_envs().find(|(k, _)| *k == "GIT_CEILING_DIRECTORIES").and_then(|(_, v)| v);
+            assert!(ceiling.is_some());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!is_home_or_above(dir.path()));
     }
 }

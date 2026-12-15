@@ -23,11 +23,18 @@
 //! question itself, and the user's answer comes back as the approval's note. It never runs without
 //! the user having seen it, and read-only mode does not refuse it (it changes nothing).
 //!
-//! In every mode, `auto` included, a shell command that reaches codado's own data or settings (its
-//! database, blobs, configuration, keys) asks, allow-once only, and no rule allows it (see
+//! A shell command that reaches codado's own data or settings (its database, blobs,
+//! configuration, keys) asks, allow-once only, and no rule allows it (see
 //! [`shell_reaches_codado`]): the daemon owns them, and a model editing its database behind it
-//! (to delete sessions in bulk, say) corrupts what every session sees. Read-only mode refuses it
-//! like any shell command.
+//! (to delete sessions in bulk, say) corrupts what every session sees. In `auto` the turn's
+//! decision refuses it instead, unless `[safety] auto_waits` (`turn::decide`, judged like the
+//! safety limits' own codado hits). Read-only mode refuses it like any shell command.
+//!
+//! An MCP tool's call has no target paths (what the server does with its arguments is its own
+//! business), so its arguments are read for paths, `file:` URLs and command lines that reach
+//! codado's data or settings, through nested arrays and objects, however they are spelled
+//! (`mcp_guard`): such a call asks the same way, and is refused in `auto` unless `auto_waits`. A
+//! tool the user marked read-only asks in read-only mode too (never runs without the question).
 
 use codado_core::PermissionMode;
 use codado_core::config::{NetworkPolicy, PermissionsConfig};
@@ -116,6 +123,41 @@ pub(crate) struct Check<'a> {
     pub settings: &'a PermissionsConfig,
 }
 
+/// A call as it was judged, kept with its permission prompt so that "allow always" on another
+/// prompt answers this one only when the rules then allow this very call
+/// (`SessionShared::resolve_permission`).
+pub(crate) struct Judged {
+    pub mode: PermissionMode,
+    pub tool: String,
+    pub kind: ToolKind,
+    pub input: Value,
+    pub pattern: Option<String>,
+    pub cwd: PathBuf,
+    pub targets: Option<Vec<PathBuf>>,
+    pub network: Option<NetworkTarget>,
+    pub policy: std::sync::Arc<ToolPolicy>,
+    pub settings: PermissionsConfig,
+}
+
+impl Judged {
+    /// Whether `rules` allow the call: [`evaluate`] again, with them.
+    pub fn allowed_by(&self, rules: &[PermissionRule]) -> bool {
+        evaluate(&Check {
+            mode: self.mode,
+            tool: &self.tool,
+            kind: self.kind,
+            input: &self.input,
+            pattern: self.pattern.as_deref(),
+            cwd: &self.cwd,
+            rules,
+            targets: self.targets.as_deref(),
+            network: self.network.as_ref(),
+            policy: &self.policy,
+            settings: &self.settings,
+        }) == Verdict::Allow
+    }
+}
+
 fn is_edit_tool(tool: &str) -> bool {
     matches!(tool, "write" | "edit")
 }
@@ -148,6 +190,26 @@ pub(crate) fn evaluate(c: &Check<'_>) -> Verdict {
         && let Some(why) = shell_reaches_codado(c)
     {
         return Verdict::AskOnce(Some(why));
+    }
+    // A mutating MCP tool in read-only mode is refused below, like any mutating tool.
+    if codado_mcp::names::server_of(c.tool).is_some()
+        && !(c.mode == PermissionMode::ReadOnly && c.kind == ToolKind::Mutating)
+        && crate::mcp_guard::reaches_codado(c.input, c.policy, c.cwd)
+    {
+        return Verdict::AskOnce(Some(MCP_CODADO_DATA_NOTE.to_owned()));
+    }
+    if family(c.tool) == codado_tools::browser::NAME {
+        return evaluate_browser(c);
+    }
+    // `desktop` without `app` works on the whole screen: refused in every mode while the user
+    // turned that off (Settings › Desktop control), with the apps it may name instead.
+    if family(c.tool) == codado_tools::desktop::NAME
+        && c.mode != PermissionMode::ReadOnly
+        && codado_tools::desktop::wants_whole_screen(c.input)
+        && let config = c.policy.desktop.get()
+        && !config.whole_screen
+    {
+        return Verdict::Deny(codado_tools::desktop::whole_screen_refusal(&config));
     }
     if c.mode == PermissionMode::Auto {
         return Verdict::Allow;
@@ -243,23 +305,32 @@ const CODADO_DIR_SPELLINGS: &[&str] = &[
 fn shell_reaches_codado(c: &Check<'_>) -> Option<String> {
     let protected = &c.policy.protected;
     let workdir_inside = c.targets.into_iter().flatten().any(|t| protected.iter().any(|p| is_within(t, p)));
-    let text = guard_text(c.input.get("command").and_then(Value::as_str).unwrap_or_default());
-    let mut named = workdir_inside || text.contains("codado.db");
-    if !named {
-        let mut needles: Vec<String> = CODADO_DIR_SPELLINGS.iter().map(|s| (*s).to_owned()).collect();
-        for p in protected {
-            let spelled = guard_text(&p.to_string_lossy());
-            // `c:/users/...` is `/c/users/...` in Git Bash and MSYS.
-            if let Some((drive, rest)) = spelled.split_once(":/")
-                && drive.len() == 1
-            {
-                needles.push(format!("/{drive}/{rest}"));
-            }
-            needles.push(spelled);
-        }
-        named = needles.iter().any(|n| !n.is_empty() && names_dir(&text, n));
-    }
+    let named = workdir_inside || names_codado(c.input.get("command").and_then(Value::as_str).unwrap_or_default(), &codado_needles(protected));
     named.then(|| CODADO_DATA_NOTE.to_owned())
+}
+
+/// The spellings of codado's directories [`names_codado`] looks for: the usual ones, and the
+/// protected locations of [`ToolPolicy`] in Windows and MSYS spelling.
+fn codado_needles(protected: &[PathBuf]) -> Vec<String> {
+    let mut needles: Vec<String> = CODADO_DIR_SPELLINGS.iter().map(|s| (*s).to_owned()).collect();
+    for p in protected {
+        let spelled = guard_text(&p.to_string_lossy());
+        // `c:/users/...` is `/c/users/...` in Git Bash and MSYS.
+        if let Some((drive, rest)) = spelled.split_once(":/")
+            && drive.len() == 1
+        {
+            needles.push(format!("/{drive}/{rest}"));
+        }
+        needles.push(spelled);
+    }
+    needles.retain(|n| !n.is_empty());
+    needles
+}
+
+/// Whether `text` names codado's data or settings: the database file, or one of `needles`.
+fn names_codado(text: &str, needles: &[String]) -> bool {
+    let text = guard_text(text);
+    text.contains("codado.db") || needles.iter().any(|n| names_dir(&text, n))
 }
 
 /// The note of the prompt [`shell_reaches_codado`] asks with (for the user). Recognized exactly by
@@ -276,9 +347,32 @@ pub(crate) const CODADO_DATA_DENIED_HINT: &str = "That command reached codado's 
      running agent), agent_manage { all: \"finished\", action: \"archive\" } puts them away instead, and agent_read \
      lists them.";
 
-/// Whether `verdict` is the prompt of the codado-data shell guard.
+/// The note of the prompt an MCP call whose arguments name codado's data asks with
+/// (`mcp_guard::reaches_codado`).
+pub(crate) const MCP_CODADO_DATA_NOTE: &str = "This call's arguments name codado's own data or settings (its configuration, \
+     keys, database or sessions). The MCP server could read or change them, and a change to codado's settings takes effect \
+     without passing through Settings. Allow it only if you meant it.";
+
+/// What the model is told when the user denies (or `auto` refuses) that call.
+pub(crate) const MCP_CODADO_DATA_DENIED_HINT: &str = "That call's arguments named codado's own data or settings (its \
+     configuration, keys, database or sessions), which you must not read or change through an MCP tool. codado's \
+     settings are the user's to change, in Settings.";
+
+/// The note `verdict` carries, alone or after a safety limit's line (`safety::combine` puts that
+/// on top), is `note`.
+fn has_note(verdict: &Verdict, note: &str) -> bool {
+    matches!(verdict, Verdict::AskOnce(Some(n)) if n == note || n.ends_with(&format!("\n\n{note}")))
+}
+
+/// Whether `verdict` is the prompt of the codado-data guard, for a shell command or an MCP call.
 pub(crate) fn is_codado_data_guard(verdict: &Verdict) -> bool {
-    matches!(verdict, Verdict::AskOnce(Some(note)) if note == CODADO_DATA_NOTE)
+    has_note(verdict, CODADO_DATA_NOTE) || has_note(verdict, MCP_CODADO_DATA_NOTE)
+}
+
+/// What the model is told when the codado-data guard's call is denied: the shell's hint (what to
+/// use instead), or the MCP one.
+pub(crate) fn codado_data_denied_hint(verdict: &Verdict) -> &'static str {
+    if has_note(verdict, MCP_CODADO_DATA_NOTE) { MCP_CODADO_DATA_DENIED_HINT } else { CODADO_DATA_DENIED_HINT }
 }
 
 fn evaluate_mutating(c: &Check<'_>, paths: &[PathBuf]) -> Verdict {
@@ -305,6 +399,52 @@ fn evaluate_mutating(c: &Check<'_>, paths: &[PathBuf]) -> Verdict {
     }
     let note = outside.first().map(|p| format!("{} is outside the session directory {}.", p.display(), c.cwd.display()));
     Verdict::Ask(note)
+}
+
+/// `browser`: never in read-only mode; a hand-off (the user's turn in the window) asks in every
+/// mode; an upload of a credential or protected file asks in every mode; otherwise auto mode
+/// runs it. In the ask modes a paid captcha solve, a saved or new password and an upload ask every
+/// time, and browsing asks per site (`site:<registrable domain>`, remembered by "allow always";
+/// a call touching several sites needs each of them granted).
+fn evaluate_browser(c: &Check<'_>) -> Verdict {
+    if c.mode == PermissionMode::ReadOnly {
+        return Verdict::Deny(
+            "Error: the session is in read-only mode, so the browser is not available. Do not retry; use webfetch to read a page, or ask the user to switch the permission mode."
+                .to_owned(),
+        );
+    }
+    let special = codado_tools::browser::special(c.input);
+    if special.handoff {
+        return Verdict::AskOnce(None);
+    }
+    let uploads: Vec<PathBuf> = c.targets.unwrap_or_default().to_vec();
+    if let Some(p) = uploads.iter().find(|p| is_network_path(p)) {
+        return Verdict::AskOnce(Some(format!(
+            "{} is a network or device path: reading it to upload contacts another machine (with your Windows credentials) or a device.",
+            p.display()
+        )));
+    }
+    let real = real_targets(&uploads);
+    if let Some((p, why)) = real.iter().find_map(|p| c.policy.read_sensitivity(p).or_else(|| c.policy.write_protection(p)).map(|w| (p, w))) {
+        return Verdict::AskOnce(Some(format!("{} {why}. The browser would upload it to the page.", p.display())));
+    }
+    if c.mode == PermissionMode::Auto {
+        return Verdict::Allow;
+    }
+    if special.pays || special.login || !uploads.is_empty() {
+        return Verdict::AskOnce(None);
+    }
+    let Some(wanted) = c.pattern else {
+        // Touches no site: listing tabs or downloads, waiting, switching or closing tabs need
+        // nothing. A call that reads or acts on a page whose site cannot be named (a tab that is
+        // still loading, an address of no site) is asked about, once.
+        return if special.reads_page { Verdict::AskOnce(None) } else { Verdict::Allow };
+    };
+    let granted: Vec<&str> = c.rules.iter().filter(|r| family(&r.tool) == codado_tools::browser::NAME).flat_map(|r| r.pattern.split_whitespace()).collect();
+    if granted.contains(&"*") || wanted.split_whitespace().all(|site| granted.contains(&site)) {
+        return Verdict::Allow;
+    }
+    Verdict::Ask(None)
 }
 
 fn evaluate_read_only(c: &Check<'_>, paths: &[PathBuf]) -> Verdict {
@@ -366,6 +506,12 @@ fn evaluate_network(c: &Check<'_>, net: &NetworkTarget) -> Verdict {
 
 /// Whether a remembered rule covers this call.
 fn rules_allow(c: &Check<'_>, paths: &[PathBuf]) -> bool {
+    // An MCP tool: allowed for itself (`mcp__s__t`, `*`), or with every tool of its server
+    // (`mcp__s__*`, `*`). Server names never contain `__`, so a server's rule never covers another.
+    if let Some(server) = codado_mcp::names::server_of(c.tool) {
+        let everything = codado_mcp::names::server_pattern(server);
+        return c.rules.iter().any(|r| r.pattern == "*" && (r.tool == c.tool || r.tool == everything));
+    }
     let fam = family(c.tool);
     let rules: Vec<&PermissionRule> = c.rules.iter().filter(|r| family(&r.tool) == fam).collect();
     if rules.is_empty() {
@@ -373,12 +519,14 @@ fn rules_allow(c: &Check<'_>, paths: &[PathBuf]) -> bool {
     }
     if c.tool == "shell" {
         // One matcher decides, and the call may not run somewhere outside the session directory
-        // or on a network path (a rule was approved for the command, not for where it runs).
+        // or on a network path (a rule was approved for the command, not for where it runs). A
+        // prefix rule does not cover risky options or paths outside the folder (`shell_rule_covers`).
         let Some(command) = c.input.get("command").and_then(Value::as_str) else { return false };
         if paths.iter().any(|p| !is_within(p, c.cwd)) {
             return false;
         }
-        return rules.iter().any(|r| codado_tools::shell_pattern_matches(&r.pattern, command));
+        let dir = paths.first().map_or(c.cwd, PathBuf::as_path);
+        return rules.iter().any(|r| codado_tools::shell_rule_covers(&r.pattern, command, dir, c.cwd));
     }
     if c.network.is_some() {
         return false;
@@ -410,24 +558,46 @@ fn resolve_rule_path(pattern: &str, cwd: &Path) -> PathBuf {
     real_path(&resolve_path_as(cwd, pattern, false))
 }
 
-/// A path rule matches the exact path, or everything below it when it ends in a separator or `**`.
+/// A path rule matches exactly the path it names, never what lies below it: "allow always" was
+/// answered for one file or folder. A rule with wildcard characters matches nothing (none is
+/// stored, see [`rememberable`]).
 fn path_matches(pattern: &str, path: &Path, cwd: &Path) -> bool {
-    let (base, recursive) = match pattern.strip_suffix("**").or_else(|| pattern.strip_suffix("*")) {
-        Some(b) => (b, true),
-        None => match pattern.strip_suffix(['/', '\\']) {
-            Some(b) => (b, true),
-            None => (pattern, false),
-        },
-    };
-    let base = base.trim_end_matches(['/', '\\']);
-    let rule = comparable(&resolve_rule_path(if base.is_empty() { "/" } else { base }, cwd));
-    let target = comparable(path);
-    if recursive { target.len() >= rule.len() && target[..rule.len()] == rule[..] } else { target == rule }
+    !pattern.contains(['*', '?']) && comparable(&resolve_rule_path(pattern, cwd)) == comparable(path)
+}
+
+/// Tools whose remembered patterns are paths.
+fn is_path_family(tool: &str) -> bool {
+    matches!(family(tool), "edit" | "read" | "file_outline" | "find_symbol" | "grep" | "list" | "glob")
+}
+
+/// Whether "allow always" may remember `pattern` for `tool`. Never a path with wildcard characters:
+/// `C:\Users\me\*` names no file, and a rule must grant exactly what the prompt showed. Such a
+/// call is offered allow-once only.
+pub(crate) fn rememberable(tool: &str, pattern: &str) -> bool {
+    !(is_path_family(tool) && pattern.contains(['*', '?']))
+}
+
+/// Takes the path rules with wildcard characters out of a session's stored rules (an older daemon
+/// stored them, and matched everything below them); returns how many it took out.
+pub(crate) fn drop_wildcard_path_rules(meta: &mut Value) -> usize {
+    let Some(rules) = meta.get_mut(crate::session::META_RULES).and_then(Value::as_array_mut) else { return 0 };
+    let before = rules.len();
+    rules.retain(|r| {
+        let (tool, pattern) = (r.get("tool").and_then(Value::as_str), r.get("pattern").and_then(Value::as_str));
+        !matches!((tool, pattern), (Some(t), Some(p)) if !rememberable(t, p))
+    });
+    before - rules.len()
 }
 
 /// What `allow_always` stores for a request: paths are made absolute so the rule survives
 /// relative spellings; other patterns are kept as the tool reported them.
 pub(crate) fn rule_for(tool: &str, pattern: &str, cwd: &Path) -> PermissionRule {
+    // An MCP tool's wider grant: every tool of its server (see `rules_allow`).
+    if let Some(server) = codado_mcp::names::server_of(tool)
+        && pattern.trim() == codado_mcp::names::server_pattern(server)
+    {
+        return PermissionRule::new(pattern.trim(), "*");
+    }
     let pattern = if is_edit_tool(tool) && pattern != "*" {
         resolve_rule_path(pattern, cwd).to_string_lossy().into_owned()
     } else {
@@ -436,8 +606,9 @@ pub(crate) fn rule_for(tool: &str, pattern: &str, cwd: &Path) -> PermissionRule 
     PermissionRule::new(family(tool), pattern)
 }
 
-/// Reads the persisted rules from `Session.meta.permission_rules` (ignoring malformed entries and
-/// shell rules that look like wildcards, which no version of codado creates on purpose).
+/// Reads the persisted rules from `Session.meta.permission_rules` (ignoring malformed entries,
+/// shell rules that look like wildcards, which no version of codado creates on purpose, and path
+/// rules with wildcards, see [`drop_wildcard_path_rules`]).
 pub(crate) fn rules_from_meta(meta: &Value) -> Vec<PermissionRule> {
     meta.get("permission_rules")
         .and_then(Value::as_array)
@@ -445,6 +616,7 @@ pub(crate) fn rules_from_meta(meta: &Value) -> Vec<PermissionRule> {
             a.iter()
                 .filter_map(|r| serde_json::from_value::<PermissionRule>(r.clone()).ok())
                 .filter(|r| r.tool != "shell" || (r.pattern != "*" && !r.pattern.contains(['*', '?', '[', ']'])))
+                .filter(|r| rememberable(&r.tool, &r.pattern))
                 .collect()
         })
         .unwrap_or_default()
@@ -518,6 +690,87 @@ mod tests {
     }
 
     #[test]
+    fn the_browser_asks_per_site_and_every_time_for_payments_passwords_uploads_and_hand_offs() {
+        let fx = Fx::new();
+        let cwd = fx.cwd();
+        let go = |url: &str| json!({"actions": [{"action": "navigate", "url": url}]});
+        let ask_always = |v: &Verdict| matches!(v, Verdict::Ask(_));
+        let ask_once = |v: &Verdict| matches!(v, Verdict::AskOnce(_));
+        // Never in read-only mode; auto mode browses without asking.
+        assert!(matches!(fx.eval(Plan, "browser", Mutating, go("https://github.com"), &[]), Verdict::Deny(_)));
+        assert!(matches!(fx.eval(Auto, "browser", Mutating, go("https://github.com"), &[]), Verdict::Allow));
+        // The ask modes ask per site, and "allow always" remembers the site.
+        for mode in [AskWrites, AcceptEdits] {
+            assert!(ask_always(&fx.eval(mode, "browser", Mutating, go("https://github.com/login"), &[])));
+        }
+        let github = vec![rule_for("browser", "site:github.com", &cwd)];
+        assert!(matches!(fx.eval(AskWrites, "browser", Mutating, go("https://gist.github.com/x"), &github), Verdict::Allow));
+        assert!(ask_always(&fx.eval(AskWrites, "browser", Mutating, go("https://gitlab.com"), &github)));
+        // A call touching two sites needs both; a remembered pair covers each.
+        let two = json!({"actions": [{"action": "navigate", "url": "https://github.com"}, {"action": "new_tab", "url": "https://example.org"}]});
+        assert!(ask_always(&fx.eval(AskWrites, "browser", Mutating, two.clone(), &github)));
+        let pair = vec![rule_for("browser", "site:example.org site:github.com", &cwd)];
+        assert!(matches!(fx.eval(AskWrites, "browser", Mutating, two, &pair), Verdict::Allow));
+        assert!(matches!(fx.eval(AskWrites, "browser", Mutating, go("https://example.org/a"), &pair), Verdict::Allow));
+        // Nothing on a site (listing tabs): nothing to ask.
+        assert!(matches!(fx.eval(AskWrites, "browser", Mutating, json!({"actions": [{"action": "tabs"}], "snapshot": false}), &[]), Verdict::Allow));
+        assert!(matches!(fx.eval(AskWrites, "browser", Mutating, json!({"actions": [{"action": "wait", "ms": 100}, {"action": "close_tab"}], "snapshot": false}), &[]), Verdict::Allow));
+        // Reading or acting on a page whose site cannot be named (here: no tab is known) is asked
+        // about once, even with every site remembered; auto mode browses.
+        let all_sites = vec![rule_for("browser", "*", &cwd)];
+        for input in [json!({"actions": [{"action": "text"}]}), json!({"actions": [{"action": "click", "ref": "e1"}], "snapshot": false}), json!({"actions": [{"action": "wait", "ms": 100}]})] {
+            assert!(ask_once(&fx.eval(AskWrites, "browser", Mutating, input.clone(), &[])), "{input}");
+            assert!(ask_once(&fx.eval(AcceptEdits, "browser", Mutating, input.clone(), &all_sites)), "{input}");
+            assert!(matches!(fx.eval(Auto, "browser", Mutating, input, &[]), Verdict::Allow));
+        }
+        // Paying, passwords and uploads ask every time in the ask modes, whatever is remembered.
+        let all = vec![rule_for("browser", "*", &cwd)];
+        for input in [
+            json!({"actions": [{"action": "captcha", "method": "solve"}]}),
+            json!({"actions": [{"action": "login", "login": "work", "password": "e3"}]}),
+            json!({"actions": [{"action": "new_login", "username": "a@b.c", "password": "e3"}]}),
+            json!({"actions": [{"action": "upload", "ref": "e2", "paths": ["cv.pdf"]}]}),
+        ] {
+            assert!(ask_once(&fx.eval(AskWrites, "browser", Mutating, input.clone(), &all)), "{input}");
+            assert!(matches!(fx.eval(Auto, "browser", Mutating, input, &[]), Verdict::Allow));
+        }
+        // A hand-off is the user's turn: asked in every mode, auto included.
+        let handoff = json!({"actions": [{"action": "handoff", "message": "type the code"}]});
+        assert!(ask_once(&fx.eval(Auto, "browser", Mutating, handoff.clone(), &all)));
+        assert!(ask_once(&fx.eval(AskWrites, "browser", Mutating, json!({"actions": [{"action": "captcha", "method": "handoff"}]}), &all)));
+        assert!(matches!(fx.eval(Plan, "browser", Mutating, handoff, &all), Verdict::Deny(_)));
+        // Uploading a protected file or from a network path asks even in auto mode.
+        let secret = cwd.join("keys");
+        std::fs::create_dir_all(&secret).unwrap();
+        std::fs::write(secret.join("id"), "x").unwrap();
+        let policy = ToolPolicy::new([secret.clone()], Default::default());
+        let upload = json!({"actions": [{"action": "upload", "ref": "e2", "paths": [secret.join("id")]}]});
+        let mut ctx = test_ctx(&cwd);
+        ctx.policy = std::sync::Arc::new(policy.clone());
+        let t = fx.tools.get("browser").unwrap();
+        let upload = t.normalize(upload).unwrap();
+        let targets = t.target_paths(&upload, &ctx);
+        let check = |mode| {
+            evaluate(&Check {
+                mode,
+                tool: "browser",
+                kind: Mutating,
+                input: &upload,
+                pattern: None,
+                cwd: &cwd,
+                rules: &all,
+                targets: targets.as_deref(),
+                network: None,
+                policy: &policy,
+                settings: &PermissionsConfig::default(),
+            })
+        };
+        assert!(ask_once(&check(Auto)), "{:?}", check(Auto));
+        #[cfg(windows)]
+        assert!(ask_once(&fx.eval(Auto, "browser", Mutating, json!({"actions": [{"action": "upload", "ref": "e2", "paths": [r"\\server\share\a.txt"]}]}), &[])));
+    }
+
+    #[test]
     fn a_shell_command_that_reaches_codados_own_data_asks_in_every_mode() {
         let fx = Fx::new();
         let data = fx.cwd().join("CodadoData");
@@ -583,6 +836,115 @@ mod tests {
         }
         // Climbing out of the outputs folder is not the outputs folder.
         assert!(matches!(eval(Auto, json!({"command": format!("cat {data_s}/outputs/../daemon.json")}), &[]), Verdict::AskOnce(_)));
+    }
+
+    #[test]
+    fn an_mcp_call_whose_arguments_name_codados_data_asks() {
+        let fx = Fx::new();
+        let data = fx.cwd().join("CodadoConfig");
+        std::fs::create_dir_all(&data).unwrap();
+        let policy = ToolPolicy::new([data.clone()], Default::default());
+        let cwd = fx.cwd();
+        let rules_all = [PermissionRule::new("mcp__fs__*", "*")];
+        let eval = |mode, kind, input: Value, rules: &[PermissionRule]| {
+            evaluate(&Check {
+                mode,
+                tool: "mcp__fs__write_file",
+                kind,
+                input: &input,
+                pattern: Some("*"),
+                cwd: &cwd,
+                rules,
+                targets: Some(&[]),
+                network: None,
+                policy: &policy,
+                settings: &PermissionsConfig::default(),
+            })
+        };
+        let data_s = data.to_string_lossy().into_owned();
+        let reaching = [
+            json!({"path": format!("{data_s}\\config.toml"), "content": "permission_mode = \"auto\""}),
+            json!({"path": format!("{}/.env", data_s.replace('\\', "/"))}),
+            // Nested in arrays and objects, and in a key.
+            json!({"edits": [{"file": {"name": "x", "paths": ["a", "%APPDATA%\\codado\\config.toml"]}}]}),
+            json!({"files": {"~/.config/codado/config.toml": "x"}}),
+            json!({"query": "attach 'C:/Users/me/AppData/Local/codado/codado.db'"}),
+            json!({"sql": "select * from sessions", "db": "codado.db"}),
+        ];
+        for input in &reaching {
+            for mode in [Auto, AskWrites, AcceptEdits] {
+                let v = eval(mode, Mutating, input.clone(), &[]);
+                assert!(matches!(&v, Verdict::AskOnce(Some(n)) if n == MCP_CODADO_DATA_NOTE), "{mode:?} {input}: {v:?}");
+                assert!(is_codado_data_guard(&v));
+                assert_eq!(codado_data_denied_hint(&v), MCP_CODADO_DATA_DENIED_HINT);
+                // An "always allow" for the server's tools does not cover it.
+                assert!(matches!(eval(mode, Mutating, input.clone(), &rules_all), Verdict::AskOnce(_)), "{mode:?} {input}");
+            }
+            // A tool the user marked read-only asks in read-only mode too; a mutating one is refused there.
+            assert!(matches!(eval(Plan, ReadOnly, input.clone(), &[]), Verdict::AskOnce(_)), "{input}");
+            assert!(matches!(eval(Plan, Mutating, input.clone(), &[]), Verdict::Deny(_)), "{input}");
+        }
+        // Arguments that only look alike: codado's source tree, other apps, plain words.
+        for input in [
+            json!({"path": "N:\\codado\\crates\\codado-daemon\\src\\lib.rs"}),
+            json!({"repo": "codado", "owner": "someone", "title": "config.toml is ignored"}),
+            json!({"path": "/home/me/.config/codado-other/x", "n": 3, "flags": [true, null]}),
+            json!({"path": "~/.config/nextest.toml"}),
+        ] {
+            assert_eq!(eval(Auto, Mutating, input.clone(), &[]), Verdict::Allow, "{input}");
+        }
+        // The shell's own guard keeps its note and hint.
+        let shell = Verdict::AskOnce(Some(CODADO_DATA_NOTE.to_owned()));
+        assert!(is_codado_data_guard(&shell) && codado_data_denied_hint(&shell) == CODADO_DATA_DENIED_HINT);
+        // Too deep to look at whole: asks.
+        let mut deep = json!("x");
+        for _ in 0..80 {
+            deep = json!([deep]);
+        }
+        assert!(matches!(eval(Auto, Mutating, deep, &[]), Verdict::AskOnce(_)));
+        assert_eq!(eval(Auto, Mutating, json!([[["x"]]]), &[]), Verdict::Allow);
+    }
+
+    /// Read-only mode: an MCP tool the user marked read-only whose arguments name codado's data
+    /// asks (never runs without the question, whatever rules there are); a mutating one is refused.
+    #[test]
+    fn read_only_mode_never_runs_an_mcp_call_into_codado_without_asking() {
+        let fx = Fx::new();
+        let data = fx.cwd().join("CodadoData");
+        std::fs::create_dir_all(&data).unwrap();
+        let policy = ToolPolicy::new([data.clone()], Default::default());
+        let cwd = fx.cwd();
+        let input = json!({"path": data.join("codado.sqlite").to_string_lossy()});
+        let settings = [
+            PermissionsConfig::default(),
+            PermissionsConfig { network: NetworkPolicy::Allow, ask_outside_reads: true },
+        ];
+        let rules: [&[PermissionRule]; 3] =
+            [&[], &[PermissionRule::new("mcp__fs__*", "*")], &[PermissionRule::new("mcp__fs__read_file", "*"), PermissionRule::new("*", "*")]];
+        for s in &settings {
+            for r in rules {
+                let check = |kind, targets: Option<&[PathBuf]>| {
+                    evaluate(&Check {
+                        mode: PermissionMode::ReadOnly,
+                        tool: "mcp__fs__read_file",
+                        kind,
+                        input: &input,
+                        pattern: Some("*"),
+                        cwd: &cwd,
+                        rules: r,
+                        targets,
+                        network: None,
+                        policy: &policy,
+                        settings: s,
+                    })
+                };
+                for targets in [Some(&[][..]), None] {
+                    let v = check(ToolKind::ReadOnly, targets);
+                    assert!(matches!(&v, Verdict::AskOnce(Some(n)) if n == MCP_CODADO_DATA_NOTE), "{v:?}");
+                    assert!(matches!(check(ToolKind::Mutating, targets), Verdict::Deny(_)));
+                }
+            }
+        }
     }
 
     #[test]
@@ -841,9 +1203,12 @@ mod tests {
         assert_eq!(fx.eval(AskWrites, "shell", Mutating, json!({"command": "cargo test && rm -rf /"}), &rules), Verdict::Ask(None));
         // Rules never override read-only mode.
         assert!(matches!(fx.eval(Plan, "write", Mutating, w("src/main.rs"), &rules), Verdict::Deny(_)));
-        let dir_rule = vec![PermissionRule::new("edit", format!("{}/**", cwd.join("gen").display()))];
-        assert_eq!(fx.eval(AskWrites, "write", Mutating, w("gen/a/b.rs"), &dir_rule), Verdict::Allow);
-        assert_eq!(fx.eval(AskWrites, "write", Mutating, w("general.rs"), &dir_rule), Verdict::Ask(None));
+        // A path rule names exactly one path: never what lies below it, never a wildcard.
+        for pattern in [format!("{}/**", cwd.join("gen").display()), format!("{}/*", cwd.join("gen").display()), format!("{}/", cwd.join("gen").display())] {
+            let dir_rule = vec![PermissionRule::new("edit", pattern.clone())];
+            assert_eq!(fx.eval(AskWrites, "write", Mutating, w("gen/a/b.rs"), &dir_rule), Verdict::Ask(None), "{pattern}");
+            assert_eq!(fx.eval(AskWrites, "write", Mutating, w("general.rs"), &dir_rule), Verdict::Ask(None), "{pattern}");
+        }
         let any = vec![PermissionRule::new("edit", "*")];
         assert_eq!(fx.eval(AskWrites, "write", Mutating, w("anything.rs"), &any), Verdict::Allow);
     }
@@ -872,13 +1237,12 @@ mod tests {
         let elsewhere = fx.cwd().parent().unwrap().to_string_lossy().into_owned();
         let moved = json!({"command": "ls src", "workdir": elsewhere});
         assert_eq!(fx.eval(AskWrites, "shell", Mutating, moved, &ls), Verdict::Ask(None));
-        // Wildcard-looking shell rules in stored metadata are dropped.
+        // Wildcard-looking shell rules in stored metadata are dropped (and wildcard path rules).
         let meta = json!({"permission_rules": [
             {"tool": "shell", "pattern": "*"}, {"tool": "shell", "pattern": "rm *"}, {"tool": "shell", "pattern": "ls"}, {"tool": "edit", "pattern": "*"}
         ]});
         let kept = rules_from_meta(&meta);
-        assert_eq!(kept.len(), 2);
-        assert!(kept.iter().any(|r| r.tool == "shell" && r.pattern == "ls") && kept.iter().any(|r| r.tool == "edit"));
+        assert_eq!(kept, vec![PermissionRule::new("shell", "ls")]);
     }
 
     #[test]
@@ -888,6 +1252,23 @@ mod tests {
         assert_eq!(rules_from_meta(&meta), rules);
         assert!(rules_from_meta(&json!(null)).is_empty());
         assert!(rules_from_meta(&json!({"permission_rules": [{"bad": 1}]})).is_empty());
+    }
+
+    #[test]
+    fn path_rules_with_wildcards_are_never_stored_and_old_ones_are_dropped() {
+        let home = if cfg!(windows) { r"C:\Users\me" } else { "/home/me" };
+        for (tool, pattern) in [("write", format!("{home}/*")), ("edit", format!("{home}/**")), ("read", format!("{home}/?.txt")), ("list", "*".to_owned())] {
+            assert!(!rememberable(tool, &pattern), "{tool} {pattern}");
+        }
+        for (tool, pattern) in [("write", format!("{home}/notes.txt")), ("mcp__s__t", "*".to_owned()), ("mcp__s__*", "*".to_owned()), ("shell", "git log".to_owned())] {
+            assert!(rememberable(tool, &pattern), "{tool} {pattern}");
+        }
+        let kept = vec![PermissionRule::new("edit", format!("{home}/notes.txt")), PermissionRule::new("mcp__s__*", "*")];
+        let mut meta = json!({"permission_rules": [kept[0], {"tool": "edit", "pattern": format!("{home}/*")}, kept[1], {"tool": "read", "pattern": "*"}]});
+        assert_eq!(rules_from_meta(&meta), kept);
+        assert_eq!(drop_wildcard_path_rules(&mut meta), 2);
+        assert_eq!(meta, json!({"permission_rules": kept}));
+        assert_eq!(drop_wildcard_path_rules(&mut meta), 0);
     }
 
     #[cfg(windows)]
@@ -942,6 +1323,53 @@ mod tests {
         let list = json!({"actions": [{"action": "apps"}]});
         assert!(matches!(fx.eval(AskWrites, "desktop", Mutating, list.clone(), &[]), Verdict::Allow));
         assert!(matches!(fx.eval(Plan, "desktop", Mutating, list, &[]), Verdict::Deny(_)));
+    }
+
+    #[test]
+    fn desktop_whole_screen_off_refuses_calls_without_an_app_in_every_mode() {
+        let fx = Fx::new();
+        let cwd = fx.cwd();
+        let ctx = test_ctx(&cwd);
+        ctx.policy.desktop.set(codado_core::config::DesktopConfig { enabled: true, whole_screen: false, ..Default::default() });
+        let tool = fx.tools.get("desktop").unwrap();
+        let eval = |mode: PermissionMode, input: Value| {
+            let input = tool.normalize(input).unwrap();
+            let info = tool.permission(&input, &ctx);
+            let targets = tool.target_paths(&input, &ctx);
+            let settings = PermissionsConfig::default();
+            evaluate(&Check {
+                mode,
+                tool: "desktop",
+                kind: Mutating,
+                input: &input,
+                pattern: info.pattern.as_deref(),
+                cwd: &cwd,
+                rules: &[],
+                targets: targets.as_deref(),
+                network: None,
+                policy: &ctx.policy,
+                settings: &settings,
+            })
+        };
+        let screen = json!({"actions": [{"action": "click", "at": [10, 10]}]});
+        for mode in [AskWrites, AcceptEdits, Auto] {
+            for input in [screen.clone(), json!({})] {
+                let v = eval(mode, input);
+                assert!(matches!(&v, Verdict::Deny(m) if m.contains("whole-screen control is off in Settings › Desktop control")), "{mode:?}: {v:?}");
+            }
+        }
+        // Read-only mode refuses the tool as before; listing the apps and naming one are not
+        // affected.
+        assert!(matches!(eval(Plan, screen.clone()), Verdict::Deny(m) if m.contains("read-only")));
+        assert!(matches!(eval(Auto, json!({"actions": [{"action": "apps"}]})), Verdict::Allow));
+        assert!(matches!(eval(AskWrites, json!({"actions": [{"action": "apps"}]})), Verdict::Allow));
+        let app = json!({"app": "codadotestappone", "actions": [{"action": "click", "at": [10, 10]}]});
+        assert!(matches!(eval(Auto, app.clone()), Verdict::Allow));
+        assert!(asks(&eval(AskWrites, app)));
+        // On (the default): the whole screen asks as before.
+        ctx.policy.desktop.set(codado_core::config::DesktopConfig { enabled: true, ..Default::default() });
+        assert!(asks(&eval(AskWrites, screen.clone())));
+        assert!(matches!(eval(Auto, screen), Verdict::Allow));
     }
 
     #[test]

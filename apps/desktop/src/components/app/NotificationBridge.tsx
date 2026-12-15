@@ -3,7 +3,7 @@ import { useAppSettings, useServerEvents, useSessionCounts, useSessions } from '
 import type { AppSettings } from '@/lib/bridge';
 import { getBridge } from '@/lib/bridge';
 import { formatCost } from '@/lib/format';
-import type { Session, SessionId } from '@/lib/protocol/types';
+import type { SafetyReport, Session, SessionId } from '@/lib/protocol/types';
 import { jumpToNextNeedsYou, newSessionInCurrentProject } from './GlobalShortcuts';
 import { openPalette, openSession, openSettings } from './route';
 import { isOnScreen } from './Toasts';
@@ -34,6 +34,14 @@ function windowAway(): boolean {
  * Notifications; `setBadge` with needs-you / running counts; notification clicks and tray / argv
  * commands open the right place.
  */
+/** The notification for a `safety_hit`: only refusals (asks notify as permission requests). */
+export function safetyNotification(report: SafetyReport, sessionTitle: string): { title: string; body: string } | null {
+  if (report.outcome !== 'refused' || !report.hits.length) return null;
+  const first = report.hits[0]!;
+  const more = report.hits.length > 1 ? ` (+${report.hits.length - 1} more)` : '';
+  return { title: `${sessionTitle}: a safety limit stopped a step`, body: `${first.summary}${more}. The session goes on without it; open it to allow it.` };
+}
+
 export function NotificationBridge() {
   const settings = useAppSettings();
   const counts = useSessionCounts();
@@ -42,6 +50,7 @@ export function NotificationBridge() {
   const prev = useRef(new Map<SessionId, Session['status']>());
   byId.current = new Map(sessions.map((s) => [s.id, s]));
   const lastNotice = useRef(new Map<SessionId, number>());
+  const lastSafety = useRef(new Map<SessionId, number>());
   const prefs = useRef(settings.notifications);
   prefs.current = settings.notifications;
 
@@ -102,6 +111,17 @@ export function NotificationBridge() {
       if (!n) return;
       const done = ev.watch.state === 'done';
       if (done ? !p.sessionFinished || inQuietHours(p.quietHours) : !p.needsPermission) return;
+      notify(ev.session_id, n.title, n.body);
+      return;
+    }
+    if (ev.type === 'safety_hit') {
+      // A refusal does not stop the session (an ask arrives as permission_requested): it follows
+      // the errors preference and quiet hours, at most once per session per 5 minutes.
+      const n = safetyNotification(ev.report, byId.current.get(ev.session_id)?.title || 'A session');
+      if (!n || !p.errors || !relevant(ev.session_id) || inQuietHours(p.quietHours)) return;
+      const last = lastSafety.current.get(ev.session_id) ?? 0;
+      if (Date.now() - last < 5 * 60_000) return;
+      lastSafety.current.set(ev.session_id, Date.now());
       notify(ev.session_id, n.title, n.body);
       return;
     }

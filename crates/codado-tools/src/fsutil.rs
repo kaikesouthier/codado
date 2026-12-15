@@ -57,8 +57,9 @@ pub(crate) fn path_key(path: &Path) -> PathBuf {
 type LockMap = HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>;
 static PATH_LOCKS: LazyLock<Mutex<LockMap>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Serializes read-modify-write cycles on one file across every session in the process.
-pub(crate) async fn lock_path(path: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+/// Serializes read-modify-write cycles on one file across every session in the process (`write`,
+/// `edit`, and the daemon's rewind of files).
+pub async fn lock_path(path: &Path) -> tokio::sync::OwnedMutexGuard<()> {
     let key = path_key(path);
     let lock = {
         let mut map = PATH_LOCKS.lock().unwrap_or_else(|e| e.into_inner());

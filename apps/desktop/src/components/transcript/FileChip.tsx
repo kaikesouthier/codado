@@ -1,5 +1,6 @@
 import { FileArchive, FileCode, FileJson, FileText, type LucideIcon } from 'lucide-react';
 import { formatBytes } from '@/lib/format';
+import { own } from '@/lib/own';
 import type { AttachmentMeta } from '@/lib/protocol/types';
 
 const KIND_LABEL: Record<string, string> = {
@@ -22,7 +23,7 @@ const KIND_LABEL: Record<string, string> = {
 
 export function fileTypeLabel(a: Pick<AttachmentMeta, 'name' | 'mime'>): string {
   const ext = a.name.includes('.') ? a.name.slice(a.name.lastIndexOf('.') + 1).toUpperCase() : '';
-  if (ext) return KIND_LABEL[ext] ?? ext;
+  if (ext) return own(KIND_LABEL, ext) ?? ext;
   if (a.mime.startsWith('text/')) return 'Text';
   return a.mime.split('/').pop()?.toUpperCase() || 'File';
 }

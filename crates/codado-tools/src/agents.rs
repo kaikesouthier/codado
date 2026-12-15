@@ -9,9 +9,10 @@
 
 use crate::args::{normalize_args, parse_args, repaired};
 use crate::ctx::{
-    AGENTS_UNAVAILABLE, AgentManageAction, AgentManageRequest, AgentReadRequest, AgentSendRequest, AgentTargets, AgentWaitRequest,
-    WaitUntil,
+    AGENTS_UNAVAILABLE, AgentBoardRequest, AgentManageAction, AgentManageRequest, AgentMergeRequest, AgentReadRequest, AgentSendRequest,
+    AgentTargets, AgentWaitRequest, WaitUntil,
 };
+use codado_core::protocol::WorktreeAction;
 use crate::task::capped;
 use crate::{PermissionInfo, Tool, ToolCtx, ToolKind};
 use async_trait::async_trait;
@@ -23,7 +24,8 @@ use std::path::PathBuf;
 
 /// Every tool that starts or manages agents, `task` included: sessions that may not start agents
 /// (an `explore` agent, an agent at `limits.max_agent_depth`) get none of them.
-pub const AGENT_TOOL_NAMES: [&str; 7] = ["task", "agent_read", "agent_send", "agent_wait", "agent_stop", "agent_manage", "agent_delete"];
+pub const AGENT_TOOL_NAMES: [&str; 9] =
+    ["task", "agent_read", "agent_send", "agent_wait", "agent_stop", "agent_manage", "agent_delete", "agent_merge", "agent_board"];
 
 /// The agent tools other than `task`, in registration order.
 pub(crate) fn agent_tools() -> Vec<std::sync::Arc<dyn Tool>> {
@@ -34,6 +36,8 @@ pub(crate) fn agent_tools() -> Vec<std::sync::Arc<dyn Tool>> {
         std::sync::Arc::new(AgentStopTool),
         std::sync::Arc::new(AgentManageTool),
         std::sync::Arc::new(AgentDeleteTool),
+        std::sync::Arc::new(AgentMergeTool),
+        std::sync::Arc::new(AgentBoardTool),
     ]
 }
 
@@ -815,6 +819,273 @@ impl Tool for AgentDeleteTool {
     }
 }
 
+// ---- agent_merge --------------------------------------------------------------------------
+
+/// Takes an agent's git worktree: merges its branch into this checkout, keeps it, or discards it.
+/// Merging and discarding change this session's files or lose work, so the tool is mutating: it
+/// asks in the ask modes, runs in `auto`, and is refused read-only.
+pub struct AgentMergeTool;
+
+#[derive(Deserialize)]
+struct MergeArgs {
+    agent_id: String,
+    #[serde(default)]
+    action: Option<String>,
+}
+
+const MERGE_ALIASES: &[(&str, &str)] = &[
+    ("id", "agent_id"),
+    ("agent", "agent_id"),
+    ("session_id", "agent_id"),
+    ("subagent_id", "agent_id"),
+    ("op", "action"),
+    ("operation", "action"),
+];
+
+fn merge_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "agent_id": { "type": "string", "description": "The agent whose worktree to take (its id from task)" },
+            "action": {
+                "type": "string",
+                "enum": ["merge", "keep", "discard"],
+                "default": "merge",
+                "description": "'merge': its branch is merged into this checkout (its uncommitted work is committed on the branch first); a conflict is reported and undone, never resolved. 'keep': leave the branch for the user. 'discard': remove the worktree and delete the branch (the work is lost)"
+            }
+        },
+        "required": ["agent_id"],
+        "additionalProperties": false
+    })
+}
+
+fn merge_action(raw: Option<&str>) -> Result<WorktreeAction, String> {
+    match raw.unwrap_or("merge").trim().to_ascii_lowercase().as_str() {
+        "" | "merge" | "accept" | "apply" | "take" => Ok(WorktreeAction::Merge),
+        "keep" | "leave" | "later" => Ok(WorktreeAction::Keep),
+        "discard" | "drop" | "reject" | "delete" | "remove" => Ok(WorktreeAction::Discard),
+        other => Err(format!("Error: invalid arguments for agent_merge: unknown action `{other}` (use merge, keep or discard).")),
+    }
+}
+
+fn merge_request(args: MergeArgs) -> Result<AgentMergeRequest, String> {
+    Ok(AgentMergeRequest { agent_id: agent_id(&args.agent_id, "agent_merge")?, action: merge_action(args.action.as_deref())? })
+}
+
+#[async_trait]
+impl Tool for AgentMergeTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "agent_merge".to_owned(),
+            description: "Take the work of an agent that ran in its own git worktree (task with worktree: true): 'merge' \
+                merges its branch into this checkout (the default), 'keep' leaves the branch for the user, 'discard' \
+                removes the worktree and deletes the branch. Look at its report first (the branch and what it changed). \
+                A merge with conflicts is undone and the conflicting files are listed: ask the agent (agent_send) to \
+                merge this branch into its own and resolve them in its worktree, then merge again. Uncommitted changes \
+                of yours in the files it touches block a merge until they are committed or stashed."
+                .to_owned(),
+            parameters: merge_schema(),
+        }
+    }
+
+    fn kind(&self) -> ToolKind {
+        ToolKind::Mutating
+    }
+
+    fn title(&self, input: &Value) -> Option<String> {
+        let map = repaired(input, &merge_schema(), MERGE_ALIASES);
+        let id = map.get("agent_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
+        let action = merge_action(map.get("action").and_then(Value::as_str)).map(WorktreeAction::as_str).unwrap_or("merge");
+        Some(format!("{action} {id}"))
+    }
+
+    fn permission(&self, input: &Value, _ctx: &ToolCtx) -> PermissionInfo {
+        let map = repaired(input, &merge_schema(), MERGE_ALIASES);
+        let id = map.get("agent_id").and_then(Value::as_str).unwrap_or_default().trim().to_owned();
+        match merge_action(map.get("action").and_then(Value::as_str)) {
+            Ok(WorktreeAction::Merge) => PermissionInfo {
+                title: format!("Merge agent {id}'s branch into this checkout"),
+                detail: "codado commits the agent's uncommitted work on its branch, then merges the branch into the branch \
+                    checked out here. A conflict is undone and reported, and a branch that changes files outside the \
+                    agent's folder is not merged (the files are named). Its report lists what it changed."
+                    .to_owned(),
+                pattern: Some("merge".to_owned()),
+            },
+            Ok(WorktreeAction::Keep) => PermissionInfo {
+                title: format!("Keep agent {id}'s branch for later"),
+                detail: String::new(),
+                pattern: Some("keep".to_owned()),
+            },
+            _ => PermissionInfo {
+                title: format!("Discard agent {id}'s worktree and branch"),
+                detail: "Its work is lost.".to_owned(),
+                pattern: None,
+            },
+        }
+    }
+
+    fn normalize(&self, input: Value) -> Result<Value, String> {
+        let mut normalized = normalize_args::<MergeArgs>("agent_merge", input, &merge_schema(), MERGE_ALIASES)?;
+        let args: MergeArgs = serde_json::from_value(normalized.clone()).map_err(|e| format!("Error: invalid arguments for agent_merge: {e}."))?;
+        let req = merge_request(args)?;
+        if let Some(obj) = normalized.as_object_mut() {
+            obj.insert("agent_id".to_owned(), Value::String(req.agent_id));
+            obj.insert("action".to_owned(), Value::String(req.action.as_str().to_owned()));
+        }
+        Ok(normalized)
+    }
+
+    fn target_paths(&self, _input: &Value, _ctx: &ToolCtx) -> Option<Vec<PathBuf>> {
+        // Git changes the checkout itself; what it touches is decided by the merge.
+        Some(Vec::new())
+    }
+
+    async fn run(&self, input: Value, ctx: ToolCtx) -> ToolOutput {
+        let req = match parse_args::<MergeArgs>("agent_merge", input, &merge_schema(), MERGE_ALIASES).and_then(merge_request) {
+            Ok(r) => r,
+            Err(e) => return ToolOutput::error(e),
+        };
+        let Some(runner) = ctx.subagent.clone() else { return ToolOutput::error(AGENTS_UNAVAILABLE) };
+        runner.merge_agent(req, ctx).await
+    }
+}
+
+// ---- agent_board --------------------------------------------------------------------------
+
+/// The group's shared board: every member reads it and posts on it (broadcast coordination).
+pub struct AgentBoardTool;
+
+/// The longest post, in characters.
+pub(crate) const BOARD_POST_MAX_CHARS: usize = 4_000;
+/// Posts `agent_board` shows by default, and at most.
+const BOARD_DEFAULT_LIMIT: usize = 30;
+const BOARD_MAX_LIMIT: usize = 200;
+
+#[derive(Deserialize)]
+struct BoardArgs {
+    #[serde(default)]
+    action: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    since: Option<u64>,
+    #[serde(default)]
+    limit: Option<u64>,
+}
+
+const BOARD_ALIASES: &[(&str, &str)] = &[
+    ("op", "action"),
+    ("operation", "action"),
+    ("message", "text"),
+    ("post", "text"),
+    ("note", "text"),
+    ("content", "text"),
+    ("after", "since"),
+    ("cursor", "since"),
+    ("max", "limit"),
+];
+
+fn board_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["read", "post"],
+                "description": "'read' (the default without text) shows the latest posts; 'post' (the default with text) adds text for every member of your group"
+            },
+            "text": { "type": "string", "description": "What to post: a finding, a decision, who works on what, a question for everyone (at most 4000 characters)" },
+            "since": { "type": "integer", "minimum": 0, "description": "Read only posts after this number (the last one you saw)" },
+            "limit": { "type": "integer", "minimum": 1, "maximum": BOARD_MAX_LIMIT, "default": BOARD_DEFAULT_LIMIT, "description": "At most this many posts, the latest" }
+        },
+        "additionalProperties": false
+    })
+}
+
+fn board_request(args: BoardArgs) -> Result<AgentBoardRequest, String> {
+    let text = args.text.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
+    let action = args.action.as_deref().map(|a| a.trim().to_ascii_lowercase());
+    let post = match action.as_deref() {
+        None | Some("") => text.is_some(),
+        Some("post" | "write" | "append" | "add" | "publish") => true,
+        Some("read" | "list" | "show" | "get") => false,
+        Some(other) => return Err(format!("Error: invalid arguments for agent_board: unknown action `{other}` (use read or post).")),
+    };
+    if post {
+        let Some(text) = text else { return Err("Error: invalid arguments for agent_board: `text` to post must not be empty.".to_owned()) };
+        let n = text.chars().count();
+        if n > BOARD_POST_MAX_CHARS {
+            return Err(format!(
+                "Error: invalid arguments for agent_board: a post holds at most {BOARD_POST_MAX_CHARS} characters ({n} given). Post the gist and put the rest in a file."
+            ));
+        }
+        return Ok(AgentBoardRequest::Post { text });
+    }
+    let limit = args.limit.map_or(BOARD_DEFAULT_LIMIT, |l| (l as usize).clamp(1, BOARD_MAX_LIMIT));
+    Ok(AgentBoardRequest::Read { since: args.since, limit })
+}
+
+#[async_trait]
+impl Tool for AgentBoardTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "agent_board".to_owned(),
+            description: "The board your agent group shares (the lead session, its agents and theirs): read the latest \
+                posts, or post a short note every member can read: a finding others need, a decision, who works on what, \
+                files to stay away from. Posts are kept for the group; nobody is woken by them (message a teammate with \
+                agent_send for that). Read before starting work that others may be doing."
+                .to_owned(),
+            parameters: board_schema(),
+        }
+    }
+
+    fn kind(&self) -> ToolKind {
+        ToolKind::ReadOnly
+    }
+
+    fn title(&self, input: &Value) -> Option<String> {
+        let map = repaired(input, &board_schema(), BOARD_ALIASES);
+        let args: BoardArgs = serde_json::from_value(Value::Object(map)).ok()?;
+        match board_request(args).ok()? {
+            AgentBoardRequest::Post { text } => Some(format!("post: {}", text.split_whitespace().take(10).collect::<Vec<_>>().join(" "))),
+            AgentBoardRequest::Read { .. } => Some("read".to_owned()),
+        }
+    }
+
+    fn permission(&self, input: &Value, _ctx: &ToolCtx) -> PermissionInfo {
+        permission(format!("Board: {}", self.title(input).unwrap_or_default()))
+    }
+
+    fn normalize(&self, input: Value) -> Result<Value, String> {
+        let normalized = normalize_args::<BoardArgs>("agent_board", input, &board_schema(), BOARD_ALIASES)?;
+        let args: BoardArgs = serde_json::from_value(normalized.clone()).map_err(|e| format!("Error: invalid arguments for agent_board: {e}."))?;
+        Ok(match board_request(args)? {
+            AgentBoardRequest::Post { text } => json!({ "action": "post", "text": text }),
+            AgentBoardRequest::Read { since, limit } => {
+                let mut v = json!({ "action": "read", "limit": limit });
+                if let Some(s) = since {
+                    v["since"] = json!(s);
+                }
+                v
+            }
+        })
+    }
+
+    fn target_paths(&self, _input: &Value, _ctx: &ToolCtx) -> Option<Vec<PathBuf>> {
+        Some(Vec::new())
+    }
+
+    async fn run(&self, input: Value, ctx: ToolCtx) -> ToolOutput {
+        let req = match parse_args::<BoardArgs>("agent_board", input, &board_schema(), BOARD_ALIASES).and_then(board_request) {
+            Ok(r) => r,
+            Err(e) => return ToolOutput::error(e),
+        };
+        let Some(runner) = ctx.subagent.clone() else { return ToolOutput::error(AGENTS_UNAVAILABLE) };
+        let cap = ctx.limits.tool_output_chars.max(1000);
+        capped(runner.board(req, ctx).await, cap, "shortened; read again with since to see the rest")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -945,12 +1216,28 @@ mod tests {
         assert_eq!(AgentDeleteTool.kind(), ToolKind::Mutating, "deleting for good asks the user");
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_ctx(dir.path());
+        // agent_merge: mutating (merging changes this checkout); merge is the default action.
+        assert_eq!(AgentMergeTool.kind(), ToolKind::Mutating);
+        assert_eq!(AgentMergeTool.normalize(json!({"agent": " ses_1 "})).unwrap(), json!({"agent_id": "ses_1", "action": "merge"}));
+        assert_eq!(AgentMergeTool.normalize(json!({"agent_id": "a", "action": "Drop"})).unwrap()["action"], "discard");
+        assert!(AgentMergeTool.normalize(json!({"agent_id": "a", "action": "rebase"})).unwrap_err().contains("unknown action"));
+        let merge = AgentMergeTool.permission(&json!({"agent_id": "a"}), &ctx0);
+        assert!(merge.title.contains("Merge agent a") && merge.pattern.as_deref() == Some("merge"));
+        assert_eq!(AgentMergeTool.permission(&json!({"agent_id": "a", "action": "discard"}), &ctx0).pattern, None, "a discard is asked every time");
+        // agent_board: text means a post, none a read; posts are bounded.
+        assert_eq!(AgentBoardTool.normalize(json!({"message": " found it "})).unwrap(), json!({"action": "post", "text": "found it"}));
+        assert_eq!(AgentBoardTool.normalize(json!({})).unwrap(), json!({"action": "read", "limit": 30}));
+        assert_eq!(AgentBoardTool.normalize(json!({"action": "read", "since": 4, "limit": 999})).unwrap(), json!({"action": "read", "since": 4, "limit": 200}));
+        assert!(AgentBoardTool.normalize(json!({"action": "post"})).unwrap_err().contains("must not be empty"));
+        assert!(AgentBoardTool.normalize(json!({"text": "x".repeat(4_001)})).unwrap_err().contains("at most 4000"));
+        assert_eq!(AgentBoardTool.kind(), ToolKind::ReadOnly);
         for (tool, input) in [
             (&AgentReadTool as &dyn Tool, json!({})),
             (&AgentSendTool, json!({"agent_id": "a", "message": "m"})),
             (&AgentWaitTool, json!({})),
             (&AgentStopTool, json!({"agent_id": "a"})),
             (&AgentManageTool, json!({"agent_id": "a", "action": "clear"})),
+            (&AgentBoardTool, json!({"text": "hello"})),
         ] {
             let out = tool.run(input, ctx.clone()).await;
             assert!(out.is_error && out.content == AGENTS_UNAVAILABLE, "{}", out.content);

@@ -30,7 +30,7 @@ function getHighlighter(): Promise<HighlighterCore> {
 function ensureLang(h: HighlighterCore, lang: string): Promise<boolean> {
   let p = loaded.get(lang);
   if (!p) {
-    const load = SHIKI_LANGS[lang];
+    const load = Object.hasOwn(SHIKI_LANGS, lang) ? SHIKI_LANGS[lang] : undefined;
     p = load
       ? load()
           .then((m) => h.loadLanguage(m.default))

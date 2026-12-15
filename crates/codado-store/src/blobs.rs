@@ -32,7 +32,8 @@ const PIN_TTL: Duration = Duration::from_secs(10 * 60);
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+/// The lowercase hex sha256 of `bytes`: the digest the blob store names content by.
+pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 

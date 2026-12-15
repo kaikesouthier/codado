@@ -1,6 +1,6 @@
 import { ArrowDown, ArrowUp, ArrowUpRight, Globe, KeyRound, MoreHorizontal, Play, Trash2 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
-import { fetchSearchEngines, setSearchKey, testSearchEngine, updateConfig, useConfig, useConnection, useNow } from '@/lib/api';
+import { fetchSearchEngines, setSearchKey, testSearchEngine, updateConfig, updateConfigFrom, useConfig, useConnection, useNow } from '@/lib/api';
 import { getBridge } from '@/lib/bridge';
 import { formatClock } from '@/lib/format';
 import type { SearchEngineStatus, SearchMode, TestSearchEngineResult } from '@/lib/protocol/types';
@@ -104,9 +104,14 @@ export function SearchSection() {
 
   const mode: SearchMode = config?.search?.mode ?? 'all';
   const disabled = config?.search?.disabled ?? [];
+  // On the list as the daemon has it now: an engine turned off in config.toml meanwhile stays off.
   const setEnabled = (id: string, on: boolean) => {
-    const next = on ? disabled.filter((d) => d !== id) : [...new Set([...disabled, id])];
-    void saveSetting('the engine setting', () => updateConfig({ search: { disabled: next } }));
+    void saveSetting('the engine setting', () =>
+      updateConfigFrom((c) => {
+        const current = c.search?.disabled ?? [];
+        return { search: { disabled: on ? current.filter((d) => d !== id) : [...new Set([...current, id])] } };
+      }),
+    );
   };
   const move = (id: string, by: -1 | 1) => {
     void saveSetting('the engine order', () => updateConfig({ search: { order: movedOrder(engines ?? [], id, by) } }));

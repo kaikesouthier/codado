@@ -17,7 +17,11 @@ import { client, Client, COMPACT_TIMEOUT_MS } from './client';
 import { canRetryTurn, sessionGlyph, sessionLine2, turnDurationMs, type Line2, type StatusGlyphKind } from './derive';
 import { baseName, displayPath, findModel, recencyGroup, sshHost, type RecencyGroup } from './format';
 import type {
+  AgentGroup,
+  AgentLink,
   AgentMeta,
+  AgentOptions,
+  AgentWorktreeDiff,
   AllowRule,
   AttachmentId,
   AttachmentMeta,
@@ -26,10 +30,13 @@ import type {
   DiscardMessagesResult,
   DiscardScope,
   EraseMessagesResult,
+  FileRewindPreview,
+  FileRewindRecord,
   ForkPosition,
   ForkSessionResult,
   PromptHelperResult,
   RestoreMessagesResult,
+  RewindFilesResult,
   ConfigPatch,
   ConfigView,
   ContextBreakdown,
@@ -56,9 +63,18 @@ import type {
   SessionActivity,
   SessionId,
   SearchEngineStatus,
+  LspStatusResult,
+  DesktopActivityResult,
   SetApiKeyResult,
   SetSearchKeyResult,
   TestSearchEngineResult,
+  BrowserLoginsResult,
+  BrowserStatusResult,
+  BrowserInputEvent,
+  BrowserViewState,
+  RevealBrowserLoginResult,
+  SetSolverKeyResult,
+  TestSolverResult,
   ProviderPreset,
   AddProviderResult,
   ProviderEdit,
@@ -68,11 +84,13 @@ import type {
   WatchSettings,
   WatchStatus,
   WorkspaceInfo,
+  WorktreeAction,
+  ResolveWorktreeResult,
 } from './protocol/types';
 import { FileSearch, IDLE_FILES, scalarRangesToUtf16, SessionSearch, type FileSearchState, type FileSearchWhere, type SessionSearchState } from './search';
 import { compareSessions, orderProjectGroups, recencyTime, type SessionSort } from './sessionOrder';
 import { getUiValue, setUiValue, useUiValue } from './uiState';
-import { compactionFromMeta, forkFromMeta, ProtocolError, watchFromMeta } from './protocol/schemas';
+import { agentOptionsFromMeta, compactionFromMeta, fileRewindsFromMeta, forkFromMeta, ProtocolError, watchFromMeta } from './protocol/schemas';
 import { isCopyOf, messagesOf, store, type CompactingState, type HistoryState, type LocalQueued, type Notice, type StoreKey } from './store/store';
 import type { ChangedFile } from './tools';
 
@@ -716,12 +734,15 @@ export function usePendingPermissions(scope: SessionId | 'all'): readonly Permis
 /** Requests this window answered (bounded): a card that closes for another reason can say so. */
 const answeredHere = new Set<string>();
 
-/** Answer a permission request (Allow once / Always allow / Deny [+ note]). */
-export async function respondPermission(requestId: string, decision: PermissionDecision, note?: string): Promise<void> {
+/**
+ * Answer a permission request (Allow once / Always allow / Deny [+ note]). `pattern`: one of the
+ * request's `always_options` to remember instead of its own pattern.
+ */
+export async function respondPermission(requestId: string, decision: PermissionDecision, note?: string, pattern?: string): Promise<void> {
   answeredHere.add(requestId);
   if (answeredHere.size > 200) answeredHere.delete(answeredHere.values().next().value!);
   try {
-    await client.call({ type: 'respond_permission', request_id: requestId, decision, note: note ?? null });
+    await client.call({ type: 'respond_permission', request_id: requestId, decision, note: note ?? null, ...(pattern ? { pattern } : {}) });
   } catch (e) {
     answeredHere.delete(requestId);
     throw e;
@@ -875,6 +896,97 @@ export function useCostWithAgents(sid: SessionId | null | undefined): CostWithAg
       return prev.current;
     },
     [sid],
+  );
+}
+
+// ---- agent worktrees and groups (docs/AGENT_WORKTREES_PLAN.md, docs/CONNECTED_AGENTS_PLAN.md) --
+
+/** A merge or a checkout of a large repository can take a while. */
+const WORKTREE_TIMEOUT_MS = 5 * 60_000;
+
+/** What an agent changed in its git worktree (`agent_worktree_diff`); null on an older daemon. */
+export function agentWorktreeDiff(sid: SessionId): Promise<AgentWorktreeDiff | null> {
+  return client.callOptional({ type: 'agent_worktree_diff', session_id: sid }, { timeoutMs: WORKTREE_TIMEOUT_MS });
+}
+
+/**
+ * The user's Merge / Keep / Discard of an agent's worktree (`resolve_agent_worktree`). A conflict
+ * or a blocked merge resolves (`outcome`); null on an older daemon.
+ */
+export function resolveAgentWorktree(sid: SessionId, action: WorktreeAction): Promise<ResolveWorktreeResult | null> {
+  return client.callOptional({ type: 'resolve_agent_worktree', session_id: sid, action }, { timeoutMs: WORKTREE_TIMEOUT_MS });
+}
+
+/** Sets a session's agent defaults (fields left out keep their value); the session's meta follows. */
+export function setAgentOptions(sid: SessionId, patch: Partial<AgentOptions>): Promise<AgentOptions | null> {
+  return client.callOptional({ type: 'set_agent_options', session_id: sid, ...patch });
+}
+
+/** A session's agent defaults (`meta.agent_options`). */
+export function useAgentOptions(sid: SessionId | null | undefined): AgentOptions {
+  const session = useSession(sid);
+  const meta = session?.meta;
+  return useMemo(() => agentOptionsFromMeta(meta), [meta]);
+}
+
+/** The group a session belongs to (root, board, recent links); the links go to the store. Null on an older daemon. */
+export async function loadAgentGroup(sid: SessionId): Promise<AgentGroup | null> {
+  const g = await client.callOptional({ type: 'get_agent_group', session_id: sid });
+  if (g) store.setAgentLinks(g.root, g.links);
+  return g;
+}
+
+const NO_LINKS: readonly AgentLink[] = Object.freeze([]);
+
+/** The links between the members of the group whose root is `root`, oldest first. */
+export function useAgentLinks(root: SessionId | null | undefined): readonly AgentLink[] {
+  return useStoreValue(root ? ['links'] : NO_KEYS, () => (root ? store.agentLinks.get(root) ?? NO_LINKS : NO_LINKS), [root ?? null]);
+}
+
+/** The root of the agent group `sid` belongs to: up through agent parents to the top-level session. */
+export function useAgentRoot(sid: SessionId | null | undefined): SessionId | null {
+  return useStoreValue(
+    sid ? ['sessions'] : NO_KEYS,
+    () => {
+      let cur = sid ? store.sessions.get(sid)?.meta : undefined;
+      for (let i = 0; cur && i < 1_000; i++) {
+        const parent = cur.parent_id ? store.sessions.get(cur.parent_id)?.meta : undefined;
+        if (!parent || !isAgentSession(cur)) break;
+        cur = parent;
+      }
+      return cur?.id ?? null;
+    },
+    [sid ?? null],
+  );
+}
+
+/** Every agent anywhere below `root`, with its depth (1 = a child of the root), in spawn order per level. */
+export function useAgentTree(root: SessionId | null | undefined): readonly { session: Session; depth: number }[] {
+  const prev = useRef<readonly { session: Session; depth: number }[]>([]);
+  return useStoreValue(
+    root ? ['sessions'] : NO_KEYS,
+    () => {
+      if (!root) return [];
+      const children = new Map<SessionId, Session[]>();
+      for (const e of store.sessions.values()) {
+        const p = e.meta.parent_id;
+        if (p && e.meta.id !== root && isAgentSession(e.meta)) children.set(p, [...(children.get(p) ?? []), e.meta]);
+      }
+      const out: { session: Session; depth: number }[] = [];
+      const walk = (id: SessionId, depth: number) => {
+        for (const c of (children.get(id) ?? []).sort(bySpawn)) {
+          if (out.length >= 500 || out.some((o) => o.session.id === c.id)) continue;
+          out.push({ session: c, depth });
+          walk(c.id, depth + 1);
+        }
+      };
+      walk(root, 1);
+      const p = prev.current;
+      if (p.length === out.length && p.every((o, i) => o.session === out[i]!.session && o.depth === out[i]!.depth)) return p;
+      prev.current = out;
+      return out;
+    },
+    [root ?? null],
   );
 }
 
@@ -1197,6 +1309,51 @@ export function restoreMessages(sid: SessionId, ids: readonly MessageId[], allow
 
 export function eraseMessages(sid: SessionId, ids: readonly MessageId[]): Promise<EraseMessagesResult | null> {
   return client.callOptional({ type: 'erase_messages', session_id: sid, message_ids: [...ids] }, laneOptions(sid));
+}
+
+// ---- rewinding files (docs/CHECKPOINTS_PLAN.md) -----------------------------------------------
+
+/** What a file rewind is about: back to before a message, or undoing an earlier rewind. */
+export type FileRewindTarget = { messageId: MessageId; rewindId?: undefined } | { rewindId: string; messageId?: undefined };
+
+function rewindTarget(t: FileRewindTarget): { message_id: MessageId } | { rewind_id: string } {
+  return t.rewindId !== undefined ? { rewind_id: t.rewindId } : { message_id: t.messageId };
+}
+
+/** What rewinding the files would do (changes nothing); null when the daemon cannot rewind files. */
+export function previewFileRewind(sid: SessionId, target: FileRewindTarget): Promise<FileRewindPreview | null> {
+  return client.callOptional({ type: 'preview_file_rewind', session_id: sid, ...rewindTarget(target) }, laneOptions(sid));
+}
+
+export interface RewindFilesOptions {
+  /** Conflicts (changed since the agent's edit) to write over; the others are kept. */
+  overwrite?: readonly string[];
+  /** Ready files to keep as they are. */
+  skip?: readonly string[];
+  /** The message and everything after it also leave the context (only with `messageId`). */
+  conversation?: boolean;
+  allowSummaryReset?: boolean;
+}
+
+/** Rewinds the files as the preview described; null when the daemon cannot. */
+export function rewindFiles(sid: SessionId, target: FileRewindTarget, opts: RewindFilesOptions = {}): Promise<RewindFilesResult | null> {
+  return client.callOptional(
+    {
+      type: 'rewind_files',
+      session_id: sid,
+      ...rewindTarget(target),
+      ...(opts.overwrite?.length ? { overwrite: [...opts.overwrite] } : {}),
+      ...(opts.skip?.length ? { skip: [...opts.skip] } : {}),
+      ...(opts.conversation ? { conversation: true } : {}),
+      ...(opts.allowSummaryReset ? { allow_summary_reset: true } : {}),
+    },
+    laneOptions(sid),
+  );
+}
+
+/** The session's latest file rewinds (`meta.file_rewinds`, latest first). */
+export function useFileRewinds(sid: SessionId | null | undefined): readonly FileRewindRecord[] {
+  return useStoreValue(sid ? [`s:${sid}`] : NO_KEYS, () => fileRewindsFromMeta(sid ? store.sessions.get(sid)?.meta.meta : null), [sid]);
 }
 
 /** Every fork by the message it was forked from, built once per change of the session list. */
@@ -2077,6 +2234,47 @@ export async function updateConfig(patch: ConfigPatch): Promise<ConfigView> {
   return config;
 }
 
+/** How often {@link updateConfigFrom} builds its patch again after a `stale` refusal. */
+const STALE_RETRIES = 3;
+
+/** The daemon refused a change built from settings that have changed since (`base_revision`). */
+export function isStale(e: unknown): boolean {
+  return e instanceof Error && (e as { code?: string }).code === 'stale';
+}
+
+/**
+ * A change that rewrites a list (`safety.allow`, `lsp.trusted_dirs`, `search.disabled`…): `build`
+ * makes the patch from the settings as the daemon has them now (it reads config.toml again first),
+ * and the patch goes with their `revision`, so nothing added by hand in between is dropped. When the
+ * settings changed meanwhile the daemon refuses it (`stale`) and the patch is built again. `build`
+ * returns null when there is nothing to change. A daemon without revisions takes the patch as before.
+ */
+export async function updateConfigFrom(build: (config: ConfigView) => ConfigPatch | null): Promise<ConfigView> {
+  for (let attempt = 0; ; attempt++) {
+    const { config: fresh } = await client.call({ type: 'get_config' });
+    store.setConfig(fresh);
+    const patch = build(fresh);
+    if (!patch) return fresh;
+    try {
+      const { config } = await client.call(
+        fresh.revision ? { type: 'update_config', patch, base_revision: fresh.revision } : { type: 'update_config', patch },
+      );
+      store.setConfig(config);
+      return config;
+    } catch (e) {
+      if (attempt < STALE_RETRIES && isStale(e)) continue;
+      throw e;
+    }
+  }
+}
+
+/** Takes a notice about config.toml away (`ConfigView.notices`). */
+export async function dismissConfigNotice(id: string): Promise<ConfigView> {
+  const { config } = await client.call({ type: 'dismiss_config_notice', id });
+  store.setConfig(config);
+  return config;
+}
+
 /** Probe a provider (latency, model count, redacted error). */
 export async function testProvider(provider: string): Promise<TestProviderResult> {
   return client.call({ type: 'test_provider', provider });
@@ -2088,6 +2286,16 @@ export async function fetchSearchEngines(): Promise<readonly SearchEngineStatus[
   return r?.engines ?? null;
 }
 
+/** What the `desktop` tool did lately, newest first (`null` on an older daemon). */
+export async function fetchDesktopActivity(): Promise<DesktopActivityResult | null> {
+  return client.callOptional({ type: 'desktop_activity' });
+}
+
+/** The language servers: which are installed, which run where (`null` on an older daemon). */
+export async function fetchLspStatus(): Promise<LspStatusResult | null> {
+  return client.callOptional({ type: 'lsp_status' });
+}
+
 /** Store a search engine's API key in the daemon (never read back). `null` removes it. */
 export async function setSearchKey(engine: string, key: string | null): Promise<SetSearchKeyResult> {
   return client.call({ type: 'set_search_key', engine, key });
@@ -2096,6 +2304,88 @@ export async function setSearchKey(engine: string, key: string | null): Promise<
 /** One real search on one engine; it spends a search where searches cost money. */
 export async function testSearchEngine(engine: string): Promise<TestSearchEngineResult> {
   return client.call({ type: 'test_search_engine', engine });
+}
+
+/** Chrome for Testing is a ~210 MB download and unzip: give `install_browser` time. */
+export const INSTALL_BROWSER_TIMEOUT_MS = 30 * 60_000;
+
+/** The `browser` tool's browser, solving services, spending and saved logins (`null` on an older daemon). */
+export async function fetchBrowserStatus(): Promise<BrowserStatusResult | null> {
+  return client.callOptional({ type: 'browser_status' });
+}
+
+/** Download Chrome for Testing into codado's data directory (minutes); the status afterwards. */
+export async function installBrowser(): Promise<BrowserStatusResult> {
+  return client.call({ type: 'install_browser' }, { timeoutMs: INSTALL_BROWSER_TIMEOUT_MS });
+}
+
+/** Close codado's browser and delete its profile (every site signed out; saved logins stay). */
+export async function clearBrowserProfile(): Promise<BrowserStatusResult> {
+  return client.call({ type: 'clear_browser_profile' });
+}
+
+/** Store a captcha-solving service's key in the daemon (never read back). `null` removes it. */
+export async function setSolverKey(service: string, key: string | null): Promise<SetSolverKeyResult> {
+  return client.call({ type: 'set_solver_key', service, key });
+}
+
+/** Ask a solving service for the account's balance (free); a failure is `ok: false`. */
+export async function testSolver(service: string): Promise<TestSolverResult> {
+  return client.call({ type: 'test_solver', service });
+}
+
+/** Add or replace a saved login; `password: null` keeps the stored one. The list afterwards. */
+export async function setBrowserLogin(login: { name: string; site: string; username: string; password: string | null }): Promise<BrowserLoginsResult> {
+  return client.call({ type: 'set_browser_login', ...login });
+}
+
+/** Delete a saved login. The list afterwards. */
+export async function removeBrowserLogin(name: string): Promise<BrowserLoginsResult> {
+  return client.call({ type: 'remove_browser_login', name });
+}
+
+/** A saved login's password, for the user to see. Keep it only while it is on screen. */
+export async function revealBrowserLogin(name: string): Promise<RevealBrowserLoginResult> {
+  return client.call({ type: 'reveal_browser_login', name });
+}
+
+// ---- the browser pane (components/browser/BrowserPane.tsx) ----
+
+/**
+ * This connection's live view of a session's browser: the tab to show (null: follow the agent),
+ * the pane's CSS size and devicePixelRatio. `sessionId: null` stops it. The state now (`null` on a
+ * daemon without the pane). Frames and state changes arrive as events (lib/browserView.ts).
+ */
+export async function browserView(view: { sessionId: SessionId | null; tab?: string | null; width?: number; height?: number; scale?: number }): Promise<BrowserViewState | null> {
+  if (view.sessionId === null) return client.callOptional({ type: 'browser_view', session_id: null });
+  return client.callOptional({
+    type: 'browser_view',
+    session_id: view.sessionId,
+    tab: view.tab ?? null,
+    width: view.width === undefined ? null : Math.max(0, Math.round(view.width)),
+    height: view.height === undefined ? null : Math.max(0, Math.round(view.height)),
+    scale: view.scale ?? null,
+  });
+}
+
+/** `browser_frame` `frame` was drawn (or dropped): the next one may come. Never throws. */
+export function browserViewAck(frame: number): void {
+  client.callOptional({ type: 'browser_view_ack', frame }).catch(() => {});
+}
+
+/** The user's input in the pane, to the viewed tab (or `tab`). */
+export async function browserInput(sessionId: SessionId, input: BrowserInputEvent, tab?: string | null): Promise<void> {
+  await client.callOptional({ type: 'browser_input', session_id: sessionId, tab: tab ?? null, input });
+}
+
+/** Pop the session's browser out as its own window (`popped: true`) or dock it back in the pane. The state afterwards. */
+export async function browserWindow(sessionId: SessionId, popped: boolean): Promise<BrowserViewState | null> {
+  return client.callOptional({ type: 'browser_window', session_id: sessionId, popped });
+}
+
+/** Whether this client shows the browser in its pane (main sends it in Electron; tests, the dev page). */
+export async function browserClient(dock: boolean, home?: { x: number; y: number } | null): Promise<void> {
+  await client.callOptional({ type: 'browser_client', dock, ...(home ? { home } : {}) });
 }
 
 /** The services a provider can be added from (`null` on a daemon without presets). */

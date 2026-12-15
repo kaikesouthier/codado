@@ -1,12 +1,13 @@
-import { Columns2, Eye, EyeOff, Folder, GitBranch, MoreHorizontal, PanelRight } from 'lucide-react';
+import { Columns2, Eye, EyeOff, Folder, GitBranch, Globe, MoreHorizontal, Network, PanelRight } from 'lucide-react';
 import { useRef } from 'react';
-import { clearWatch, useAppSettings, useCostWithAgents, useFeature, useModel, useSession, useSplitSessionId, useWatch, useWorkspaceInfo } from '@/lib/api';
+import { clearWatch, setAgentOptions, useAgent, useAgentOptions, useAppSettings, useCostWithAgents, useFeature, useModel, useSession, useSplitSessionId, useWatch, useWorkspaceInfo } from '@/lib/api';
 import { displayPath, formatCost, hasEstimatedCost, sshHost } from '@/lib/format';
 import type { SessionId } from '@/lib/protocol/types';
-import { IconButton, Menu, Tooltip, cx } from '../common';
+import { IconButton, Menu, Tag, Tooltip, cx, type MenuItem } from '../common';
 import { toggleSplit } from '../app/GlobalShortcuts';
 import { SPLIT_MIN_WIDTH, toggleInspector, useInspectorVisible, useWindowWidth } from '../app/layout';
 import { WindowControls } from '../app/WindowControls';
+import { toggleBrowserPane, useBrowserPaneOpen } from '../browser/paneState';
 import { useHeaderCompression } from './compression';
 import { ContextPill } from './ContextPill';
 import { ModelPill } from './ModelPill';
@@ -16,6 +17,29 @@ import { StatePill, useTurnStart } from './StatePill';
 import { TitleEditor } from './TitleEditor';
 import { openWatchDialog } from '../watch/watchModel';
 import { WatchPill } from '../watch/WatchPill';
+
+/** The "⋯" menu's agent defaults: worktrees for `general` agents, and the manager disposition. */
+function agentItems(sid: SessionId, opts: { worktrees: boolean; manager: boolean }): Array<MenuItem | 'separator'> {
+  return [
+    {
+      label: 'Agents in git worktrees',
+      icon: <GitBranch size={14} />,
+      description: 'Each agent that changes code gets its own branch and checkout',
+      checked: opts.worktrees,
+      toggle: true,
+      onSelect: () => void setAgentOptions(sid, { worktrees: !opts.worktrees }).catch(() => {}),
+    },
+    {
+      label: 'Manager mode',
+      icon: <Network size={14} />,
+      description: 'Orchestrates agents and rarely interrupts you',
+      checked: opts.manager,
+      toggle: true,
+      onSelect: () => void setAgentOptions(sid, { manager: !opts.manager }).catch(() => {}),
+    },
+    'separator',
+  ];
+}
 
 /** Path shown in the header and project cards: `ssh://host/srv/x` → `/srv/x`, else `~/…`. */
 export function workspacePath(cwd: string): string {
@@ -44,6 +68,7 @@ export function Header({ sessionId }: { sessionId: SessionId | null }) {
   const split = useSplitSessionId();
   const width = useWindowWidth();
   const inspector = useInspectorVisible();
+  const browserOpen = useBrowserPaneOpen();
   const ref = useRef<HTMLElement>(null);
   const model = useModel(session?.model);
   const turnStart = useTurnStart(session?.id);
@@ -53,6 +78,11 @@ export function Header({ sessionId }: { sessionId: SessionId | null }) {
   const withAgents = useCostWithAgents(session?.id);
   // An older daemon has no watchguard: the "⋯" menu then holds only Split view, as before.
   const watchable = useFeature('set_watch') !== false;
+  // Agent defaults (worktrees, the manager disposition) are for top-level sessions.
+  const agentOpts = useAgentOptions(session?.id);
+  const isAgent = !!useAgent(session?.id);
+  const agentDefaults = useFeature('set_agent_options') !== false && !!session && !isAgent;
+  const hasMenu = watchable || agentDefaults;
   // The daemon follows every appended message with a session_upserted carrying the new count.
   const messageCount = session?.message_count ?? 0;
   // Everything that changes what the header holds (not the ticking elapsed text): a change re-measures.
@@ -72,6 +102,7 @@ export function Header({ sessionId }: { sessionId: SessionId | null }) {
         withAgents.count ? formatCost(withAgents.total) : '',
         ws?.branch ?? '',
         watch ? `${watch.state}:${watch.nudges_used}` : '',
+        agentOpts.manager ? 'manager' : '',
       ].join('|')
     : 'home';
   const step = useHeaderCompression(ref, contentKey);
@@ -93,6 +124,11 @@ export function Header({ sessionId }: { sessionId: SessionId | null }) {
               <TitleEditor session={session} />
               <StatePill session={session} />
               <WatchPill sessionId={session.id} />
+              {agentOpts.manager && !isAgent ? (
+                <Tag tone="accent" title="Manager mode: this session orchestrates its agents and rarely interrupts you">
+                  Manager
+                </Tag>
+              ) : null}
             </div>
             <div data-hdr-row2 className="flex min-w-0 items-center gap-3 text-xs whitespace-nowrap text-fg-3">
               <span className="flex min-w-15 shrink items-center gap-1.25" title={session.cwd}>
@@ -131,10 +167,10 @@ export function Header({ sessionId }: { sessionId: SessionId | null }) {
                 split button's place from step 4 on). Without the watchguard it shows only from step
                 4, and not at all below 1240 px, where split view (its only item) is unavailable. */}
             <span
-              data-show-at={watchable ? undefined : '4'}
-              data-hid={watchable || splitDisabled ? undefined : 'more'}
+              data-show-at={hasMenu ? undefined : '4'}
+              data-hid={hasMenu || splitDisabled ? undefined : 'more'}
               data-gap="6"
-              className={!watchable && splitDisabled ? 'hidden' : 'flex'}
+              className={!hasMenu && splitDisabled ? 'hidden' : 'flex'}
             >
               <Menu
                 align="end"
@@ -154,10 +190,16 @@ export function Header({ sessionId }: { sessionId: SessionId | null }) {
                         'separator' as const,
                       ]
                     : []),
+                  ...(agentDefaults ? agentItems(session.id, agentOpts) : []),
                   { label: split ? 'Close split view' : 'Split view', icon: <Columns2 size={14} />, shortcut: 'Ctrl+\\', disabled: splitDisabled, onSelect: toggleSplit },
                 ]}
               />
             </span>
+            {settings.browserPane !== 'window' ? (
+              <IconButton label="Browser" shortcut="Ctrl Shift B" aria-pressed={browserOpen} onClick={() => toggleBrowserPane()}>
+                <Globe size={16} strokeWidth={1.75} />
+              </IconButton>
+            ) : null}
             <IconButton
               label="Inspector"
               shortcut="Ctrl I"

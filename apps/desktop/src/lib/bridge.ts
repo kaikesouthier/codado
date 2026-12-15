@@ -24,6 +24,8 @@ import type {
   Platform,
   RestartDaemonResult,
   TitleBarOverlayColors,
+  UpdateInstallResult,
+  UpdateState,
   WindowChrome,
   WindowState,
 } from './ipc-contract';
@@ -46,12 +48,32 @@ export type {
   RestartBinarySource,
   RestartDaemonResult,
   TitleBarOverlayColors,
+  UpdateInstallResult,
+  UpdateMethod,
+  UpdateRelease,
+  UpdateState,
   WindowChrome,
   WindowState,
 } from './ipc-contract';
 export { DEFAULT_APP_SETTINGS, INITIAL_CONNECTION_INFO } from './ipc-contract';
 
 export type Unsubscribe = () => void;
+
+/**
+ * The in-app updater (docs/UPDATES_PLAN.md): Electron's (electron/updater.ts), or the mock's
+ * (`?update=`). Installing happens only through `install`, on the user's click.
+ */
+export interface BridgeUpdates {
+  getState(): Promise<UpdateState>;
+  /** "Check now". Resolves the state after the check. */
+  check(): Promise<UpdateState>;
+  install(): Promise<UpdateInstallResult>;
+  /** The "updated" notice was shown. */
+  dismissNotice(): void;
+  /** Quit and start the app again. */
+  relaunch(): void;
+  onState(cb: (state: UpdateState) => void): Unsubscribe;
+}
 
 /** A picked file: a path (Electron) or a browser File (browser/mock bridges). */
 export interface BridgePickedFile extends PickedFile {
@@ -185,6 +207,8 @@ export interface Bridge {
   planDaemonRestart(): Promise<DaemonRestartPlan>;
   /** Settings' "Restart daemon": the live hand-off restart (`codado upgrade`). Never rejects. */
   restartDaemonWithHandoff(): Promise<DaemonRestartResult>;
+  /** Settings › Daemon & about › Updates. Absent in the browser preview, which cannot update. */
+  readonly updates?: BridgeUpdates;
 
   readonly window: WindowControls;
 
@@ -208,10 +232,14 @@ declare global {
 // ---------------------------------------------------------------------------------------------
 // Selection and the process-wide instance
 
+/** `?update=` of the mock bridge (src/lib/mock/updates.ts). */
+export const MOCK_UPDATE_MODES = ['none', 'available', 'appimage', 'deb', 'manual', 'error', 'fail', 'updated'] as const;
+export type MockUpdateMode = (typeof MOCK_UPDATE_MODES)[number];
+
 export interface BridgeSelection {
   /**
    * `?mock=1` → MockBridge. Options: `scenario` (main | empty | long | idle | permission | states |
-   * fresh), `stream=0` (no live stream: stable screenshots), `speed`, `theme`, `density`, `platform`, `restart` (Settings' "Restart daemon": same | newer | unavailable | fail).
+   * fresh), `stream=0` (no live stream: stable screenshots), `speed`, `theme`, `density`, `platform`, `restart` (Settings' "Restart daemon": same | newer | unavailable | fail), `update` (the updater: see MOCK_UPDATE_MODES).
    */
   mock: {
     scenario: string;
@@ -222,6 +250,8 @@ export interface BridgeSelection {
     platform?: Platform;
     /** Settings' "Restart daemon" in the mock: same | newer | unavailable | fail. */
     restart?: 'same' | 'newer' | 'unavailable' | 'fail';
+    /** The updater in the mock (`?update=`): none | available | appimage | deb | manual | error | fail | updated. */
+    update?: MockUpdateMode;
   } | null;
   /** `?daemon=<port>&token=<token>` (dev/tests only). */
   daemon: { port: number; token: string | null } | null;
@@ -240,6 +270,7 @@ export function readBridgeSelection(search: string): BridgeSelection {
           density: pick(q.get('density'), ['comfortable', 'compact'] as const),
           platform: pick(q.get('platform'), ['win32', 'linux', 'darwin'] as const),
           restart: pick(q.get('restart'), ['same', 'newer', 'unavailable', 'fail'] as const),
+          update: pick(q.get('update'), MOCK_UPDATE_MODES),
         }
       : null;
   const port = Number(q.get('daemon'));

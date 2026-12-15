@@ -67,13 +67,21 @@ pub struct ElementInfo {
     pub focusable: bool,
 }
 
-/// What the indicator shows while a call runs.
+/// What the indicator shows: bright while a call acts, dimmed while the model thinks between the
+/// calls of a turn (`[desktop] signal`, see `signal.rs`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Overlay {
     /// What is being controlled: "Notepad", "your screen".
     pub label: String,
     /// The frame drawn around it, if any.
     pub rect: Option<Rect>,
+    /// The window the frame is around: while dimmed, the frame follows it (moved, resized) and
+    /// leaves it while it is minimized or once it closed.
+    pub window: Option<u64>,
+    /// A call acts now (bright; the stop hotkey and the take-over watch are on). Otherwise the
+    /// model is thinking and may act again (dimmed; the stop hotkey stays on, the take-over watch
+    /// is off).
+    pub acting: bool,
 }
 
 pub trait Backend {

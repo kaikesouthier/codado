@@ -51,12 +51,12 @@ impl HostAllow {
         parts.join(",")
     }
 
-    fn allows_name(&self, host: &str) -> bool {
+    pub(crate) fn allows_name(&self, host: &str) -> bool {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
         self.names.contains(&host)
     }
 
-    fn allows_ip(&self, ip: IpAddr) -> bool {
+    pub(crate) fn allows_ip(&self, ip: IpAddr) -> bool {
         let ip = embedded_v4(ip).map_or(ip, IpAddr::V4);
         self.nets.iter().any(|(net, len)| same_prefix(*net, ip, *len))
     }

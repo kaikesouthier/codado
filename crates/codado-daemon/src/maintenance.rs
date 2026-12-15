@@ -5,6 +5,8 @@
 //! both on a timer. Nothing here deletes data a session still refers to: the blob sweep only
 //! removes blob files nothing references and that are at least an hour old, and saved shell
 //! output is only removed once it is older than [`SAVED_OUTPUT_MAX_AGE`] (or with its session).
+//! The file history kept for "Rewind files" goes once it is older than `[checkpoints] keep_days`
+//! (docs/CHECKPOINTS_PLAN.md).
 
 use codado_store::Store;
 use std::path::PathBuf;
@@ -19,8 +21,27 @@ pub(crate) const SWEEP_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 /// its session exists; it is a convenience copy of text the model already saw in part.
 pub(crate) const SAVED_OUTPUT_MAX_AGE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
 
-/// Runs one round: collects orphaned blobs and removes stale saved shell output.
-pub(crate) async fn sweep_once(store: &Store, outputs_root: PathBuf) {
+/// Drops the file history older than `max_age` (none: kept as long as its session).
+pub(crate) async fn prune_file_history(store: &Store, max_age: Option<Duration>) {
+    let Some(max_age) = max_age else { return };
+    let before = codado_core::now_ms().saturating_sub(i64::try_from(max_age.as_millis()).unwrap_or(i64::MAX));
+    match store.prune_file_changes(before).await {
+        Ok(0) => {}
+        Ok(removed) => tracing::info!(removed, "dropped old file history"),
+        Err(e) => tracing::warn!("cannot drop old file history: {e}"),
+    }
+}
+
+/// How long `[checkpoints] keep_days` keeps the file history (none: 0, kept with the session).
+pub(crate) fn file_history_age(config: &codado_core::config::Config) -> Option<Duration> {
+    let days = config.checkpoints.keep_days;
+    (days > 0).then(|| Duration::from_secs(days.saturating_mul(24 * 60 * 60)))
+}
+
+/// Runs one round: drops old file history, collects orphaned blobs (those included) and removes
+/// stale saved shell output.
+pub(crate) async fn sweep_once(store: &Store, outputs_root: PathBuf, file_history: Option<Duration>) {
+    prune_file_history(store, file_history).await;
     match store.collect_blobs().await {
         Ok(r) if r.removed > 0 || r.failed > 0 => {
             tracing::info!(removed = r.removed, bytes_freed = r.bytes_freed, failed = r.failed, "swept orphaned blobs");
@@ -39,14 +60,22 @@ pub(crate) async fn sweep_once(store: &Store, outputs_root: PathBuf) {
 }
 
 /// The housekeeping loop: a round every `every` until `stop` fires. The first round is `every`
-/// after the start (startup has its own sweep inside `Store::open`).
-pub(crate) async fn run(store: Store, outputs_root: PathBuf, every: Duration, stop: CancellationToken) {
+/// after the start (startup has its own sweep inside `Store::open`); the file history is pruned at
+/// the start too. `file_history` reads `keep_days` from the configuration in effect.
+pub(crate) async fn run(
+    store: Store,
+    outputs_root: PathBuf,
+    every: Duration,
+    stop: CancellationToken,
+    file_history: impl Fn() -> Option<Duration> + Send + 'static,
+) {
+    prune_file_history(&store, file_history()).await;
     let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _ = stop.cancelled() => return,
-            _ = ticker.tick() => sweep_once(&store, outputs_root.clone()).await,
+            _ = ticker.tick() => sweep_once(&store, outputs_root.clone(), file_history()).await,
         }
     }
 }
@@ -73,7 +102,7 @@ mod tests {
         let store = Store::open(dir.path()).await.unwrap();
         let orphan = old_orphan(&store, 'a');
         let stop = CancellationToken::new();
-        let task = tokio::spawn(run(store.clone(), dir.path().join("outputs"), Duration::from_millis(50), stop.clone()));
+        let task = tokio::spawn(run(store.clone(), dir.path().join("outputs"), Duration::from_millis(50), stop.clone(), || None));
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         while orphan.exists() {
             assert!(tokio::time::Instant::now() < deadline, "the orphaned blob was never collected");
@@ -99,7 +128,7 @@ mod tests {
         drop(file);
         let empty = root.join("ses_empty");
         std::fs::create_dir_all(&empty).unwrap();
-        sweep_once(&store, root.clone()).await;
+        sweep_once(&store, root.clone(), None).await;
         assert!(!stale.exists() && fresh.exists());
         assert!(session.exists(), "a session directory that still holds a file stays");
         assert!(!empty.exists(), "an empty session directory goes");

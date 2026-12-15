@@ -205,7 +205,7 @@ impl Tool for GitTool {
             return ToolOutput::error(network_path_error(p));
         }
         let cwd = ctx.cwd.clone();
-        let git_config = ctx.policy.git.clone();
+        let git_config = ctx.policy.git.get();
         let trusted_root = match tokio::task::spawn_blocking(move || crate::gitcmd::trusted_root(&cwd, &git_config)).await {
             Ok(t) => t,
             Err(e) => return ToolOutput::error(format!("Error: git trust check failed: {e}")),

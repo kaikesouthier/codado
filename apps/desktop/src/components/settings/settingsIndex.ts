@@ -4,7 +4,7 @@
  * the TUI and the CLI) and "This app" (saved on this computer). A search matches rows on every
  * page; providers, search engines and shortcuts are added at runtime by name.
  */
-import { Bell, Box, Earth, Keyboard, Palette, Plug, Server, type LucideIcon } from 'lucide-react';
+import { Bell, Blocks, Box, Compass, Earth, Keyboard, MonitorCog, Palette, Plug, Server, ShieldCheck, type LucideIcon } from 'lucide-react';
 import type { SettingsSection } from '../app/route';
 import type { SettingsScope } from './SettingsCard';
 
@@ -21,7 +21,11 @@ export interface SettingsPageDef {
 export const SETTINGS_PAGES: readonly SettingsPageDef[] = [
   { id: 'providers', label: 'Providers', icon: Plug, scope: 'shared', purpose: "Model providers and their API keys. Keys stay in the daemon's .env, never in the app." },
   { id: 'search', label: 'Web search', icon: Earth, scope: 'shared', purpose: "The engines the web_search tool uses, and their keys. Keys stay in the daemon's .env." },
+  { id: 'browser', label: 'Browser', icon: Compass, scope: 'shared', purpose: "The browser tool: the browser it runs, its sign-ins, paid captcha solving and saved logins. Keys and passwords stay in the daemon." },
+  { id: 'desktop', label: 'Desktop control', icon: MonitorCog, scope: 'shared', purpose: 'The desktop tool: models see and operate the apps on this computer with screenshots, mouse and keyboard.' },
+  { id: 'mcp', label: 'MCP servers', icon: Blocks, scope: 'shared', purpose: "Model Context Protocol servers whose tools your sessions can use. Secret values stay in the daemon's .env." },
   { id: 'defaults', label: 'Session defaults', icon: Box, scope: 'shared', purpose: 'What a new session starts with. Each session can change its own.' },
+  { id: 'safety', label: 'Safety', icon: ShieldCheck, scope: 'shared', purpose: 'Hard limits on what any session may do, in every mode, Auto included. Only you change them; the agent cannot.' },
   { id: 'daemon', label: 'Daemon & about', icon: Server, scope: 'shared', purpose: 'The background service that runs your sessions, and the versions installed.' },
   { id: 'appearance', label: 'Appearance', icon: Palette, scope: 'app', purpose: 'Theme, text and window.' },
   { id: 'notifications', label: 'Notifications', icon: Bell, scope: 'app', purpose: 'When codado notifies you while it is in the background.' },
@@ -51,14 +55,43 @@ export interface SettingsRowEntry {
 export const SETTINGS_ROWS: readonly SettingsRowEntry[] = [
   { section: 'providers', row: 'add-provider', label: 'Add a provider', help: 'OpenAI, Gemini, Groq, Mistral, Ollama, LM Studio, or any OpenAI-compatible server', keywords: 'base url custom endpoint compatible api key keys' },
   { section: 'search', row: 'search-mode', label: 'Search with', help: 'Every engine with a key at once, or one at a time', keywords: 'web search engines merge fallback cost all at once first api key keys' },
+  { section: 'browser', row: 'browser-pane', label: 'Show the browser', help: 'In a pane of the app, or in its own window', keywords: 'pane dock docked pop out own window in the app live view watch agent browsing' },
+  { section: 'browser', row: 'browser-enabled', label: 'Browser', help: 'Let models drive a real Chromium browser', keywords: 'browser tool chrome edge chromium web pages websites sign in automation' },
+  { section: 'browser', row: 'browser-window', label: 'Show the window', help: 'Visible or headless; hand-offs need the window', keywords: 'headless visible window hand-off handoff' },
+  { section: 'browser', row: 'browser-program', label: 'Which browser', help: 'Chrome, Edge, Brave or Chromium, or a Chrome for Testing download', keywords: 'chrome edge brave chromium download install chrome for testing path' },
+  { section: 'browser', row: 'browser-profile', label: 'Signed-in sites', help: "Codado's browser profile, and Sign out everywhere", keywords: 'profile cookies sign out log out logout clear site data' },
+  { section: 'browser', row: 'captcha-solver', label: 'Paid captcha solving', help: 'Off, 2Captcha or CapMonster Cloud, and their keys', keywords: 'captcha recaptcha hcaptcha turnstile cloudflare solver solving service 2captcha capmonster api key keys balance' },
+  { section: 'browser', row: 'captcha-cap', label: 'Daily cap', help: 'Paid captcha solves stop for the day at this amount', keywords: 'captcha spend spent spending limit budget cost dollars' },
+  { section: 'browser', row: 'browser-add-login', label: 'Saved logins', help: 'Passwords the browser tool fills by name, on their own site only', keywords: 'passwords logins credentials accounts username add reveal remove' },
+  { section: 'desktop', row: 'desktop-enabled', label: 'Desktop control', help: 'Let models see and operate the apps on your screen', keywords: 'computer use desktop screen screenshots mouse keyboard apps control automation on off' },
+  { section: 'desktop', row: 'desktop-whole-screen', label: 'Whole screen', help: 'When no app is named, see and act on the whole screen', keywords: 'desktop full screen display monitor one app at a time screenshots' },
+  { section: 'desktop', row: 'desktop-signal', label: 'Signal', help: 'A frame around the app and a pill: the whole reply, or only while acting', keywords: 'desktop frame border pill overlay indicator highlight controlling dimmed whole reply only while acting' },
+  { section: 'desktop', row: 'desktop-stop', label: 'Stop hotkey', help: 'Ctrl+Alt+Esc stops the reply', keywords: 'desktop stop hotkey shortcut emergency abort halt ctrl alt esc pause' },
+  { section: 'desktop', row: 'desktop-allow-apps', label: 'Allowed apps', help: 'Lift the default blocks, such as terminals', keywords: 'desktop allow allowed apps terminal powershell cmd windows terminal git bash exceptions' },
+  { section: 'desktop', row: 'desktop-deny-apps', label: 'Blocked apps', help: 'Apps the desktop tool never controls', keywords: 'desktop deny denied block blocked apps never off-limits' },
+  { section: 'desktop', row: 'desktop-activity', label: 'Recent activity', help: 'What the desktop tool did lately, and in which session', keywords: 'desktop log history activity actions audit recent' },
+  { section: 'mcp', row: 'add-mcp-server', label: 'Add an MCP server', help: 'A command to run, or a URL to connect to', keywords: 'mcp model context protocol server tools plugin connector stdio http sse' },
+  { section: 'mcp', row: 'mcp-tool-search', label: 'MCP tool search', help: 'Load MCP tools on demand when there are many', keywords: 'mcp tool search mcp_search context budget schemas' },
   { section: 'defaults', row: 'default-model', label: 'Model', help: 'Used by New session and codado run', keywords: 'default model new session' },
   { section: 'defaults', row: 'default-effort', label: 'Reasoning effort', help: 'Only the levels this model has', keywords: 'thinking effort default' },
   { section: 'defaults', row: 'permission-mode', label: 'Permission mode', help: 'What new sessions may do without asking you first', keywords: 'permissions auto accept edits ask before writes read-only risky allow rules' },
-  { section: 'defaults', row: 'desktop-control', label: 'Desktop control', help: 'Let models see and operate the apps on your screen', keywords: 'computer use desktop screen screenshots mouse keyboard apps control automation' },
+  { section: 'safety', row: 'safety-download-run', label: 'Download and run', help: 'curl | sh, iex (iwr …), running a downloaded program', keywords: 'safety limits hard curl pipe shell lolbin remote' },
+  { section: 'safety', row: 'safety-install', label: 'Installing software', help: 'System packages, global installs, programs on the PATH', keywords: 'safety limits apt brew winget choco npm global pip' },
+  { section: 'safety', row: 'safety-new-dependency', label: 'New dependency', help: 'A package added to the project by name', keywords: 'safety typosquatting npm add cargo add pip install package' },
+  { section: 'safety', row: 'safety-persistence', label: 'Persistence', help: 'Startup entries, scheduled tasks, services, shell profiles', keywords: 'safety cron schtasks registry run key autostart launchd systemd bashrc profile hooks' },
+  { section: 'safety', row: 'safety-weakening', label: 'Weakening security', help: 'Firewall, antivirus, sudo, certificates', keywords: 'safety defender firewall execution policy sudo chmod certificate' },
+  { section: 'safety', row: 'safety-credentials', label: 'Credentials and exfiltration', help: 'Keys, tokens, browser data, sending files away', keywords: 'safety ssh keys aws tokens secrets upload exfiltration' },
+  { section: 'safety', row: 'safety-hidden', label: 'Hidden commands', help: 'Encoded or assembled commands', keywords: 'safety obfuscation base64 encodedcommand' },
+  { section: 'safety', row: 'safety-auto-waits', label: 'Wait for me in Auto', help: 'Stop and ask instead of refusing in Auto', keywords: 'safety auto unattended overnight refuse ask wait' },
+  { section: 'safety', row: 'safety-tighten', label: 'Stricter after outside content', help: 'After web pages or other tools, Off and Note act as Ask', keywords: 'safety prompt injection untrusted web' },
+  { section: 'safety', row: 'safety-exceptions', label: 'Exceptions', help: 'Let one command or one host through one limit', keywords: 'safety allow exception rule host command' },
+  { section: 'defaults', row: 'language-servers', label: 'Language servers', help: 'Type-check a file after the model edits it', keywords: 'lsp diagnostics errors type check rust-analyzer typescript pyright gopls clangd trusted folders' },
   { section: 'daemon', row: 'status', label: 'Status', help: 'Whether the daemon is connected, its process and address', keywords: 'daemon pid uptime port address connected' },
   { section: 'daemon', row: 'restart', label: 'Restart daemon', help: 'Restart it, or switch it to a newer codado that is installed', keywords: 'restart upgrade update hand-off handoff version newer' },
   { section: 'daemon', row: 'resume', label: 'Resume interrupted turns', help: 'After a restart or a crash, running turns continue on their own', keywords: 'resume on start interrupted crash continue' },
   { section: 'daemon', row: 'config-file', label: 'Config file', help: 'config.toml, where every client setting is saved', keywords: 'config toml file limits shell open' },
+  { section: 'daemon', row: 'update-status', label: 'Updates', help: 'Is a newer codado released? Install it, check now', keywords: 'update upgrade new version release download install check latest' },
+  { section: 'daemon', row: 'update-auto', label: 'Check for updates automatically', help: 'At start-up and every 6 hours', keywords: 'update automatic check auto releases github' },
   { section: 'daemon', row: 'about', label: 'About', help: 'App and daemon versions, platform and protocol', keywords: 'version about platform protocol build commit' },
   { section: 'appearance', row: 'theme', label: 'Theme', help: 'Ink, Paper or Match system', keywords: 'dark light ink paper system mode colors' },
   { section: 'appearance', row: 'reading-font', label: 'Reading font', help: 'Serif or sans for assistant replies', keywords: 'font serif sans typeface' },

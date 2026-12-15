@@ -17,6 +17,7 @@ use codado_core::{
 use codado_provider::profile::ReasoningRoundtrip;
 use codado_provider::{Provider, ProviderError};
 use codado_tools::{OutputSink, ToolCtx, ToolKind};
+use codado_tools::desktop::activity::Outcome as DesktopActivity;
 use futures::StreamExt;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
@@ -218,17 +219,25 @@ pub(crate) async fn run(
     media: Arc<Mutex<MediaCache>>,
     kind: TurnKind,
 ) -> TurnOutcome {
-    // The session's tool set, fixed by its meta (an agent's kind and depth).
-    let profile = hub.profile_for(&shared.lock().session);
+    // The session's tool set: fixed by its meta (an agent's kind and depth), plus the tools of its
+    // MCP servers, refreshed before every step. The first request waits for servers still starting.
+    let session = shared.lock().session.clone();
+    let (profile, pending) = hub.turn_profile(&session, Some(&ctl.cancel)).await;
+    // An agent starts as its parent's turn stands: instructions written after untrusted content
+    // are untrusted too.
+    let inherited = session.parent_id.as_ref().is_some_and(|p| hub.safety_downloads(p).untrusted());
+    hub.safety_downloads(&session.id).set_untrusted(inherited);
     let turn = Turn {
         hub,
         shared: shared.clone(),
         ctl,
         media,
-        profile,
+        profile: Mutex::new(profile),
         proactive_failed: Default::default(),
         output_budget: Mutex::new(None),
+        untrusted: inherited.into(),
     };
+    turn.announce_mcp(&pending);
     let body = turn.run(kind);
     tokio::pin!(body);
     // The session's live activity goes out at most once a second while the turn runs; the ticker
@@ -357,13 +366,18 @@ struct Turn {
     shared: Arc<SessionShared>,
     ctl: Arc<TurnCtl>,
     media: Arc<Mutex<MediaCache>>,
-    profile: Arc<crate::agents::ToolProfile>,
+    /// The tool set of the current step (see `refresh_profile`).
+    profile: Mutex<Arc<crate::agents::ToolProfile>>,
     /// A proactive compaction's summarizer failed this turn: the later steps do not ask (and pay
     /// for) it again while the context still fits the model's window. Past the window it compacts
     /// anyway (with the fallback checkpoint if need be), and a context overflow still compacts.
     proactive_failed: std::sync::atomic::AtomicBool,
     /// What the tool outputs of the step running now may still add to the context (`fit_output`).
     output_budget: Mutex<Option<OutputBudget>>,
+    /// Safety limits, phase 2: this turn has used untrusted content (a web page, search results,
+    /// a tool codado does not control, a file outside the workspace), so `note` and `off` act as
+    /// `ask` for the rest of it.
+    untrusted: std::sync::atomic::AtomicBool,
 }
 
 /// Characters the tool outputs of one step may add before the context reaches the compaction
@@ -400,6 +414,40 @@ fn shorten_for_context(content: &str, keep: usize, saved_at: Option<&str>) -> St
 }
 
 impl Turn {
+    /// The tool set of the current step.
+    fn profile(&self) -> Arc<crate::agents::ToolProfile> {
+        self.profile.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Takes the session's tool set for the next step: an MCP server that came up or changed its
+    /// tools since the last step is in it (the same set is the same object, so the request stays
+    /// byte-identical while nothing changes).
+    async fn refresh_profile(&self) {
+        let session = self.shared.lock().session.clone();
+        let (profile, pending) = self.hub.turn_profile(&session, None).await;
+        *self.profile.lock().unwrap_or_else(|e| e.into_inner()) = profile;
+        self.announce_mcp(&pending);
+    }
+
+    /// Tells the session, once per server, about project MCP servers waiting for approval.
+    fn announce_mcp(&self, pending: &[String]) {
+        if pending.is_empty() {
+            return;
+        }
+        let mut g = self.shared.lock();
+        let fresh = crate::mcp::announce(&mut g.session.meta, pending);
+        if fresh.is_empty() {
+            return;
+        }
+        g.upserted();
+        let list = fresh.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+        let message = format!(
+            "This project's .mcp.json defines MCP servers that wait for your approval: {list}. They do not run until you approve \
+             them (Settings › MCP in the desktop app, /mcp trust <name> in the terminal)."
+        );
+        g.emit(Event::Notice { session_id: Some(self.shared.id.clone()), level: NoticeLevel::Info, message });
+    }
+
     async fn run(&self, kind: TurnKind) -> TurnOutcome {
         match kind {
             TurnKind::Fresh => {
@@ -429,7 +477,7 @@ impl Turn {
             }
         }
         self.ensure_context().await;
-        let max_steps = self.profile.max_steps.unwrap_or(self.hub.config().limits.max_steps).max(1);
+        let max_steps = self.profile().max_steps.unwrap_or(self.hub.config().limits.max_steps).max(1);
         let mut steps = 0u32;
         loop {
             if let Some(o) = self.check_stop() {
@@ -577,7 +625,7 @@ impl Turn {
                 let (est_tokens, _) = crate::compact::estimate_session_context(
                     &g,
                     &cache,
-                    self.profile.context_base,
+                    self.profile().context_base,
                     tools_sent,
                     roundtrip,
                     None,
@@ -626,6 +674,7 @@ impl Turn {
     }
 
     async fn step(&self) -> Flow {
+        self.refresh_profile().await;
         // The summaries of compactions this step ran: billed, so they count toward the message,
         // but they say nothing about the session's own context (see `finish_message`).
         let mut side: Vec<Usage> = self.maybe_auto_compact().await.into_iter().collect();
@@ -840,11 +889,12 @@ impl Turn {
         // answers without text or calls (stopped while thinking) and other models' reasoning.
         let reasoning_chars = sent_reasoning_chars(&messages, roundtrip);
         let tools_sent = info.as_ref().is_none_or(|i| i.supports_tools);
-        let tools = if tools_sent { (*self.profile.specs).clone() } else { Vec::new() };
+        let profile = self.profile();
+        let tools = if tools_sent { (*profile.specs).clone() } else { Vec::new() };
         let desired_max = max_output_tokens(info.as_ref(), effort, self.hub.config().limits.max_output_tokens);
         let max_tokens = match info.as_ref().map(|i| i.context_window).filter(|&w| w > 0) {
             Some(window) => {
-                let (sys, tls) = self.profile.context_base;
+                let (sys, tls) = profile.context_base;
                 let est_input = sys
                     + if tools_sent { tls } else { 0 }
                     + crate::hub::estimate_tokens(request_chars(&messages, roundtrip));
@@ -859,7 +909,7 @@ impl Turn {
         };
         let req = ChatRequest {
             model: model.model.clone(),
-            system: self.profile.system.to_owned(),
+            system: profile.system.to_owned(),
             messages,
             tools,
             max_tokens: Some(max_tokens),
@@ -1006,7 +1056,7 @@ impl Turn {
             media: &cache,
         };
         let last_context = g.session.usage.last_context_tokens;
-        Some(estimate_usage(&g.messages, mi, last_context, self.profile.context_base, meta.tools_sent, &ctx, meta.roundtrip))
+        Some(estimate_usage(&g.messages, mi, last_context, self.profile().context_base, meta.tools_sent, &ctx, meta.roundtrip))
     }
 
     /// Finalizes the streamed message; returns the turn outcome when the turn ends here.
@@ -1079,7 +1129,7 @@ impl Turn {
                     } else {
                         tc.state = ToolState::Pending;
                         let parsed = serde_json::from_str::<Value>(&tc.input).unwrap_or(Value::Null);
-                        tc.title = self.profile.tools.get(canonical_tool_name(&tc.name)).and_then(|t| t.title(&parsed));
+                        tc.title = self.profile().tools.get(canonical_tool_name(&tc.name)).and_then(|t| t.title(&parsed));
                     }
                 }
                 g.part_updated(mi, index);
@@ -1136,7 +1186,7 @@ impl Turn {
                 // An estimated request says nothing new about the live context (its
                 // `last_context_tokens` stays the measured one): clients keep the last breakdown.
                 let context = (!last.estimated).then(|| {
-                    context_breakdown(meta.reasoning_chars, last.input_tokens, self.profile.context_base, meta.tools_sent)
+                    context_breakdown(meta.reasoning_chars, last.input_tokens, self.profile().context_base, meta.tools_sent)
                 });
                 if context.is_some() {
                     g.context = context;
@@ -1251,22 +1301,32 @@ impl Turn {
     }
 
     fn is_read_only(&self, name: &str) -> bool {
-        self.profile.is_read_only(name)
+        self.profile().is_read_only(name)
     }
 
-    /// Marks calls that will not run as aborted.
+    /// Marks calls that will not run as aborted. `desktop` calls among them are recorded as never
+    /// run: refused after "deny and stop", stopped otherwise (Stop, the stop hotkey, a call cut off).
     fn abandon(&self, mi: usize, groups: &[Vec<(u32, ToolCallPart)>], why: Option<&str>) {
-        let mut g = self.shared.lock();
-        for (index, _) in groups.iter().flatten() {
-            if let Some(Part::ToolCall(tc)) = g.messages[mi].parts.get_mut(*index as usize)
-                && !tc.state.is_terminal()
-            {
-                tc.state = ToolState::Aborted;
-                tc.output = why.map(ToolOutput::error);
-                tc.ended_at = Some(now_ms());
-                g.part_updated(mi, *index);
-                g.checkpoint(mi, *index);
+        let mut unrun = Vec::new();
+        {
+            let mut g = self.shared.lock();
+            for (index, call) in groups.iter().flatten() {
+                if let Some(Part::ToolCall(tc)) = g.messages[mi].parts.get_mut(*index as usize)
+                    && !tc.state.is_terminal()
+                {
+                    tc.state = ToolState::Aborted;
+                    tc.output = why.map(ToolOutput::error);
+                    tc.ended_at = Some(now_ms());
+                    g.part_updated(mi, *index);
+                    g.checkpoint(mi, *index);
+                    unrun.push(call);
+                }
             }
+        }
+        let outcome = if why == Some(NOT_EXECUTED_DENIED) { DesktopActivity::Refused } else { DesktopActivity::Stopped };
+        for call in unrun {
+            let input = serde_json::from_str(&call.input).unwrap_or(Value::Null);
+            self.record_unrun_desktop(call, &input, outcome);
         }
     }
 
@@ -1303,6 +1363,14 @@ impl Turn {
         output
     }
 
+    /// A `desktop` call that never ran is recorded too (Settings › Desktop control's recent
+    /// activity: `codado_tools::desktop::activity`); one that runs records itself.
+    fn record_unrun_desktop(&self, call: &ToolCallPart, input: &Value, outcome: DesktopActivity) {
+        if call_name_is(&call.name, codado_tools::desktop::NAME) {
+            codado_tools::desktop::record_unrun(&self.shared.id, input, outcome);
+        }
+    }
+
     fn finish_call(&self, mi: usize, index: u32, state: ToolState, output: ToolOutput) {
         let output = self.fit_output(output);
         let todos = output
@@ -1310,6 +1378,7 @@ impl Turn {
             .get("todos")
             .and_then(|t| serde_json::from_value::<Vec<TodoItem>>(t.clone()).ok());
         // A background job this call started (`shell { background: true }` names it).
+        let mcp_load = output.metadata.get("mcp_load").and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok());
         let started_job = (output.metadata.get("background").and_then(Value::as_bool) == Some(true))
             .then(|| output.metadata.get("job_id").and_then(Value::as_str).map(codado_core::JobId::from))
             .flatten();
@@ -1337,6 +1406,14 @@ impl Turn {
             g.session.todos = todos;
             g.upserted();
         }
+        // `mcp_search` loaded tools: their schemas join the requests from the next step on.
+        if name == crate::mcp::SEARCH_TOOL
+            && state == ToolState::Completed
+            && let Some(names) = mcp_load
+            && crate::mcp::add_loaded(&mut g.session.meta, &names)
+        {
+            g.upserted();
+        }
     }
 
     fn set_call_state(&self, mi: usize, index: u32, state: ToolState) {
@@ -1358,9 +1435,14 @@ impl Turn {
 
     async fn run_call(&self, mi: usize, index: u32, call: &ToolCallPart, finish: FinishReason) -> CallResult {
         // Only the session's own tool set: an `explore` agent cannot call `write` by naming it.
-        let Some(tool) = self.profile.tools.get(canonical_tool_name(&call.name)) else {
-            let names = self.profile.tools.names().join(", ");
-            let msg = format!("Error: unknown tool `{}`. Available tools: {names}.", call.name);
+        let profile = self.profile();
+        let Some(tool) = profile.tools.get(canonical_tool_name(&call.name)) else {
+            let config = self.hub.config();
+            let opt = crate::agents::OptIn { desktop: config.desktop.enabled, browser: config.browser.enabled };
+            let msg = match turned_off(canonical_tool_name(&call.name), opt) {
+                Some(off) => off,
+                None => format!("Error: unknown tool `{}`. Available tools: {}.", call.name, profile.tools.names().join(", ")),
+            };
             self.finish_call(mi, index, ToolState::Error, ToolOutput::error(msg));
             return CallResult::Done;
         };
@@ -1374,22 +1456,34 @@ impl Turn {
         // One normalized view of the call (aliases, key spellings, coercions applied, ambiguous
         // spellings refused) feeds the title, the permission decision, the prompt and `run`, so
         // what is judged and shown is exactly what executes.
+        let raw = call_name_is(&call.name, codado_tools::desktop::NAME).then(|| parsed.clone());
         let input = match tool.normalize(parsed) {
             Ok(v) => v,
             Err(msg) => {
+                if let Some(raw) = &raw {
+                    self.record_unrun_desktop(call, raw, codado_tools::desktop::normalize_outcome(&msg));
+                }
                 self.finish_call(mi, index, ToolState::Error, ToolOutput::error(msg));
                 return CallResult::Done;
             }
         };
-        let (mode, cwd, rules, supports_images, mid) = {
+        let (mode, cwd, rules, supports_images, mid, seq, images) = {
             let g = self.shared.lock();
             let info = self.hub.providers().model_info(&g.session.model);
+            // `desktop` sends a part of a window only while the full image it belongs to surely
+            // still reaches the model: it needs the conversation's images.
+            let images = match raw {
+                Some(_) => converter::image_tally(&g.messages, g.compaction().map_or(0, |c| c.first_kept_seq)),
+                None => codado_tools::ImageTally::default(),
+            };
             (
                 g.session.permission_mode,
                 PathBuf::from(&g.session.cwd),
                 g.rules(),
                 info.is_some_and(|i| i.supports_images),
                 g.messages[mi].id.clone(),
+                g.messages[mi].seq,
+                images,
             )
         };
         // One reading of the configuration for the whole call (a settings change mid-call applies
@@ -1410,7 +1504,7 @@ impl Turn {
             policy: self.hub.policy.clone(),
             // The agent tools reach this session's agents through it; a session whose tool set has
             // none of them (an agent that may not start agents) gets no runner at all.
-            subagent: self.profile.agents.then(|| {
+            subagent: profile.agents.then(|| {
                 Arc::new(crate::agents::AgentRunner {
                     hub: self.hub.clone(),
                     shared: self.shared.clone(),
@@ -1419,29 +1513,91 @@ impl Turn {
                 }) as Arc<dyn codado_tools::SubagentRunner>
             }),
             user_note: None,
+            mode,
+            // `write` and `edit` hand it what they replaced, for "Rewind files" (crate::checkpoints).
+            history: crate::checkpoints::Recorder::for_call(
+                &self.hub,
+                &config,
+                &self.shared.id,
+                (&mid, seq),
+                &call.call_id,
+                canonical_tool_name(&call.name),
+            ),
+            images,
         };
         let message_id = mid.clone();
         // Describing the call and resolving its targets read the file system (diff previews,
         // symlink resolution): keep that off the async workers.
+        // ---- safety limits ----
+        // An agent's report that came in since the user last wrote (the wake turn it starts, or
+        // steered into this one) is read like a web page.
+        if !self.untrusted.load(std::sync::atomic::Ordering::Relaxed) && crate::safety::agent_report_since_user(&self.shared.lock().messages) {
+            self.untrusted.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.hub.safety_downloads(&self.shared.id).set_untrusted(true);
+        }
+        let safety = crate::safety::SafetyInput {
+            cfg: config.safety.clone(),
+            tightened: self.untrusted.load(std::sync::atomic::Ordering::Relaxed),
+            downloads: self.hub.safety_downloads(&self.shared.id).snapshot(),
+            secrets: self.hub.secret_values(),
+            known_ssh_hosts: self.hub.known_ssh_hosts.clone(),
+        };
         let decision = {
             let (t, i, c) = (tool.clone(), input.clone(), ctx.clone());
-            let (name, kind, rules, cwd) = (call.name.clone(), tool.kind(), rules, cwd.clone());
+            let (name, kind, rules, cwd) = (call.name.clone(), tool.kind_for(&input), rules, cwd.clone());
             let settings = config.permissions.clone();
-            match tokio::task::spawn_blocking(move || decide(&*t, &name, kind, mode, &i, &c, &rules, &cwd, &settings)).await {
+            match tokio::task::spawn_blocking(move || decide(&*t, &name, kind, mode, &i, &c, &rules, &cwd, &settings, &safety)).await {
                 Ok(d) => d,
                 Err(e) => {
                     let msg = format!("Error: the {} tool failed to describe the call: {e}", call.name);
+                    self.record_unrun_desktop(call, &input, DesktopActivity::Error);
                     self.finish_call(mi, index, ToolState::Error, ToolOutput::error(msg));
                     return CallResult::Done;
                 }
             }
         };
-        let Decision { info, verdict, approved_targets, approved_hosts } = decision;
+        let Decision { info, verdict, approved_targets, approved_hosts, network, safety } = decision;
+        // An agent in a git worktree changes only its worktree, in every mode.
+        let verdict = {
+            let meta = self.shared.lock().session.meta.clone();
+            match outside_worktree(&meta, tool.kind_for(&input), approved_targets.as_deref()) {
+                Some(msg) => Verdict::Deny(msg),
+                None => verdict,
+            }
+        };
+        // ---- safety limits ----: the user hears of every refusal, ask and note (even in `auto`,
+        // even when the session is not open), and a refusal's output says why.
+        if let Some(report) = &safety.report {
+            self.shared.lock().emit(Event::SafetyHit {
+                session_id: self.shared.id.clone(),
+                call_id: call.call_id.clone(),
+                tool: call.name.clone(),
+                report: report.clone(),
+            });
+        }
+        if !matches!(verdict, Verdict::Deny(_)) && !safety.downloads.is_empty() {
+            self.hub.safety_downloads(&self.shared.id).record(&safety.downloads);
+        }
+        let brings_untrusted = !matches!(verdict, Verdict::Deny(_)) && crate::safety::brings_untrusted_content(canonical_tool_name(&call.name), approved_targets.as_deref(), &cwd, &input, safety.untrusted);
+        // An agent started with `wait` must not inherit the taint of its own report: that one
+        // counts once the call is over.
+        let untrusted_after = brings_untrusted && canonical_tool_name(&call.name) == "task";
+        if brings_untrusted && !untrusted_after {
+            // What this call brings in is read by the model before the next call is judged (a
+            // refused call brings nothing).
+            self.untrusted.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.hub.safety_downloads(&self.shared.id).set_untrusted(true);
+        }
         let asked = matches!(verdict, Verdict::Ask(_) | Verdict::AskOnce(_));
         match verdict {
             Verdict::Allow => {}
             Verdict::Deny(msg) => {
-                self.finish_call(mi, index, ToolState::Denied, ToolOutput::error(msg));
+                let mut output = ToolOutput::error(msg);
+                if let Some(report) = &safety.report {
+                    output.metadata = serde_json::json!({ "safety": crate::safety::metadata(report) });
+                }
+                self.record_unrun_desktop(call, &input, DesktopActivity::Refused);
+                self.finish_call(mi, index, ToolState::Denied, output);
                 return CallResult::Done;
             }
             Verdict::Ask(_) | Verdict::AskOnce(_) => {
@@ -1459,7 +1615,8 @@ impl Turn {
                     None => shown,
                 };
                 // Calls that must be looked at every time offer allow-once only.
-                let pattern = if remember { info.pattern.clone() } else { None };
+                // A path with wildcards is never remembered (`permissions::rememberable`).
+                let pattern = if remember { info.pattern.clone().filter(|p| permissions::rememberable(&call.name, p)) } else { None };
                 let (title, detail, pattern) = display_safe_request(&info.title, detail, pattern);
                 let request = PermissionRequest {
                     id: RequestId::new(),
@@ -1469,18 +1626,34 @@ impl Turn {
                     tool: call.name.clone(),
                     title,
                     detail,
+                    always_options: if remember { mcp_always_options(&call.name) } else { Vec::new() },
                     pattern,
                     created_at: now_ms(),
                 };
-                match self.ask(mi, index, request).await {
+                // "Always allow" on another prompt answers this one only if the rules then allow
+                // this very call (the same decision re-run on it), never by comparing patterns.
+                let judged = remember.then(|| permissions::Judged {
+                    mode,
+                    tool: call.name.clone(),
+                    kind: tool.kind_for(&input),
+                    input: input.clone(),
+                    pattern: info.pattern.clone(),
+                    cwd: cwd.clone(),
+                    targets: approved_targets.clone(),
+                    network: network.clone(),
+                    policy: ctx.policy.clone(),
+                    settings: config.permissions.clone(),
+                });
+                match self.ask(mi, index, request, judged).await {
                     Answer::Allow(note) => {
                         ctx.user_note = note;
                     }
                     Answer::Deny(note) => {
                         let stop = note.is_none();
-                        // The codado-data guard says what to use instead of the shell.
+                        // The codado-data guard says what to use instead of the shell (or why an
+                        // MCP call may not name codado's data).
                         let denied = if crate::permissions::is_codado_data_guard(&verdict) {
-                            format!("{} {}", converter::DENIED_RESULT, crate::permissions::CODADO_DATA_DENIED_HINT)
+                            format!("{} {}", converter::DENIED_RESULT, crate::permissions::codado_data_denied_hint(&verdict))
                         } else {
                             converter::DENIED_RESULT.to_owned()
                         };
@@ -1488,10 +1661,12 @@ impl Turn {
                             Some(n) => format!("{denied} The user said: {n}"),
                             None => denied,
                         };
+                        self.record_unrun_desktop(call, &input, DesktopActivity::Refused);
                         self.finish_call(mi, index, ToolState::Denied, ToolOutput::error(text));
                         return if stop { CallResult::DenyStop } else { CallResult::Done };
                     }
                     Answer::Cancelled => {
+                        self.record_unrun_desktop(call, &input, DesktopActivity::Stopped);
                         self.finish_call(mi, index, ToolState::Aborted, ToolOutput::error(converter::ABORTED_RESULT));
                         return CallResult::Aborted;
                     }
@@ -1508,6 +1683,7 @@ impl Turn {
             return CallResult::Interrupted;
         }
         if self.ctl.cancel.is_cancelled() {
+            self.record_unrun_desktop(call, &input, DesktopActivity::Stopped);
             self.finish_call(mi, index, ToolState::Aborted, ToolOutput::error(converter::ABORTED_RESULT));
             return CallResult::Aborted;
         }
@@ -1515,6 +1691,7 @@ impl Turn {
         // touch. A link planted between the decision and now, or a mode switch while the call
         // waited for an answer, ends the call before it starts.
         if let Some(refusal) = self.recheck(&tool, &input, &ctx, mode, approved_targets.as_deref(), approved_hosts.as_deref()).await {
+            self.record_unrun_desktop(call, &input, DesktopActivity::Refused);
             self.finish_call(mi, index, ToolState::Denied, ToolOutput::error(refusal));
             return CallResult::Done;
         }
@@ -1547,7 +1724,7 @@ impl Turn {
         // A failure while the turn is being cancelled is the cancellation; a call that succeeded
         // anyway (or just before) reports what really happened, since its effects are real.
         let cancel_seen = self.ctl.cancel.is_cancelled();
-        let (state, output) = match result {
+        let (state, mut output) = match result {
             Ok(output) if cancel_seen && output.is_error => {
                 let output = if output.content.trim().is_empty() { ToolOutput::error(converter::ABORTED_RESULT) } else { output };
                 (ToolState::Aborted, output)
@@ -1557,9 +1734,42 @@ impl Turn {
             Err(_) if cancel_seen => (ToolState::Aborted, ToolOutput::error(converter::ABORTED_RESULT)),
             Err(e) => (ToolState::Error, ToolOutput::error(format!("Error: the {} tool crashed: {e}", call.name))),
         };
+        // Type-check feedback (docs/LSP_PLAN.md): the language server's verdict on an edited file,
+        // and a warm server for a file the session may edit next.
+        if state == ToolState::Completed {
+            match canonical_tool_name(&call.name) {
+                "edit" | "write" => {
+                    let stop = self.ctl.cancel.child_token();
+                    let detach = self.ctl.detach_token();
+                    tokio::select! {
+                        _ = crate::lsp::after_edit(&self.hub.lsp, &mut output, &cwd, mode, &stop) => {}
+                        _ = detach.cancelled() => {}
+                    }
+                }
+                "read" if self.profile().tools.get("edit").is_some() => crate::lsp::after_read(&self.hub.lsp, &output, &cwd, mode),
+                _ => {}
+            }
+        }
         // The user pressed the desktop tool's stop hotkey: the turn ends as if they had pressed Stop.
         let stop_turn = call_name_is(&call.name, codado_tools::desktop::NAME) && output.metadata.get("stop_turn") == Some(&Value::Bool(true));
+        // ---- safety limits ----: a noted call says so in its result; an asked one keeps the record.
+        if let Some(report) = &safety.report {
+            if let Some(line) = crate::safety::note_line(&safety) {
+                if !output.content.is_empty() && !output.content.ends_with('\n') {
+                    output.content.push('\n');
+                }
+                output.content.push_str(&line);
+            }
+            if !output.metadata.is_object() {
+                output.metadata = serde_json::json!({});
+            }
+            output.metadata["safety"] = crate::safety::metadata(report);
+        }
         self.finish_call(mi, index, state, output);
+        if untrusted_after {
+            self.untrusted.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.hub.safety_downloads(&self.shared.id).set_untrusted(true);
+        }
         if stop_turn {
             self.ctl.stop(StopReason::Abort);
             return CallResult::Aborted;
@@ -1567,13 +1777,13 @@ impl Turn {
         if state == ToolState::Aborted { CallResult::Aborted } else { CallResult::Done }
     }
 
-    async fn ask(&self, mi: usize, index: u32, request: PermissionRequest) -> Answer {
+    async fn ask(&self, mi: usize, index: u32, request: PermissionRequest, judged: Option<permissions::Judged>) -> Answer {
         let stopping = [&self.ctl.cancel, &self.ctl.boundary, &self.ctl.park];
         if stopping.iter().any(|t| t.is_cancelled()) {
             // Never open a prompt nobody will be able to answer before the turn ends.
             return self.stopped_answer();
         }
-        if self.profile.never_asks {
+        if self.profile().never_asks {
             return Answer::Deny(Some(crate::prompt_helper::NEVER_ASKS_NOTE.to_owned()));
         }
         let (tx, rx) = oneshot::channel();
@@ -1587,7 +1797,7 @@ impl Turn {
             g.part_updated(mi, index);
             g.checkpoint(mi, index);
             g.activity.waiting_for_permission(&request.tool, &request.title);
-            g.pending.push(PendingPermission { request: request.clone(), reply: Some(tx) });
+            g.pending.push(PendingPermission { request: request.clone(), reply: Some(tx), judged });
             g.emit(Event::PermissionRequested { session_id: self.shared.id.clone(), request });
             g.set_status(SessionStatus::AwaitingPermission);
         }
@@ -1682,6 +1892,21 @@ impl LiveOutput {
     }
 }
 
+/// The error for a call of an opt-in tool the user has not turned on (`desktop`, `browser`):
+/// that it is off and where the user turns it on, instead of "unknown tool". `None` for any other
+/// tool, and for an opt-in tool that is on (a session that does not get it, like an `explore`
+/// agent without `desktop`, hears that it is unknown).
+pub(crate) fn turned_off(name: &str, opt: crate::agents::OptIn) -> Option<String> {
+    let (what, place) = match name {
+        codado_tools::desktop::NAME if !opt.desktop => ("desktop control (the `desktop` tool)", "Settings › Desktop control"),
+        codado_tools::browser::NAME if !opt.browser => ("the `browser` tool", "Settings › Browser"),
+        _ => return None,
+    };
+    Some(format!(
+        "Error: {what} is turned off. Only the user can turn it on, in {place} (or in config.toml). Do not retry; do the task another way, or ask the user to turn it on."
+    ))
+}
+
 /// What the permission layer decided about one call, with the resolved targets it judged.
 pub(crate) struct Decision {
     pub(crate) info: codado_tools::PermissionInfo,
@@ -1692,6 +1917,10 @@ pub(crate) struct Decision {
     /// The hosts the decision was made on (`NetworkTarget::host`); `None` when the tool said it
     /// contacts none.
     pub(crate) approved_hosts: Option<String>,
+    /// What the call sends over the network (`Tool::network_target`), as judged.
+    pub(crate) network: Option<codado_tools::NetworkTarget>,
+    /// What the safety limits made of the call (`crate::safety`).
+    pub(crate) safety: crate::safety::SafetyCheck,
 }
 
 /// Describes a call and decides on it, from one reading of the tool's own view of its arguments.
@@ -1706,6 +1935,7 @@ pub(crate) fn decide(
     rules: &[permissions::PermissionRule],
     cwd: &std::path::Path,
     settings: &codado_core::config::PermissionsConfig,
+    safety: &crate::safety::SafetyInput,
 ) -> Decision {
     let info = tool.permission(input, ctx);
     let targets = tool.target_paths(input, ctx);
@@ -1723,14 +1953,97 @@ pub(crate) fn decide(
         policy: &ctx.policy,
         settings,
     });
+    // ---- safety limits ---- (docs/security/HARD_LIMITS_PLAN.md): judged in every mode, `auto`
+    // included, and for agents; the stricter of the two verdicts wins. `evaluate` is unchanged.
+    let mut check = crate::safety::check(name, kind, mode, input, ctx, targets.as_deref(), cwd, safety);
+    // The codado-data guard (a shell command, or an MCP call's arguments) asks in the ask modes;
+    // in `auto` it follows `auto_waits` like the limits' own codado hits (refused unless the user
+    // would rather be asked).
+    let codado_guard = permissions::is_codado_data_guard(&verdict);
+    let codado_hint = permissions::codado_data_denied_hint(&verdict);
+    if codado_guard && mode == codado_core::PermissionMode::Auto {
+        crate::safety::add_codado_guard(&mut check, mode, safety, name);
+    }
+    let mut safety = check;
+    if matches!(verdict, Verdict::Deny(_)) {
+        // The ordinary rules already refuse it (read-only mode, a deny rule): that is what the
+        // user and the model hear, not a safety limit.
+        safety.verdict = None;
+        safety.report = None;
+    }
+    let mut verdict = crate::safety::combine(verdict, &safety);
+    if codado_guard && let Verdict::Deny(message) = &mut verdict {
+        // What to use instead of the shell (sessions are tidied with codado's own tools).
+        message.push(' ');
+        message.push_str(codado_hint);
+    }
+    // ---- end safety limits ----
     let approved_targets = targets.as_deref().map(permissions::real_targets);
-    let approved_hosts = network.map(|n| n.host);
-    Decision { info, verdict, approved_targets, approved_hosts }
+    let approved_hosts = network.as_ref().map(|n| n.host.clone());
+    Decision { info, verdict, approved_targets, approved_hosts, network, safety }
+}
+
+/// An agent in a git worktree (`meta.agent.worktree`) changes only its worktree: a mutating call
+/// whose targets lie in its lead's checkout is refused, whatever the mode (the lead's folder is
+/// in the agent's permission scope only when the worktree sits inside it). The agents it starts
+/// and forks of it inherit the guard (`meta.worktree_guard`, see [`crate::worktree::guards`]).
+/// `targets` are real paths ([`permissions::real_targets`]); a network or device spelling
+/// (`\\localhost\C$\…`, `\\?\UNC\…`, `\\.\…`) may name the lead's checkout under another name and
+/// is refused too.
+pub(crate) fn outside_worktree(meta: &Value, kind: ToolKind, targets: Option<&[PathBuf]>) -> Option<String> {
+    if kind != ToolKind::Mutating {
+        return None;
+    }
+    let targets = targets?;
+    let guards = crate::worktree::guards(meta);
+    let own = std::path::Path::new(&guards.first()?.path);
+    if let Some(odd) = targets.iter().find(|t| unresolved_spelling(t)) {
+        return Some(format!(
+            "Error: you work in a git worktree ({}), and {} is a network or device path, which can name your lead's checkout under another name. Use the plain path of a file in your worktree.",
+            own.display(),
+            odd.display()
+        ));
+    }
+    for guard in &guards {
+        let repo = std::path::Path::new(&guard.repo);
+        let Some(hit) = targets.iter().find(|t| !codado_tools::is_within(t, own) && codado_tools::is_within(t, repo)) else { continue };
+        let mine = hit
+            .strip_prefix(codado_tools::real_path(repo))
+            .ok()
+            .map(|rel| format!(" The same file in your worktree is {}.", own.join(rel).display()))
+            .unwrap_or_default();
+        return Some(format!(
+            "Error: you work in a git worktree ({}), and {} is in your lead's checkout, which is not yours to change. Do not retry there; change the file in your worktree.{mine}",
+            own.display(),
+            hit.display()
+        ));
+    }
+    None
+}
+
+/// A target that path resolution left in a network, device or verbatim spelling (on Windows: two
+/// leading separators of either kind, or a reserved device name), so comparing it with a local
+/// folder says nothing.
+fn unresolved_spelling(target: &std::path::Path) -> bool {
+    let s = target.as_os_str().to_string_lossy();
+    codado_tools::is_network_path(target) || (cfg!(windows) && s.len() >= 2 && s.as_bytes()[..2].iter().all(|b| matches!(b, b'/' | b'\\')))
 }
 
 /// The registered tool a call names: the aliases models use for some tools (`search` for
 /// `web_search`...) resolve to that tool. Permission rules use the same names (see
 /// `permissions::family`).
+/// What "allow always" can remember besides the call's own tool: for an MCP tool, every tool of
+/// its server.
+fn mcp_always_options(name: &str) -> Vec<codado_core::AlwaysOption> {
+    match codado_mcp::names::server_of(name) {
+        Some(server) => vec![codado_core::AlwaysOption {
+            pattern: codado_mcp::names::server_pattern(server),
+            label: format!("Always allow every tool of {server}"),
+        }],
+        None => Vec::new(),
+    }
+}
+
 fn call_name_is(called: &str, tool: &str) -> bool {
     canonical_tool_name(called) == tool
 }
@@ -1765,7 +2078,7 @@ pub(crate) async fn recheck_call(
 ) -> Option<String> {
     // A switch into read-only mode stops a mutating call that was approved before it. One decided
     // in read-only mode was judged there (only `ask_user`, a question, gets through) and runs.
-    if tool.kind() == ToolKind::Mutating
+    if tool.kind_for(input) == ToolKind::Mutating
         && mode_now == codado_core::PermissionMode::ReadOnly
         && decided_in != codado_core::PermissionMode::ReadOnly
     {
@@ -2428,6 +2741,21 @@ impl<'a> Streamer<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_call_of_an_opt_in_tool_that_is_off_says_where_to_turn_it_on() {
+        use crate::agents::OptIn;
+        let off = OptIn::default();
+        let desktop = turned_off("desktop", off).unwrap();
+        assert!(desktop.contains("turned off") && desktop.contains("Settings › Desktop control") && !desktop.contains("unknown tool"), "{desktop}");
+        let browser = turned_off("browser", off).unwrap();
+        assert!(browser.contains("turned off") && browser.contains("Settings › Browser"), "{browser}");
+        // On (a session without it, like an explore agent without desktop) or any other tool: none.
+        let on = OptIn { desktop: true, browser: true };
+        assert_eq!(turned_off("desktop", on), None);
+        assert_eq!(turned_off("browser", on), None);
+        assert_eq!(turned_off("frobnicate", off), None);
+    }
 
     #[test]
     fn an_output_shortened_for_the_context_keeps_whole_lines_at_both_ends_and_says_why() {
