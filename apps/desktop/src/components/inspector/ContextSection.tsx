@@ -1,10 +1,10 @@
 import { Gauge } from 'lucide-react';
-import { COMPACT_TIMEOUT_MS, useCompacting, useCompaction, useContextBreakdown, useFeature, useModel, useModels, useNow, useSession } from '@/lib/api';
-import { formatCost, formatElapsed, formatPercent, formatTokens, formatTokensExact, hasEstimatedCost, modelLabel } from '@/lib/format';
+import { COMPACT_TIMEOUT_MS, useCompacting, useCompaction, useContextBreakdown, useFeature, useModel, useNow, useSession } from '@/lib/api';
+import { formatElapsed, formatPercent, formatTokens, formatTokensExact } from '@/lib/format';
 import type { SessionId } from '@/lib/protocol/types';
 import { startCompaction } from '../app/compaction';
 import { Button, Spinner } from '../common';
-import { EstimateNote, useLastCacheHit } from '../header/ContextTooltip';
+import { useLastCacheHit } from '../header/ContextTooltip';
 import { InspectorSection } from './Inspector';
 
 /** Bar segments as % of the window; tiny non-zero parts stay visible (≥ 1 %). */
@@ -18,18 +18,17 @@ const SEG_CLASS: Record<string, string> = { system: 'bg-ctx-system', conversatio
 /**
  * Context (DESIGN.md §6.16): "412,318 / 1,048,576 · 39%" (22 px semibold tabular), segmented bar
  * (system + tools / conversation / kept reasoning / free), legend with values, then cache hit (last
- * request) and requests · cost. Without a breakdown from the daemon it shows the total only.
+ * request) and requests; the cost is the header's. Without a breakdown from the daemon it shows the total only.
  */
 export function ContextSection({ sessionId }: { sessionId: SessionId }) {
   const session = useSession(sessionId);
   const model = useModel(session?.model);
-  const models = useModels();
   const breakdown = useContextBreakdown(sessionId);
   if (!session) return null;
-  return <ContextBody sessionId={sessionId} session={session} win={model?.context_window ?? 0} modelName={modelLabel(models, session.model)} breakdown={breakdown} />;
+  return <ContextBody sessionId={sessionId} session={session} win={model?.context_window ?? 0} breakdown={breakdown} />;
 }
 
-function ContextBody({ sessionId, session, win, modelName, breakdown }: { sessionId: SessionId; session: NonNullable<ReturnType<typeof useSession>>; win: number; modelName: string; breakdown: ReturnType<typeof useContextBreakdown> }) {
+function ContextBody({ sessionId, session, win, breakdown }: { sessionId: SessionId; session: NonNullable<ReturnType<typeof useSession>>; win: number; breakdown: ReturnType<typeof useContextBreakdown> }) {
   const hit = useLastCacheHit(sessionId, session);
   const compaction = useCompaction(sessionId);
   const compactSupported = useFeature('compact_session');
@@ -55,7 +54,7 @@ function ContextBody({ sessionId, session, win, modelName, breakdown }: { sessio
       : [{ key: 'conversation', tokens: used }],
   );
   return (
-    <InspectorSection icon={<Gauge size={14} strokeWidth={1.75} />} title="Context" count={<span className="font-medium text-fg-3">{modelName}</span>}>
+    <InspectorSection icon={<Gauge size={14} strokeWidth={1.75} />} title="Context">
       <div className="tnum mb-2.5 flex items-baseline gap-1.5">
         <b className="font-display text-xl leading-none font-semibold text-fg">{formatTokensExact(used)}</b>
         <span className="text-xs text-fg-3">
@@ -92,12 +91,9 @@ function ContextBody({ sessionId, session, win, modelName, breakdown }: { sessio
         <dd className="m-0 text-right text-fg-2">{u.requests ? formatPercent(hit) : '—'}</dd>
         <dt>Output tokens</dt>
         <dd className="m-0 text-right text-fg-2">{formatTokens(u.output_tokens)}</dd>
-        <dt>Requests · cost</dt>
-        <dd className="m-0 text-right text-fg-2">
-          {u.requests} · {formatCost(u.cost_usd, { estimated: hasEstimatedCost(u.estimated_cost_usd) })}
-        </dd>
+        <dt>Requests</dt>
+        <dd className="m-0 text-right text-fg-2">{u.requests}</dd>
       </dl>
-      <EstimateNote usd={u.estimated_cost_usd} />
       {canCompact || compacting ? (
         <div className="mt-2.5">
           <Button

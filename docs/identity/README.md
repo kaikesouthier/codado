@@ -27,9 +27,11 @@ Where it lives:
 - `apps/desktop/src/components/common/BrandMark.tsx`: the mark inside the app.
 - `docs/art/`: `mark.svg` and `mark-small.svg`, the wordmark for light (`wordmark-light.svg`) and
   dark (`wordmark-dark.svg`) backgrounds, the README screenshots (`screenshots/`) and the
-  repository's social preview (`social-preview.png`, the dark hero with square edges).
-- The README illustrations, `hero-*.png`, `search-*.png` and `daemon-*.png` in a dark and a light
-  version each, are drawn as HTML in `docs/art/src/` with the app's tokens and fonts:
-  `node docs/art/src/render.mjs` renders them (see that file). `docs/art/icons/` holds the line
-  icons of the README's "Why codado" grid.
+  repository's social preview (`social-preview.png`, the hero at 1280 x 640).
+- The README pictures are drawn as HTML in `docs/art/src/` with the app's tokens and fonts:
+  `node docs/art/src/render.mjs` renders them. The hero (`hero.png`) is the mark as a place: the c
+  stands in a dark room, and the stem is a door left ajar with the light on, because the work goes on
+  after you close the window. `search-*.png` and `daemon-*.png` have a dark and a light version.
+- `node docs/art/src/screens.mjs` takes the screenshots and the demo (`demo.webp`) from the app in demo
+  mode. `docs/art/icons/` holds the line icons of the README's "What you get" grid.
 

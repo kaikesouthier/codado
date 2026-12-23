@@ -4,9 +4,9 @@ import { getBridge } from '@/lib/bridge';
 import { baseName, sshHost } from '@/lib/format';
 import type { WorkspaceInfo } from '@/lib/protocol/types';
 import { setUiValue } from '@/lib/uiState';
-import { Button, Tooltip, cx } from '../common';
+import { Button, cx } from '../common';
 import { HOME_CWD_KEY } from '../app/route';
-import { SshChip, workspacePath } from '../header/Header';
+import { SshChip } from '../header/Header';
 
 /** Distinct workspaces, most recent first (Home's "Start in"). */
 export function recentProjects(sessions: ReadonlyArray<{ cwd: string; updated_at: number }>, extra: string | null, limit = 3): string[] {
@@ -19,9 +19,9 @@ export function recentProjects(sessions: ReadonlyArray<{ cwd: string; updated_at
 }
 
 /**
- * Start in (DESIGN.md §6.20): project cards (3 columns; name, path mono truncated from the left,
+ * Start in (DESIGN.md §6.20): project cards (3 columns; name, the path in its tooltip,
  * branch + dirty state "· 3 changed" in warn or "· clean" in ok, SSH chip for remote) + "Open
- * folder…" and "SSH host…". The dirty state shows only when the daemon actually counted it
+ * folder…". The dirty state shows only when the daemon actually counted it
  * (`dirty_known`: the folder is in `[git] trusted_dirs`); otherwise just the branch. The selected
  * card is accent-soft with a check.
  */
@@ -47,13 +47,6 @@ export function ProjectCards({ projects, selected }: { projects: readonly string
         <Button size="sm" variant="ghost" icon={<FolderOpen size={14} strokeWidth={1.75} aria-hidden />} onClick={() => void pick()}>
           Open folder…
         </Button>
-        <Tooltip content="Remote workspaces arrive in a later version">
-          <span>
-            <Button size="sm" variant="ghost" disabled icon={<Server size={14} strokeWidth={1.75} aria-hidden />}>
-              SSH host…
-            </Button>
-          </span>
-        </Tooltip>
       </div>
       {projects.length ? (
         <div role="radiogroup" aria-label="Project" className="mb-4 grid grid-cols-3 gap-2">
@@ -87,7 +80,7 @@ function ProjectCard({ cwd, selected }: { cwd: string; selected: boolean }) {
       onClick={() => setUiValue(HOME_CWD_KEY, cwd)}
       title={cwd}
       className={cx(
-        'relative grid min-w-0 gap-0.75 rounded-lg border px-3 py-2.5 text-left transition-colors duration-(--dur-fast)',
+        'relative grid min-w-0 gap-1 rounded-lg border px-3 py-2.5 text-left transition-colors duration-(--dur-fast)',
         selected ? 'border-accent-border bg-accent-soft shadow-[inset_0_0_0_1px_var(--accent-border)]' : 'border-border-subtle bg-canvas hover:border-border hover:bg-hover',
       )}
     >
@@ -96,9 +89,6 @@ function ProjectCard({ cwd, selected }: { cwd: string; selected: boolean }) {
         <span className="truncate">{baseName(cwd) || cwd}</span>
         {host ? <SshChip host={host} /> : null}
         {selected ? <Check size={14} strokeWidth={2} className="ml-auto shrink-0 text-accent-text" aria-hidden /> : null}
-      </span>
-      <span className="ui-ltrunc font-mono text-code-sm leading-[1.4] text-fg-3">
-        <bdi>{workspacePath(cwd)}</bdi>
       </span>
       <span className="flex min-w-0 items-center gap-1.25 text-xs whitespace-nowrap text-fg-3">
         {ws?.branch ? (

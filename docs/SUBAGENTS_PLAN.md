@@ -339,7 +339,7 @@ No new commands: clients drive agents with the session commands they already use
 - **Agents strip** in a session that has agents: one chip per child (status dot, description,
   current tool from `session_activity`, tokens/cost, elapsed); click opens the agent (tab, or split
   with the modifier the app already uses); a menu has Open, Stop.
-- **Sidebar:** agents nested under their parent (collapsible, collapsed when all finished), with
+- **Sidebar:** agents nested under their parent (folded into one line, open on click), with
   the usual status line.
 - **Agent session view:** a banner "Agent of <parent title> · explore" with a link back; the
   composer sends to the agent (origin user); everything else is a normal session.

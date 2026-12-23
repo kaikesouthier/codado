@@ -74,7 +74,7 @@ export function paletteActions(ctx: ActionContext): PaletteAction[] {
   if (ctx.counts.unread) out.push({ id: 'next-unread', label: 'Jump to next unread session', icon: Zap, shortcut: 'Ctrl+Shift+J', run: () => void jumpToNextUnread() });
   if (s) {
     out.push(
-      { id: 'model', label: 'Change model…', keywords: 'provider llm', icon: Cpu, shortcut: 'Ctrl+M', run: () => openModelPicker('header', 'session') },
+      { id: 'model', label: 'Change model…', keywords: 'provider llm', icon: Cpu, shortcut: 'Ctrl+M', run: () => openModelPicker('composer', 'session') },
       { id: 'effort', label: 'Cycle reasoning effort', keywords: 'thinking', icon: Gauge, shortcut: 'Ctrl+E', run: () => cycleEffort(s.id) },
       { id: 'mode', label: 'Change permission mode…', keywords: 'auto ask read-only accept edits', icon: Shield, shortcut: 'Ctrl+Shift+M', run: () => setUiValue(MODE_MENU_KEY, true) },
       { id: 'rename', label: 'Rename session', keywords: 'title', icon: Pencil, shortcut: 'F2', run: () => setUiValue(RENAME_KEY, s.id) },

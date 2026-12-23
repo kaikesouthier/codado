@@ -9,7 +9,7 @@ import { Tooltip, cx } from '../common';
 import { jumpToNextError, jumpToNextNeedsYou } from '../app/GlobalShortcuts';
 import { EstimateNote } from '../header/ContextTooltip';
 import { openSettings, setMainView, SIDEBAR_VIEW_KEY, useMainView } from '../app/route';
-import { providerHealth } from '../models/catalog';
+import { needsAttention, needsKey, providerHealth } from '../models/catalog';
 
 function providerShortName(id: string): string {
   const label = providerTile(id).label;
@@ -48,6 +48,10 @@ export function StatusBar() {
   const connected = status === 'connected';
   const host = active ? sshHost(active.cwd) : null;
   const daemonText = info.daemon ? `daemon ${info.daemon.version}` : 'daemon';
+  // Working providers are one count; only those with a problem are named. One never set up is neither.
+  const configured = (providers ?? []).filter((p) => !needsKey(p));
+  const troubled = configured.filter((p) => needsAttention(p, now));
+  const ready = configured.length - troubled.length;
   const update = useUpdateState();
   const updating = update && update.phase !== 'idle' && update.phase !== 'checking';
 
@@ -105,12 +109,17 @@ export function StatusBar() {
           today <b className="font-semibold text-fg-2">{formatCost(usage.total_usd, { estimated: hasEstimatedCost(usage.estimated_usd) })}</b>
         </Item>
       ) : null}
-      {providers?.length ? <span aria-hidden className="h-3 w-px shrink-0 bg-border-subtle" /> : null}
+      {configured.length ? <span aria-hidden className="h-3 w-px shrink-0 bg-border-subtle" /> : null}
       {/* Providers give way first at narrow widths (clipped), so "today $X" and the local/SSH item
           stay visible (UI-08). */}
-      {providers?.length ? (
+      {configured.length ? (
         <span className="flex min-w-0 shrink items-center gap-2 overflow-hidden">
-          {providers.map((p) => (
+          {ready ? (
+            <Item label="Provider settings" onClick={() => openSettings('providers')}>
+              {ready} {ready === 1 ? 'provider' : 'providers'} ready
+            </Item>
+          ) : null}
+          {troubled.map((p) => (
             <ProviderItem key={p.id} p={p} now={now} />
           ))}
         </span>

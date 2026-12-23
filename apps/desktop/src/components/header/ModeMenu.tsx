@@ -1,10 +1,8 @@
-import { ChevronDown, Shield, ShieldAlert, ShieldCheck, ShieldOff } from 'lucide-react';
+import { Shield, ShieldAlert, ShieldCheck, ShieldOff } from 'lucide-react';
 import type { ReactNode } from 'react';
-import { setPermissionMode } from '@/lib/api';
-import { PERMISSION_MODES, type PermissionMode, type Session } from '@/lib/protocol/types';
+import { PERMISSION_MODES, type PermissionMode } from '@/lib/protocol/types';
 import { useUiValue } from '@/lib/uiState';
-import { Menu, Tag, cx } from '../common';
-import { MODE_MENU_KEY } from '../app/route';
+import { Menu, Tag } from '../common';
 
 export const MODE_LABEL: Record<PermissionMode, string> = {
   auto: 'Auto',
@@ -74,38 +72,6 @@ export function ModeMenu({ mode, onChange, trigger, menuKey, align = 'end', side
           onSelect: () => onChange(m),
         })),
       ]}
-    />
-  );
-}
-
-/** Mode pill: shield · "Ask writes" · chevron → menu (label = header compression step 3). */
-export function ModePill({ session, menuKey = MODE_MENU_KEY }: { session: Session; menuKey?: string }) {
-  return (
-    <ModeMenu
-      mode={session.permission_mode}
-      menuKey={menuKey}
-      onChange={(m) => void setPermissionMode(session.id, m).catch((e) => console.warn('[codado] set mode failed', e))}
-      trigger={
-        <button
-          type="button"
-          aria-label={`Permission mode: ${MODE_LABEL[session.permission_mode]} (Ctrl Shift M)`}
-          data-icon-pill
-          className={cx(
-            'inline-flex h-7.5 shrink-0 items-center gap-1.75 rounded-md border px-2.5 text-sm font-medium whitespace-nowrap transition-colors duration-(--dur-fast)',
-            session.permission_mode === 'auto'
-              ? 'border-warn-border text-warn hover:bg-hover'
-              : 'border-border-subtle text-fg-2 hover:border-border hover:bg-hover hover:text-fg aria-expanded:bg-hover',
-          )}
-        >
-          <span className={session.permission_mode === 'auto' ? 'text-warn' : 'text-fg-3'}>{modeIcon(session.permission_mode)}</span>
-          <span data-hide="3" data-hid="mode" data-gap="7">
-            {MODE_LABEL[session.permission_mode]}
-          </span>
-          <span data-hide="5" data-hid="mode-chev" data-gap="5" className="-ml-0.5 flex text-faint">
-            <ChevronDown size={12} strokeWidth={2} aria-hidden />
-          </span>
-        </button>
-      }
     />
   );
 }

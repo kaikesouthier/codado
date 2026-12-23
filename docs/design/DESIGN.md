@@ -110,8 +110,8 @@ gets its natural width, with a hard floor of 240 px for the title block:
 
 1. message count (row 2)
 2. context window ("/ 1.05M"; the ring and "412k" stay)
-3. permission-mode label (pill becomes shield icon + chevron)
-4. provider prefix of the model name ("DeepSeek V4.1 Flash" → "V4.1 Flash"), elapsed time in the state pill, split button (moves into the "⋯" menu)
+3. (nothing since the model and mode left the header; the step number stays reserved)
+4. elapsed time in the state pill, split button (moves into the "⋯" menu)
 
 The path in row 2 truncates from the left ("…/codado") before anything else in that row; the
 branch never truncates. A long title truncates with an ellipsis only after step 4 and shows the full
@@ -446,12 +446,13 @@ Right cluster (pills are 30 px, `--border-subtle` outline, hover overlay):
 
 | Item | Content | Click |
 |---|---|---|
-| Needs-you pill | amber pill "N needs you", only when **other** sessions wait and no approval tray shows them (tray collapsed, Home, Settings), and always below 1100 | jumps to the next one (Ctrl J) |
+| Needs-you pill | amber pill "N needs you", only when **other** sessions wait and no approval bar shows them (Home, Settings), and always below 1100 | jumps to the next one (Ctrl J) |
 | Context pill | ring (39 %, amber ≥ 75 %, red ≥ 90 %) · "412k / 1.05M" · divider · session cost "$0.17" | opens the context tooltip/inspector Overview |
-| Model pill | provider tile · model name · effort tag (High) · chevron | opens the model picker anchored below the pill |
-| Mode pill | shield · "Ask writes" · chevron | menu with the four modes and one-line meanings; Auto is tagged "Risky" |
 | Split | columns icon | toggle split view (Ctrl \) |
 | Inspector | panel-right icon, `aria-pressed` | toggle inspector (Ctrl I) |
+
+The model, its effort and the permission mode are chosen in the composer (6.14) and shown only there;
+the session's cost is shown only here (its breakdown in the tooltip).
 
 **Context tooltip** (hover 300 ms or focus): tokens 412,318 / 1,048,576, cache hit last request,
 session output tokens, requests, session cost, auto-compact threshold (when configured).
@@ -576,18 +577,19 @@ pattern sits inside the button as a mono chip, middle-ellipsized past 240 px so 
 stays visible; full pattern in the tooltip) · **Deny** (destructive ghost) · note icon (Deny with a
 note: opens a one-line field, Enter sends `decision: deny, note`).
 
-**Approval tray**: when a session other than the open one requests permission, the same card docks
-above the composer (above the queued tab), headed "**<session title>** wants to run a shell command"
-with "Open session ↗". Several pending requests stack (the tray shows the oldest; a 6 px "deck edge"
-and "+2 more" indicate the rest). The tray can be collapsed to the header's needs-you pill. It never
-appears inside another session's transcript (B).
+**Approval bar**: when a session other than the open one requests permission, one 40 px line docks above
+the composer (above the queued tab): "**<session title>** wants to run a shell command" · its detail
+(mono, ellipsis) · "+2 more" · Review. Clicking it opens the same card as in the session, with "Open
+session ↗" and a fold button; several requests stack (the oldest shows; a 6 px "deck edge" and "+2
+more" indicate the rest). The approval keys act on the open card only, never on the line. When nothing
+waits any more it folds again. It never appears inside another session's transcript (B).
 
 **Focus rule (prevents accidental approvals)**:
 
 - `Enter` / `A` / `D` / `N` act on a card only when the card has focus **or** the composer is focused
   and empty. The hint chips on the card show the live keys ("⏎", "A", "D").
 - `Alt+Enter` / `Alt+A` / `Alt+D` / `Alt+N` always work and target the in-session card first, else the
-  tray's top request. When the composer has a draft, the chips switch to "Alt ⏎", "Alt A", "Alt D".
+  open approval bar's card. When the composer has a draft, the chips switch to "Alt ⏎", "Alt A", "Alt D".
 - Key presses within 400 ms of a card appearing are ignored for approval.
 - Text typed in a non-empty composer never approves anything.
 
@@ -612,7 +614,7 @@ slot shows `streaming · 84 tok/s`.
 
 ### 6.14 Composer dock
 
-Order top → bottom: approval tray (6.11) · queued tab · composer · hint row. Width = the column.
+Order top → bottom: approval bar (6.11) · queued tab · composer · hint row. Width = the column.
 
 **Composer** (radius 18, `--bg-raised`, `--border`, `--shadow-composer`, 10 px padding):
 
@@ -626,8 +628,9 @@ Order top → bottom: approval tray (6.11) · queued tab · composer · hint row
    composition never sends on Enter.
 4. **Toolbar**: attach (Ctrl U, native dialog) · @ (file mention, daemon `list_files`) · / (commands)
    · spacer · **model button** (provider tile + name + chevron → picker) · **effort segment** (only the
-   levels in `ModelInfo.effort_levels`; hidden when empty; Ctrl E cycles) · **token estimate**
-   ("≈1.2k", includes images) · actions.
+   levels in `ModelInfo.effort_levels`; hidden when empty; Ctrl E cycles; one button with a menu when the composer is under 600 px) · **token estimate**
+   ("≈1.2k", includes images) · **permission mode** (shield + "Ask writes" + chevron → the four modes with
+   one-line meanings, Auto tagged "Risky"; the icon alone under 600 px; Ctrl Shift M) · actions.
 5. **Actions**: idle → **Send** (32 px primary icon button, disabled until there is text or an
    attachment). Running → **Stop** (secondary, square icon) and, when there is a draft, **Queue ⏎**
    (primary). The label always says what Enter will do.
@@ -639,7 +642,7 @@ first queued text (ellipsis) · "after this turn" · **Steer now** (ghost, Ctrl 
 **Hint row** (11 px text-3): "⏎ queue · Ctrl ⏎ steer now · Shift ⏎ new line · Esc stop" while running;
 "⏎ send · Shift ⏎ new line · @ mention a file · / commands" when idle; "⏎ allow · A always · D deny ·
 Ctrl J next that needs you" when a permission card is live and the composer is empty. Right side:
-permission mode + allow-rule count.
+allow-rule count.
 
 **Popovers** (`--z-menu`, anchored to the caret, 360 px wide, max 8 rows): `@` lists files (fuzzy,
 path dimmed, basename bold, ⏎ inserts a mention chip and attaches); `/` lists commands (`/new`,
@@ -654,31 +657,34 @@ image from the clipboard adds a chip.
 
 ### 6.15 Model picker
 
-Opened from the composer model button (opens upward, left/right edges = the column) or the header
-model pill (opens downward). Modal: `--scrim` behind (no blur), `--r-xl`, `--shadow-pop`. Width = the
-column (760).
+Opened from the composer model button, the header model pill, or Settings (default model). Modal:
+`--scrim` behind (no blur), `--r-xl`, `--shadow-pop`. Built for ten providers and hundreds of models.
 
-1. **Search** (48 px): "Search models, providers or capabilities", refresh (re-runs `refresh_models`),
-   Esc chip.
-2. **Filter chips**: All N · Vision N · Reasoning N · 1M context · Under $0.50/M · Pinned (right).
-3. **Image notice** (only with an image attached): "1 image attached. Text-only models can't see it,
-   so they are dimmed. You can still pick one; the image is sent as a placeholder."
-4. **Column heads**: Model · Context · Input · Cached · Output · Capabilities (USD per 1M tokens).
-5. **Provider groups**: tile · name · host (mono) · health on the right ("● Connected · 142 ms",
-   amber "Rate limited · resets in 4m", red "Key rejected (401) · 4 models hidden · **Fix key**" which
-   opens Settings › Providers). A provider with a rejected key collapses to its header row.
-6. **Rows** (46 px): name (semibold) + route id (mono, text-3) · context ("1M", "205k") · prices
-   (tabular; the **cheapest selectable value per column is `--ok` semibold**) · capability **text
-   badges** ("Vision", "Reasoning"; "Text only" outline). Current model: "Current" accent tag.
-   Highlighted row: accent-soft + accent border. **Text-only rows while an image is attached**: name in
-   text-2 medium, prices in text-3, badges dashed, plus a reason line "Can't see the attached image";
-   they stay selectable and stay ≥ 4.5:1 (A's invisible dimming fixed without breaking contrast).
-   "2 more: GLM-5.2, GLM-4.7" folds rarely used models.
-7. **Footer detail** (sunken): highlighted model · provider · max output · "thinking always on" when
-   Off is not offered · effort segment for that model · "Cold cache on switch · next turn ≈ $0.062"
-   (= `last_context_tokens × input_per_mtok` of the target).
-8. **Keys row**: ↑↓ navigate · ⏎ use in this session · Shift ⏎ set as default · Tab effort · "$ per
-   1M tokens · DeepSeek off-peak (×2 at peak)".
+**Placement**: in the composer's column (at least 720), beside the message box and never over it. A
+session's opens upward from the dock; a new chat's opens **below** the message box; each takes the
+other side when its own has under 340 px. Only a window with no room on either side puts it under the
+header. One height (580, or the room there is) for every view, so it does not jump between providers.
+
+1. **Search** (56 px): "Search every provider", refresh (re-runs `refresh_models`), Esc chip. Results
+   mix providers: name matches first, then favourites and recent; at most 80 rows, then "N more".
+2. **Left list** (208 px, sunken): "Your models" (favourites, then what the latest sessions ran on),
+   then **Ready** (tile · name · model count) and **Needs attention** (tile · name · reason: "Rate
+   limited", "Key rejected", "No key", "Unreachable"). While searching the first entry is "All
+   providers", counts are matches, and an entry narrows the results. Opens on "Your models" when it
+   holds at least two, else on the current model's provider.
+3. **Pane head**: entry name · host · one filter at a time (Vision · Reasoning · 1M context · Under
+   $0.50).
+4. **Notices**: what is wrong with a provider and its fix (**Add key** / **Fix key** open Settings ›
+   Providers; models of a provider without a working key are hidden, except the current one); with an
+   image attached, "1 image attached. Text-only models can't see it, so they are dimmed…".
+5. **Rows** (54 px): star (favourite) · name (semibold), "Current" tag, over provider or model id and
+   capabilities · context · "In / out per 1M". Highlighted: accent-soft + accent border. Dimmed rows
+   keep ≥ 4.5:1 and give their reason on the second line; they stay selectable.
+6. **Footer**: highlighted model · provider · max output · cached price · "thinking always on" when Off
+   is not offered · "next turn ≈ $0.062 (cold cache)" (= `last_context_tokens × input_per_mtok`), with
+   its **Effort** segment on the right.
+7. **Keys row** (dropped under 460 px of height): ↑↓ model · ←→ provider (search box empty) · ⏎ use ·
+   Shift ⏎ set as default · Ctrl E effort.
 
 ### 6.16 Inspector (right panel)
 
@@ -687,7 +693,7 @@ overlay sheet below.
 
 - **Context**: figure "412,318 / 1,048,576 · 39%" (22 px semibold tabular), segmented bar (system +
   tools / conversation / kept reasoning / free), legend with values, then cache hit (last request),
-  auto-compact threshold (when configured), requests · cost.
+  auto-compact threshold (when configured), requests.
 - **Plan**: `Session.todos` with done (green filled check), in progress (accent dot ring, medium
   weight), pending (hollow); "2 of 6" count.
 - **Changed files**: path (dir in text-3, basename text-2, mono 11.5) + `+N −N`; click opens a review
@@ -701,8 +707,8 @@ overlay sheet below.
 24 px, full width, 11 px text-3, tabular, items are 20 px hoverable buttons: ● daemon 0.4.2 · up 3d
 4h (click → Settings › Daemon) · ● update 0.6.0 (accent: a newer release; click → Settings › Daemon &
 about › Updates) · ● 4 running · ● 1 needs you (warn, click = Ctrl J) · ● 1 error
-(danger, filters the sidebar) · spacer · today $11.86 · provider health ("deepseek 182 ms", "z.ai
-rate limited", "openrouter key rejected") · SSH host. Dots are 6 px. Low contrast by design; it
+(danger, filters the sidebar) · spacer · today $11.86 · provider health ("8 providers ready", then only
+those with a problem: "z.ai rate limited", "openrouter key rejected") · SSH host. Dots are 6 px. Low contrast by design; it
 informs without competing.
 
 ### 6.18 Command palette (Ctrl K)
@@ -740,13 +746,15 @@ shortcuts by name) and replaces the page with "Results for …": one card per pa
 icon, title, scope tag), each match a link (label, help, chevron) that opens its page and flashes the
 row. Pages without a match dim in the nav. Esc clears; Down moves into the results.
 
-- **Providers**: one card. One row per provider: tile, name + tag (Default, Coding plan), host (mono),
-  status on the right (connected · models · latency / rate limited · reset / key rejected / not
-  configured). Key field: masked with the real last four characters ("sk-••••3f9a"), eye (reveal for
-  10 s), Replace, ⋯. A rejected key shows an inline explanation box (danger-soft): what the provider
-  said, when, which key (last four), what is paused and what is not, then a focused "Paste a new key"
-  field + "Save and test" + "Get a key ↗". Keys are written via `set_api_key` and never read back.
-  Last row: Add a provider (dialog with presets and any OpenAI-compatible server).
+- **Providers**: one card, one line per provider (52 px): tile, name + tag (Default, Coding plan),
+  status on the right (connected · models · latency / rate limited · reset / key rejected / no key
+  yet), chevron. Lines are grouped **Needs attention**, **Ready**, **Not set up** (headings only when
+  there is more than one group). A line opens on click: host (mono), the key masked with its real last
+  four characters ("sk-••••3f9a"), Replace, ⋯. A rejected key's line starts open with an explanation
+  box (danger-soft): what the provider said, when, which key (last four), what is paused and what is
+  not, then a "Paste a new key" field + "Save and test" + "Get a key ↗". Keys are written via
+  `set_api_key` and never read back. Last row: Add a provider (dialog with presets and any
+  OpenAI-compatible server).
 - **Web search**: one card. "Search with" (All at once / One at a time, the cost in the help line),
   then one row per engine: switch, key field as for providers, order arrows for the API engines.
 - **Session defaults**: card Model: Model (button with provider tile; opens the model picker, Enter
@@ -806,19 +814,18 @@ Shown for "New session" and on launch when no session was open.
    23:40" · ✓ 3 finished · ● 1 needs you · ⓘ 1 error (each a link) · "$8.42 spent".
 2. **Greeting** (serif 30 px): mark · "Good evening, Alice." + "What are we building?" in text-3.
    The name comes from the OS account; time-of-day aware.
-3. **Start in**: project cards (3 columns; name, path mono, branch + dirty state "· 3 changed" in warn
-   or "· clean" in ok, SSH chip for remote) + "Open folder…" and "SSH host…" ghost buttons. The
+3. **Start in**: project cards (3 columns; name, branch + dirty state "· 3 changed" in warn or
+   "· clean" in ok, SSH chip for remote; the path is the tooltip) + "Open folder…" ghost button. The
    selected card is accent-soft with a check.
-4. **Composer (large)**: min input height 72 px; toolbar adds the permission-mode button next to Send
-   because new sessions are where that choice matters.
-5. **Suggestions** (2 × 2): concrete, from git status ("Finish perf/mention-index") and CI when
-   available ("Fix the failing CI test"), otherwise generic ones; each shows its source.
-6. **Recent in <project>**: status glyph · title · model · effort · context % · cost · age.
+4. **Composer (large)**: min input height 72 px. The model picker opens below it (6.15).
+5. **Suggestions** (one row of chips, 32 px): concrete, from git status ("Finish perf/mention-index")
+   first, then generic ones; the tooltip has the description and the source.
+6. **Recent in <project>** (3 rows): status glyph · title · model · age.
 
 ### 6.21 Split view
 
 Ctrl \ splits the stage into two panes (min 560 px each; disabled below 1240 px with a tooltip).
-Each pane has its own compact header (title, state pill, context pill; model/mode inside "⋯"),
+Each pane has its own compact header (title, state pill, context pill),
 transcript and composer. The active pane gets a 2 px `--accent-text` line on its header's bottom
 edge; the inspector follows the active pane. Ctrl ⏎ in the palette or "Open in split" in a row menu
 opens a session in the other pane; Ctrl W closes the active pane (never stops a session); F6 moves

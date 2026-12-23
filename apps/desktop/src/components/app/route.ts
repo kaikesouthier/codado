@@ -46,8 +46,8 @@ export const ACTIVE_PANE_KEY = 'app:active-pane';
 export const MODE_MENU_KEY = 'app:mode-menu';
 /** Below 1100 px: the full sidebar shown as an overlay sheet over the rail ("Expand sidebar"). */
 export const SIDEBAR_OVERLAY_KEY = 'app:sidebar-overlay';
-/** Approval tray collapsed into the header's needs-you pill. */
-export const TRAY_COLLAPSED_KEY = 'app:tray-collapsed';
+/** The approval bar (other sessions' requests) is open: the full card shows instead of one line. */
+export const TRAY_OPEN_KEY = 'app:tray-open';
 /** Home view: the selected project (cwd) for the new session. */
 export const HOME_CWD_KEY = 'app:home-cwd';
 /** Title editor: start renaming (F2, /rename). Value = session id. */

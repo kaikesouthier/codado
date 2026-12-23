@@ -5,6 +5,31 @@ and versions follow [Semantic Versioning](https://semver.org/) (see [docs/VERSIO
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-23
+
+### Changed
+
+- **A new model picker, built for many providers.** Search looks across every provider at once. A
+  list on the left holds "Your models" (favourites and recently used), then each provider with its
+  model count, with those that need attention (rate limited, no key, key rejected, unreachable) in a
+  group of their own. Rows have room to breathe, with context and prices in line. On a new chat it
+  opens below the message box and no longer covers it. ← and → move between providers.
+- **Providers settings: one line each.** Providers are grouped into Needs attention, Ready and Not set
+  up, and a line opens on click. Local servers that need no key show their real state instead of "Not
+  configured".
+- **A calmer session screen.** The model, its effort and the permission mode are in the message box
+  only, and the session's cost in the header only. The status bar counts working providers and names
+  only those with a problem.
+- **A simpler new chat screen**: smaller project cards, one row of suggestions, the last three chats.
+- **Agents are one line in the sidebar** under their chat, and open on click.
+- **Requests from other chats are one line** above the message box, and open on click. The approval
+  keys act only once the request is open.
+
+### Fixed
+
+- **The chat keeps following after you click Allow.** Clicking a button in an approval card made the
+  view stop at that point instead of following the rest of the answer.
+
 ## [0.6.2] - 2026-12-23
 
 ### Changed

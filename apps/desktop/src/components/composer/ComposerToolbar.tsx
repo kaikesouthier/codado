@@ -3,7 +3,7 @@ import { useRef, type ReactNode } from 'react';
 import { formatTokens } from '@/lib/format';
 import type { Effort, ModelInfo, ModelRef, PermissionMode } from '@/lib/protocol/types';
 import { Tooltip, cx, useNarrow } from '../common';
-import { MODE_LABEL, ModeMenu, modeIcon } from '../header/ModePill';
+import { MODE_LABEL, ModeMenu, modeIcon } from '../header/ModeMenu';
 import { EffortSegment } from './EffortSegment';
 import { ModelButton } from './ModelButton';
 
@@ -12,8 +12,8 @@ export interface ComposerToolbarProps {
   modelInfo: ModelInfo | undefined;
   effort: Effort;
   tokens: number;
-  /** Home: the permission-mode button next to Send (new sessions are where that choice matters). */
-  mode?: { value: PermissionMode; menuKey: string; onChange(m: PermissionMode): void } | null;
+  /** The permission-mode button next to Send. */
+  mode: { value: PermissionMode; menuKey: string; onChange(m: PermissionMode): void };
   showMention: boolean;
   onAttach(): void;
   onMention(): void;
@@ -40,11 +40,12 @@ function ToolButton({ label, shortcut, onClick, children }: { label: string; sho
   );
 }
 
-/** attach · @ · / · spacer · model button · effort segment · ≈tokens · [mode] · actions (DESIGN.md §6.14). */
+/** attach · @ · / · spacer · model button · effort segment · ≈tokens · mode · actions (DESIGN.md §6.14). */
 export function ComposerToolbar({ model, modelInfo, effort, tokens, mode, showMention, onAttach, onMention, onCommands, onOptimize, onModel, onEffort, actions }: ComposerToolbarProps) {
   const ref = useRef<HTMLDivElement>(null);
   // Split panes and small windows: the model name drops its provider prefix ("V4.1 Flash", like
-  // the header's compression step 4) instead of ellipsizing.
+  // the header's compression step 4) instead of ellipsizing, the effort is one button
+  // with a menu, and the mode is its icon.
   const compact = useNarrow(ref, 600);
   return (
     <div ref={ref} className="flex min-w-0 items-center gap-0.5">
@@ -66,30 +67,29 @@ export function ComposerToolbar({ model, modelInfo, effort, tokens, mode, showMe
       ) : null}
       <span className="min-w-2 flex-1" />
       <ModelButton model={model} onOpen={onModel} compact={compact} />
-      <EffortSegment model={modelInfo} value={effort} onChange={onEffort} className="mx-1 shrink-0" />
+      <EffortSegment model={modelInfo} value={effort} onChange={onEffort} compact={compact} className="mx-1 shrink-0" />
       {tokens > 0 ? <span className="tnum shrink-0 px-2 text-xs whitespace-nowrap text-fg-3">≈{formatTokens(tokens)}</span> : null}
-      {mode ? (
-        <ModeMenu
-          mode={mode.value}
-          menuKey={mode.menuKey}
-          onChange={mode.onChange}
-          side="top"
-          trigger={
-            <button
-              type="button"
-              aria-label={`Permission mode: ${MODE_LABEL[mode.value]}`}
-              className={cx(
-                'mr-1 inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md px-2 text-sm whitespace-nowrap transition-colors duration-(--dur-fast) hover:bg-hover hover:text-fg aria-expanded:bg-hover',
-                mode.value === 'auto' ? 'text-warn' : 'text-fg-3',
-              )}
-            >
-              {modeIcon(mode.value)}
-              {MODE_LABEL[mode.value]}
-              <ChevronDown size={12} strokeWidth={2} className="text-faint" aria-hidden />
-            </button>
-          }
-        />
-      ) : null}
+      <ModeMenu
+        mode={mode.value}
+        menuKey={mode.menuKey}
+        onChange={mode.onChange}
+        side="top"
+        trigger={
+          <button
+            type="button"
+            aria-label={`Permission mode: ${MODE_LABEL[mode.value]} (Ctrl Shift M)`}
+            title={compact ? MODE_LABEL[mode.value] : undefined}
+            className={cx(
+              'mr-1 inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md px-2 text-sm whitespace-nowrap transition-colors duration-(--dur-fast) hover:bg-hover hover:text-fg aria-expanded:bg-hover',
+              mode.value === 'auto' ? 'text-warn' : 'text-fg-3',
+            )}
+          >
+            {modeIcon(mode.value)}
+            {compact ? null : MODE_LABEL[mode.value]}
+            <ChevronDown size={12} strokeWidth={2} className="text-faint" aria-hidden />
+          </button>
+        }
+      />
       {actions}
     </div>
   );

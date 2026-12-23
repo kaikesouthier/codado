@@ -154,6 +154,9 @@ export function useFollowBottom(ref: RefObject<HTMLDivElement | null>, initially
         const dist = el.scrollHeight - top - el.clientHeight;
         setFar(dist > el.clientHeight);
         setDetached(dist > JUMP_DISTANCE);
+        // Content that shrinks (an approved card folding into its line) clamps the view upwards, right
+        // after the click that caused it: still at the end, so not the user scrolling away.
+        if (movedUp && dist <= 1) return;
         // Scrolling up is always leaving the end, however close to it: a trackpad, a smooth wheel
         // tick, ArrowUp or a scrollbar drag starts inside PIN_DISTANCE, and re-pinning there made
         // the next streamed token pull the view straight back down. Only a way down re-pins.

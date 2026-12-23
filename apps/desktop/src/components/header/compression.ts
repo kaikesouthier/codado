@@ -1,13 +1,13 @@
 /**
  * Header compression (DESIGN.md §3.4). The header measures itself (ResizeObserver) and hides items
  * in this order until the title block gets its natural width (floor 240 px):
- *   1 message count · 2 "/ 1.05M" · 3 permission-mode label · 4 provider prefix, elapsed, split button
+ *   1 message count · 2 "/ 1.05M" · 4 elapsed, split button (3 is unused)
  * When even step 4 does not give the title its natural width, the title truncates (ellipsis and
  * tooltip) at step 4. Only when step 4 cannot give the title block its 240 px floor (narrow
  * windows) does it go further:
- *   5 the pill chevrons, and the context pill reads "39%" instead of "412k" (reference narrow header)
- *   6 the needs-you pill drops "needs you", the context pill is the ring alone, the model pill is the
- *     provider tile + effort (the minimum window, 900 px)
+ *   5 the context pill reads "39%" instead of "412k" (reference narrow header)
+ *   6 the needs-you pill drops "needs you", the context pill is the ring alone
+ *     (the minimum window, 900 px)
  * Items carry `data-hide="<level>"` (hidden from that step on) and/or `data-show-at="<level>"`
  * (shown only from that step on) + `data-hid="<id>"` (+ optional `data-gap` px removed with them);
  * ui.css hides them from `data-hdr` on the header.

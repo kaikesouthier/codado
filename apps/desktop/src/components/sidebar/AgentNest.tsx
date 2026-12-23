@@ -8,17 +8,16 @@ import { SessionRow } from './SessionRow';
 /** uiState key of a parent's agent nest: true / false once the user toggled it, else null (automatic). */
 export const agentsOpenKey = (parentId: string) => `app:sb-agents-open:${parentId}`;
 
-const ACTIVE: ReadonlySet<SessionRowModel['glyph']> = new Set(['running', 'needs_you', 'stalled']);
-
 /**
- * Whether a parent's agents show: the user's choice when they toggled it; otherwise open while
- * one of them works, waits for the user or is open in a pane, and collapsed once all finished.
+ * Whether a parent's agents show: the user's choice when they toggled it; otherwise one line
+ * (its summary says who works, waits or failed), open only while one of them is on screen, so the
+ * session the user is in never disappears from the list.
  * A filtered list (Active, Unread, Errors) always shows the agents that matched.
  */
 export function agentNestOpen(explicit: boolean | null | undefined, kids: readonly SessionRowModel[], filtering: boolean): boolean {
   if (filtering) return true;
   if (typeof explicit === 'boolean') return explicit;
-  return kids.some((k) => ACTIVE.has(k.glyph) || k.open);
+  return kids.some((k) => k.open);
 }
 
 /** "2 agents · 1 running · 1 needs you" for the nest toggle. */

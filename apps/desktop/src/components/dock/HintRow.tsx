@@ -2,11 +2,10 @@ import { COMPACT_TIMEOUT_MS, useAllowRules, useCompacting, useNow, usePendingPer
 import { formatElapsed } from '@/lib/format';
 import type { SessionId } from '@/lib/protocol/types';
 import { useUiValue } from '@/lib/uiState';
-import { Kbd, Spinner, cx } from '../common';
+import { Kbd, Spinner } from '../common';
 import { STOP_ARMED_KEY } from '../app/GlobalShortcuts';
-import { TRAY_COLLAPSED_KEY } from '../app/route';
+import { TRAY_OPEN_KEY } from '../app/route';
 import { draftKey, pendingQuestion } from '../composer/send';
-import { MODE_LABEL, modeIcon } from '../header/ModePill';
 
 type Hint = [keys: string, label: string];
 
@@ -65,7 +64,7 @@ export function hintsFor(state: { running: boolean; permissionLive: boolean; com
  * Ctrl ⏎ steer now · Shift ⏎ new line · Esc stop" while running; "⏎ send …" when idle; "⏎ allow ·
  * Alt A always · Alt D deny · Ctrl J next that needs you" when the session's own permission card is
  * live and the composer is empty, all-Alt keys for a tray request or a draft; "⏎ answer" for the
- * session's own question). Right side: permission mode + allow-rule count. "Press Esc again to
+ * session's own question). Right side: this session's allow-rule count. "Press Esc again to
  * stop" replaces it for 2 s after the first Esc of a long run; "Compacting the context · 12s"
  * replaces it while the session compacts (per session, whichever surface started it).
  */
@@ -74,12 +73,12 @@ export function HintRow({ sessionId }: { sessionId: SessionId }) {
   const [draft] = useUiValue<string>(draftKey(sessionId), '');
   const own = usePendingPermissions(sessionId);
   const all = usePendingPermissions('all');
-  const [trayCollapsed] = useUiValue(TRAY_COLLAPSED_KEY, false);
+  const [trayOpen] = useUiValue(TRAY_OPEN_KEY, false);
   const [armed] = useUiValue<{ sid: SessionId; at: number } | null>(STOP_ARMED_KEY, null);
   const rules = useAllowRules(sessionId);
   const compacting = useCompacting(sessionId);
   const running = session?.status === 'running' || session?.status === 'awaiting_permission';
-  const permissionLive = own.length > 0 || (!trayCollapsed && all.length > own.length);
+  const permissionLive = own.length > 0 || (trayOpen && all.length > own.length);
   // Keys go to the oldest own card (permissionKeys `primaryTarget`); the composer answers that same
   // request when it is a question (one selector for both: send.ts `pendingQuestion`).
   const hints = hintsFor({ running, permissionLive, composerEmpty: !draft.trim(), ownCard: own.length > 0, question: pendingQuestion(own) !== null });
@@ -102,13 +101,9 @@ export function HintRow({ sessionId }: { sessionId: SessionId }) {
         ))
       )}
       <span className="min-w-0 flex-1" />
-      {session ? (
-        <span className={cx('flex min-w-0 items-center gap-1.25', session.permission_mode === 'auto' && 'text-warn')}>
-          {modeIcon(session.permission_mode, 12)}
-          <span className="truncate">
-            {MODE_LABEL[session.permission_mode]}
-            {rules && rules.length ? ` · ${rules.length} allow ${rules.length === 1 ? 'rule' : 'rules'}` : ''}
-          </span>
+      {rules?.length ? (
+        <span className="truncate">
+          {rules.length} allow {rules.length === 1 ? 'rule' : 'rules'}
         </span>
       ) : null}
     </div>

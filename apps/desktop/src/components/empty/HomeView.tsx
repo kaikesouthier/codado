@@ -24,7 +24,7 @@ const HINTS: Array<[string, string]> = [
 /**
  * Home / empty state (DESIGN.md §6.20), shown for "New session" and on launch with nothing open:
  * since-you-left digest · serif greeting · Start in (project cards) · large composer (creates the
- * session on send, with the mode button next to Send) · suggestions · recent in the project. The
+ * session on send) · one row of suggestions · the latest sessions of the project. The
  * column is centered from --stage-w exactly like the transcript.
  */
 export function HomeView() {
@@ -43,7 +43,7 @@ export function HomeView() {
         .flatMap((g) => g.rows)
         .filter((r) => !cwd || r.session.cwd === cwd)
         .sort((a, b) => b.session.updated_at - a.session.updated_at)
-        .slice(0, 5),
+        .slice(0, 3),
     [groups, cwd],
   );
   const suggestions = useMemo(() => suggestionsFor(ws, cwd ? baseName(cwd) : null), [ws, cwd]);

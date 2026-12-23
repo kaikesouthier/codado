@@ -26,7 +26,7 @@ import { getUiValue, setUiValue, useUiValue } from '@/lib/uiState';
 import { cx } from '../common';
 import { requestStop } from '../app/GlobalShortcuts';
 import { steerTarget } from '../dock/QueuedTab';
-import { goHome, HOME_CWD_KEY, HOME_MODE_MENU_KEY, MODE_MENU_KEY, openModelPicker, openPalette, QUEUE_EDIT_KEY, RENAME_KEY, type PaneId } from '../app/route';
+import { goHome, HOME_CWD_KEY, HOME_MODE_MENU_KEY, MODE_MENU_KEY, openModelPicker, openPalette, QUEUE_EDIT_KEY, RENAME_KEY, useActivePane, type PaneId } from '../app/route';
 import { startCompaction } from '../app/compaction';
 import { pushToast } from '../app/toastStore';
 import { askAnswerKey } from '../transcript';
@@ -80,6 +80,8 @@ export function composerAnswer(text: string, req: PermissionRequest): string | n
  * The draft lives in uiState (`draft:<session>`), so the composer re-renders only on its own input.
  */
 export function Composer({ sessionId, variant = 'dock', pane = 'main' }: ComposerProps) {
+  // In split view only the active pane's mode menu answers Ctrl Shift M.
+  const activePane = useActivePane();
   const target = useComposerTarget(sessionId);
   const key = target.key;
   const session = useSession(sessionId);
@@ -662,7 +664,7 @@ export function Composer({ sessionId, variant = 'dock', pane = 'main' }: Compose
         modelInfo={target.modelInfo}
         effort={target.effort}
         tokens={tokens}
-        mode={home ? { value: target.mode, menuKey: HOME_MODE_MENU_KEY, onChange: target.setMode } : null}
+        mode={{ value: target.mode, menuKey: home ? HOME_MODE_MENU_KEY : pane === activePane ? MODE_MENU_KEY : `${MODE_MENU_KEY}:${pane}`, onChange: target.setMode }}
         showMention={listFiles !== false}
         onAttach={() => void pickAttachments(key, sessionId).catch((e) => pushToast({ kind: 'error', title: "Couldn't attach files", body: errorText(e), ttl: 6000 }))}
         onMention={() => insertAtCaret(draft && !/\s$/.test(draft.slice(0, taRef.current?.selectionStart ?? draft.length)) ? ' @' : '@')}

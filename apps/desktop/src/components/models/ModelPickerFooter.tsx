@@ -1,56 +1,65 @@
-import { formatCost, formatTokens, providerTile } from '@/lib/format';
+import { formatCost, formatPrice, formatTokens, providerTile } from '@/lib/format';
 import type { Effort, ModelInfo } from '@/lib/protocol/types';
 import { Kbd } from '../common';
 import { EffortSegment } from '../composer/EffortSegment';
 
+function Hint({ keys, label }: { keys: string[]; label: string }) {
+  return (
+    <span className="flex items-center gap-1.25">
+      {keys.map((k) => (
+        <Kbd key={k} keys={k} size="sm" />
+      ))}{' '}
+      {label}
+    </span>
+  );
+}
+
 /**
- * Footer detail (sunken) + keys row (DESIGN.md §6.15): highlighted model · provider · max output ·
- * "thinking always on" when Off is not offered · effort segment for that model · "Cold cache on
- * switch · next turn ≈ $0.062"; then ↑↓ navigate · ⏎ use · Shift ⏎ set as default · Ctrl E effort
- * (Tab moves focus normally inside the dialog).
+ * Footer (DESIGN.md §6.15): the highlighted model with its details, what switching costs, and its
+ * effort; then the keys. "Thinking always on" shows when the model has no Off.
  */
-export function ModelPickerFooter({ model, effort, onEffort, coldCost, isCurrent, enterLabel, showDefault, priceNote }: { model: ModelInfo | undefined; effort: Effort; onEffort(e: Effort): void; coldCost: number | null; isCurrent: boolean; enterLabel: string; showDefault: boolean; priceNote: string }) {
+export function ModelPickerFooter({ model, effort, onEffort, coldCost, isCurrent, enterLabel, showDefault, showKeys }: { model: ModelInfo | undefined; effort: Effort; onEffort(e: Effort): void; coldCost: number | null; isCurrent: boolean; enterLabel: string; showDefault: boolean; showKeys: boolean }) {
   const alwaysThinks = !!model && model.supports_reasoning && model.effort_levels.length > 0 && !model.effort_levels.includes('off');
+  const details = model
+    ? [
+        providerTile(model.provider).label,
+        `max output ${formatTokens(model.max_output_tokens)}`,
+        model.pricing ? `cached ${formatPrice(model.pricing.cache_hit_per_mtok)}` : null,
+        alwaysThinks ? 'thinking always on' : null,
+        isCurrent ? 'in use now' : coldCost !== null ? `next turn ≈ ${formatCost(coldCost)} (cold cache)` : null,
+      ].filter(Boolean)
+    : [];
   return (
     <div className="shrink-0 border-t border-border-subtle">
-      <div className="flex min-h-11 items-center gap-3 bg-sunken px-4 py-1.5 text-xs text-fg-3">
+      <div className="flex min-h-15 items-center gap-4 px-5 py-2.5">
         {model ? (
           <>
-            <span className="min-w-0 truncate">
-              <b className="font-semibold text-fg">{model.display_name}</b> · {providerTile(model.provider).label} · max output {formatTokens(model.max_output_tokens)}
-              {alwaysThinks ? ' · thinking always on' : ''}
-            </span>
-            <EffortSegment model={model} value={effort} onChange={onEffort} className="shrink-0" />
-            <span className="tnum ml-auto shrink-0 text-fg-2">
-              {isCurrent ? 'Current model · cache stays warm' : coldCost !== null ? `Cold cache on switch · next turn ≈ ${formatCost(coldCost)}` : ''}
-            </span>
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-sm font-semibold text-fg">{model.display_name}</div>
+              <div className="tnum mt-0.5 truncate text-xs text-fg-3" title={details.join(' · ')}>
+                {details.join(' · ')}
+              </div>
+            </div>
+            {model.effort_levels.length ? (
+              <div className="flex shrink-0 items-center gap-2.5 text-xs text-fg-3">
+                Effort
+                <EffortSegment model={model} value={effort} onChange={onEffort} />
+              </div>
+            ) : null}
           </>
         ) : (
-          <span>No model matches.</span>
+          <span className="text-xs text-fg-3">No model selected.</span>
         )}
       </div>
-      <div className="flex h-8 items-center gap-3.5 border-t border-border-subtle px-4 text-2xs whitespace-nowrap text-fg-3">
-        <span className="flex items-center gap-1.25">
-          <Kbd keys="Up" size="sm" />
-          <Kbd keys="Down" size="sm" /> navigate
-        </span>
-        <span className="flex items-center gap-1.25">
-          <Kbd keys="Enter" size="sm" /> {enterLabel}
-        </span>
-        {showDefault ? (
-          <span className="flex items-center gap-1.25">
-            <Kbd keys="Shift+Enter" size="sm" /> set as default
-          </span>
-        ) : null}
-        {model?.effort_levels.length ? (
-          <span className="flex items-center gap-1.25">
-            <Kbd keys="Ctrl+E" size="sm" /> effort
-          </span>
-        ) : null}
-        <span className="ml-auto min-w-0 truncate" title={priceNote}>
-          {priceNote}
-        </span>
-      </div>
+      {showKeys ? (
+        <div className="flex h-9 items-center gap-4 overflow-hidden border-t border-border-subtle px-5 text-2xs whitespace-nowrap text-fg-3">
+          <Hint keys={['Up', 'Down']} label="model" />
+          <Hint keys={['Left', 'Right']} label="provider" />
+          <Hint keys={['Enter']} label={enterLabel} />
+          {showDefault ? <Hint keys={['Shift+Enter']} label="set as default" /> : null}
+          {model?.effort_levels.length ? <Hint keys={['Ctrl+E']} label="effort" /> : null}
+        </div>
+      ) : null}
     </div>
   );
 }

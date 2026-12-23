@@ -20,7 +20,7 @@ export function Greeting() {
   const now = useNow(60_000);
   const name = osFirstName();
   return (
-    <h1 className="m-0 mt-12 mb-6 flex items-center gap-4 font-prose text-2xl leading-[1.15] font-normal tracking-[-0.01em] text-fg [font-variant-numeric:lining-nums]">
+    <h1 className="m-0 mt-4 mb-6 flex items-center gap-4 font-prose text-2xl leading-[1.15] font-normal tracking-[-0.01em] text-fg [font-variant-numeric:lining-nums]">
       <BrandMark size={34} />
       <span>
         {partOfDay(new Date(now).getHours())}

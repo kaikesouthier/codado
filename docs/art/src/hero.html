@@ -3,73 +3,87 @@
 <head>
 <meta charset="utf-8">
 <title>codado: hero</title>
+<!-- The codado mark as a place: the c stands in a dark room, the stem is a door left ajar with the
+     light on. You closed the window; the work goes on inside. One image for both GitHub themes.
+     ?size=social: 1280x640 with square edges, for the repository's social preview. -->
 <link rel="stylesheet" href="art.css">
-<script>
-  const params = new URLSearchParams(location.search);
-  document.documentElement.dataset.theme = params.get('theme') || 'dark';
-  // ?flat: square edges, for the repository's social preview (docs/art/social-preview.png).
-  if (params.has('flat')) document.documentElement.classList.add('flat');
-</script>
 <style>
-  .canvas { width: 1200px; height: 600px; }
-  .flat .canvas { border-radius: 0; border: 0; }
-  .glow { position: absolute; right: -200px; top: -160px; width: 1000px; height: 900px; background: radial-gradient(closest-side, var(--glow), transparent 72%); }
-  .copy { position: absolute; left: 64px; top: 58px; width: 420px; }
-  .brand { display: flex; align-items: center; gap: 12px; font: 750 27px/1 var(--sans); letter-spacing: -0.02em; }
-  .eyebrow { margin-top: 46px; display: block; }
-  .title { margin-top: 14px; font-size: 48px; line-height: 1.06; letter-spacing: -0.015em; }
-  .title em { font-style: normal; color: var(--accent-text); }
-  .lede { margin-top: 20px; font-size: 17px; }
-  .chips { margin-top: 26px; display: flex; flex-wrap: wrap; gap: 8px; }
-  .shot { position: absolute; left: 560px; top: 66px; width: 780px; border-radius: 14px; overflow: hidden; border: 1px solid var(--border); box-shadow: var(--shadow); }
-  .shot img { display: block; width: 100%; }
-  .float { position: absolute; padding: 14px 16px; }
-  .search { left: 516px; top: 404px; width: 268px; }
-  .search .head { display: flex; align-items: center; gap: 8px; font: 600 13px/1 var(--sans); color: var(--text); }
-  .search .head span { color: var(--text-3); font-weight: 500; margin-left: auto; }
-  .engines { margin-top: 12px; display: grid; grid-template-columns: 1fr 1fr; gap: 7px 10px; }
-  .engines div { display: flex; align-items: center; gap: 7px; font: 500 12.5px/1 var(--sans); color: var(--text-2); }
-  .tick { width: 14px; height: 14px; flex: none; }
-  .live { left: 588px; top: 26px; display: flex; align-items: center; gap: 10px; padding: 10px 14px; font: 500 13px/1 var(--sans); color: var(--text-2); border-radius: 999px; }
-  .live b { color: var(--text); font-weight: 600; }
-  .pulse { width: 9px; height: 9px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 4px color-mix(in srgb, var(--ok) 22%, transparent); }
+  .canvas { width: 1200px; height: 600px; background: #12163a; border: 0; }
+  .social .canvas { width: 1280px; height: 640px; border-radius: 0; }
+  svg.scene { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .copy { position: absolute; left: 72px; top: 64px; }
+  .social .copy { left: 80px; top: 74px; }
+  .brand { display: flex; align-items: center; gap: 12px; font: 750 28px/1 var(--sans); letter-spacing: -0.02em; color: #fff; }
+  .brand .tile { border-radius: 9px; }
+  h1 { margin-top: 74px; font: 600 68px/1.04 var(--serif); letter-spacing: -0.022em; color: #fff; }
+  h1 em { font-style: normal; color: #f2e3bf; }
+  .social h1 { margin-top: 84px; font-size: 73px; }
+  p { margin-top: 26px; width: 470px; font: 450 21px/1.45 var(--sans); color: #bcc4ee; }
 </style>
+<script>if (new URLSearchParams(location.search).get('size') === 'social') document.documentElement.classList.add('social');</script>
 </head>
 <body>
 <div class="canvas">
-  <div class="glow"></div>
-  <div class="shot"><img id="shot" alt=""></div>
-  <div class="card float live"><span class="pulse"></span><b>daemon</b> up 3 days · 4 sessions running</div>
-  <div class="card float search">
-    <div class="head">
-      <svg class="tick" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-      web_search <span>6 engines · 1.5 s</span>
-    </div>
-    <div class="engines">
-      <div><span class="dot ok"></span>Serper</div>
-      <div><span class="dot ok"></span>DeepSeek</div>
-      <div><span class="dot ok"></span>Brave Search</div>
-      <div><span class="dot ok"></span>Exa</div>
-      <div><span class="dot ok"></span>Tavily</div>
-      <div><span class="dot ok"></span>SearXNG</div>
-    </div>
-  </div>
+  <svg class="scene" viewBox="0 0 1200 600" preserveAspectRatio="xMidYMid slice">
+    <defs>
+      <linearGradient id="wall" x1="0" x2="1"><stop offset="0" stop-color="#141943"/><stop offset=".62" stop-color="#26307a"/><stop offset=".84" stop-color="#3d4cad"/><stop offset="1" stop-color="#2c378a"/></linearGradient>
+      <linearGradient id="floor" x1="0" x2="1"><stop offset="0" stop-color="#0e1230"/><stop offset=".8" stop-color="#1c2460"/><stop offset="1" stop-color="#151b4a"/></linearGradient>
+      <radialGradient id="halo"><stop offset="0" stop-color="#f2e3bf" stop-opacity=".42"/><stop offset=".45" stop-color="#8f9cf0" stop-opacity=".2"/><stop offset="1" stop-color="#4f62cf" stop-opacity="0"/></radialGradient>
+      <linearGradient id="c" gradientUnits="userSpaceOnUse" x1="640" x2="925" y1="0" y2="0"><stop offset="0" stop-color="#8794ea"/><stop offset=".55" stop-color="#d9deff"/><stop offset="1" stop-color="#ffffff"/></linearGradient>
+      <linearGradient id="door" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="#f2e3bf"/><stop offset="1" stop-color="#fff6de"/></linearGradient>
+      <linearGradient id="spill" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="#fff1cf"/><stop offset="1" stop-color="#f0dcab"/></linearGradient>
+      <filter id="soft" filterUnits="userSpaceOnUse" x="-200" y="-200" width="1600" height="1000"><feGaussianBlur stdDeviation="22"/></filter>
+      <linearGradient id="shade" gradientUnits="userSpaceOnUse" x1="900" x2="560" y1="0" y2="0"><stop offset="0" stop-color="#070920" stop-opacity=".75"/><stop offset="1" stop-color="#070920" stop-opacity="0"/></linearGradient>
+    </defs>
+    <rect width="1200" height="452" fill="url(#wall)"/>
+    <rect y="452" width="1200" height="148" fill="url(#floor)"/>
+    <ellipse cx="1000" cy="290" rx="430" ry="380" fill="url(#halo)"/>
+    <!-- The c blocks the light: its shadow falls away from the door. -->
+    <polygon points="800,452 960,452 700,600 330,600" fill="url(#shade)" filter="url(#soft)"/>
+    <!-- The light on the floor, with the code that is being written in it. -->
+    <g id="light"></g>
+    <!-- The mark, 1.13x: c and stem share the floor line. -->
+    <path id="cee" fill="none" stroke="url(#c)"/>
+    <rect id="stemglow" fill="#f2e3bf" opacity=".55" filter="url(#soft)"/>
+    <rect id="stem" fill="url(#door)"/>
+  </svg>
   <div class="copy">
     <div class="brand">
-      <svg class="mark" width="40" height="40" viewBox="0 0 512 512"><rect width="512" height="512" rx="112" fill="#4F62CF"/><path d="M309.6 225.7A100 100 0 1 0 309.6 354.3" fill="none" stroke="#FFFFFF" stroke-width="68"/><rect x="345" y="88" width="68" height="336" fill="#F2E3BF"/></svg>
+      <svg class="tile" width="42" height="42" viewBox="0 0 512 512"><rect width="512" height="512" fill="#4F62CF"/><path d="M309.6 225.7A100 100 0 1 0 309.6 354.3" fill="none" stroke="#FFFFFF" stroke-width="68"/><rect x="345" y="88" width="68" height="336" fill="#F2E3BF"/></svg>
       codado
     </div>
-    <span class="eyebrow">Open-source coding agent</span>
-    <h1 class="title">Agents that keep working, <em>with any model you like.</em></h1>
-    <p class="lede">A fast Rust daemon runs every session, so closing the window stops nothing. Search every engine you have a key for. Desktop app, terminal and CLI, on Windows and Linux.</p>
-    <div class="chips">
-      <span class="chip">DeepSeek</span><span class="chip">GLM</span><span class="chip">OpenRouter</span><span class="chip">OpenAI-compatible</span><span class="chip">Ollama &amp; local</span>
-    </div>
+    <h1>Close the window.<br><em>The work goes on.</em></h1>
+    <p>The open-source coding agent that runs on any model you choose.</p>
   </div>
 </div>
 <script>
-  const light = document.documentElement.dataset.theme === 'light';
-  document.getElementById('shot').src = light ? '../screenshots/hero-light.png' : '../screenshots/hero.png';
+  // Mark geometry (docs/art/mark.svg) placed so its baseline (y 424) is the floor line (y 452).
+  const k = 1.13, floor = 452, ox = 1008 - 345 * k, oy = floor - 424 * k;
+  const X = (x) => ox + x * k, Y = (y) => oy + y * k;
+  const cee = document.getElementById('cee');
+  cee.setAttribute('d', `M${X(309.6)} ${Y(225.7)}A${100 * k} ${100 * k} 0 1 0 ${X(309.6)} ${Y(354.3)}`);
+  cee.setAttribute('stroke-width', 68 * k);
+  for (const id of ['stem', 'stemglow']) {
+    const r = document.getElementById(id);
+    for (const [a, v] of Object.entries({ x: X(345), y: Y(88), width: 68 * k, height: 336 * k })) r.setAttribute(a, v);
+  }
+  // The spill: a trapezoid from the door's foot to the lower edge. (u, v) in 0..1 -> the floor.
+  const L0 = X(345), R0 = X(413), L1 = 742, R1 = 1128, H = 600 - floor;
+  const P = (u, v) => { const l = L0 + (L1 - L0) * v, r = R0 + (R1 - R0) * v; return `${(l + (r - l) * u).toFixed(1)},${(floor + H * v).toFixed(1)}`; };
+  const quad = (u0, u1, v0, v1) => `<polygon points="${P(u0, v0)} ${P(u1, v0)} ${P(u1, v1)} ${P(u0, v1)}"`;
+  let g = `${quad(0, 1, 0, 1)} fill="#f2e3bf" opacity=".35" filter="url(#soft)"/>${quad(0, 1, 0, 1)} fill="url(#spill)"/>`;
+  // Rows of code: [indent, [length, color]...]; rows grow towards the viewer.
+  const ink = '#26307a', blue = '#4f62cf', rows = [
+    [0.1, [0.3, blue], [0.22, ink]], [0.2, [0.16, blue], [0.36, ink]], [0.2, [0.44, ink]], [0.3, [0.14, blue], [0.22, ink], [0.12, blue]],
+    [0.3, [0.4, ink]], [0.2, [0.12, blue], [0.26, ink]], [0.1, [0.1, ink]],
+  ];
+  let v = 0.1;
+  rows.forEach(([u, ...parts], i) => {
+    const h = 0.034 + i * 0.0085;
+    for (const [w, color] of parts) { g += `${quad(u, u + w, v, v + h)} fill="${color}" opacity=".86"/>`; u += w + 0.035; }
+    v += h * 2.05;
+  });
+  document.getElementById('light').innerHTML = g;
 </script>
 </body>
 </html>

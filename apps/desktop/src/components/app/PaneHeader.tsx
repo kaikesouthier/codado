@@ -1,16 +1,15 @@
-import { MoreHorizontal, X } from 'lucide-react';
-import { setPermissionMode, useSession } from '@/lib/api';
-import { PERMISSION_MODES, type SessionId } from '@/lib/protocol/types';
-import { IconButton, Menu, cx } from '../common';
+import { X } from 'lucide-react';
+import { useSession } from '@/lib/api';
+import type { SessionId } from '@/lib/protocol/types';
+import { IconButton, cx } from '../common';
 import { ContextPill } from '../header/ContextPill';
-import { MODE_TITLE, modeIcon } from '../header/ModePill';
 import { StatePill } from '../header/StatePill';
 import { TitleEditor } from '../header/TitleEditor';
-import { closeSplit, openModelPicker, setActivePane, type PaneId } from './route';
+import { closeSplit, type PaneId } from './route';
 
 /**
- * Compact pane header in split view (DESIGN.md §6.21): title, state pill, context pill; model and
- * mode inside "⋯"; close (Ctrl W, never stops a session). The active pane gets a 2 px
+ * Compact pane header in split view (DESIGN.md §6.21): title, state pill, context pill;
+ * close (Ctrl W, never stops a session). The active pane gets a 2 px
  * --accent-text line on the bottom edge.
  */
 export function PaneHeader({ sessionId, pane, active }: { sessionId: SessionId; pane: PaneId; active: boolean }) {
@@ -23,35 +22,6 @@ export function PaneHeader({ sessionId, pane, active }: { sessionId: SessionId; 
         <StatePill session={session} />
       </div>
       <ContextPill session={session} compact />
-      <Menu
-        align="end"
-        label="Pane options"
-        trigger={
-          <IconButton label="Pane options" size={28}>
-            <MoreHorizontal size={16} strokeWidth={1.75} />
-          </IconButton>
-        }
-        items={[
-          {
-            label: 'Change model…',
-            shortcut: 'Ctrl+M',
-            onSelect: () => {
-              setActivePane(pane);
-              openModelPicker('header', 'session');
-            },
-          },
-          'separator',
-          { heading: 'Permission mode' },
-          ...PERMISSION_MODES.map((m) => ({
-            label: MODE_TITLE[m],
-            icon: modeIcon(m),
-            checked: session.permission_mode === m,
-            onSelect: () => void setPermissionMode(session.id, m).catch(() => {}),
-          })),
-          'separator',
-          { label: 'Close pane', shortcut: 'Ctrl+W', onSelect: () => closeSplit(pane) },
-        ]}
-      />
       <IconButton label="Close pane" shortcut="Ctrl W" size={28} onClick={() => closeSplit(pane)}>
         <X size={15} strokeWidth={1.75} />
       </IconButton>

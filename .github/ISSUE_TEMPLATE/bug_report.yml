@@ -21,8 +21,8 @@ body:
     id: version
     attributes:
       label: codado version
-      description: "`codado version`, or Settings › About in the desktop app."
-      placeholder: codado 0.2.0 (...)
+      description: "`codado version`, or Settings › Daemon & about in the desktop app."
+      placeholder: codado 0.6.3 (...)
     validations:
       required: true
   - type: input

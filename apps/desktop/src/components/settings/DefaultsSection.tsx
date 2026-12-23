@@ -7,7 +7,7 @@ import { PERMISSION_MODES, type Effort, type LspStatusResult, type PermissionMod
 import { Button, IconButton, Kbd, ProviderTile, RadioCard, Switch, Tag } from '../common';
 import { openModelPicker } from '../app/route';
 import { EffortSegment } from '../composer/EffortSegment';
-import { MODE_MEANING, MODE_TITLE } from '../header/ModePill';
+import { MODE_MEANING, MODE_TITLE } from '../header/ModeMenu';
 import { SetRow, SettingsCard, Unsupported, saveSetting } from './SettingsCard';
 
 /**

@@ -1,54 +1,70 @@
-import { ImageOff, Star } from 'lucide-react';
+import { Star } from 'lucide-react';
 import { memo } from 'react';
 import { formatContextWindow, formatPrice } from '@/lib/format';
-import type { ModelInfo } from '@/lib/protocol/types';
+import type { ModelInfo, ModelRef } from '@/lib/protocol/types';
 import { Tag, cx } from '../common';
-import type { PriceColumn } from './catalog';
 
-export const PICKER_COLS = 'grid-cols-[minmax(0,1fr)_64px_64px_68px_64px_148px]';
+/** Star · model · context · prices. */
+export const PICKER_COLS = 'grid-cols-[24px_minmax(0,1fr)_64px_112px]';
 
 export interface ModelRowProps {
   id: string;
   model: ModelInfo;
+  /** Provider name on the second line, where the list mixes providers; null inside one provider. */
+  providerLabel: string | null;
   current: boolean;
   selected: boolean;
-  /** Text-only model while an image is attached (still selectable, stays ≥ 4.5:1). */
-  dim: boolean;
+  /** Why the row is dimmed (text-only with an image attached, provider without a key); null = not. */
+  note: string | null;
   pinned: boolean;
-  best: Record<PriceColumn, number | null>;
-  onHover(): void;
-  onPick(): void;
-  onTogglePin(): void;
-}
-
-function Price({ v, best, dim }: { v: number | undefined; best: number | null; dim: boolean }) {
-  const isBest = v !== undefined && best !== null && v === best && !dim;
-  return <span className={cx('text-right', isBest ? 'font-semibold text-ok' : dim ? 'text-fg-3' : 'text-fg')}>{formatPrice(v)}</span>;
+  onHover(ref: ModelRef): void;
+  onPick(ref: ModelRef): void;
+  onTogglePin(ref: ModelRef): void;
 }
 
 /**
- * Model row (DESIGN.md §6.15, 46 px): name (semibold) + route id (mono, text-3) · context · prices
- * (cheapest selectable value per column in --ok semibold) · capability text badges; "Current" tag;
- * highlighted row = accent-soft + accent border. Text-only rows while an image is attached: name in
- * text-2 medium, prices text-3, badges dashed, plus "Can't see the attached image".
+ * Model row (DESIGN.md §6.15, 54 px): star · name with the "Current" tag over provider (or model
+ * id) and capabilities · context · input / output price. Highlighted = accent-soft + accent border.
+ * Dimmed rows stay readable (≥ 4.5:1) and give their reason on the second line.
  */
-export const ModelRow = memo(function ModelRow({ id, model: m, current, selected, dim, pinned, best, onHover, onPick, onTogglePin }: ModelRowProps) {
+export const ModelRow = memo(function ModelRow({ id, model: m, providerLabel, current, selected, note, pinned, onHover, onPick, onTogglePin }: ModelRowProps) {
+  const ref: ModelRef = `${m.provider}/${m.id}`;
+  const what = [m.supports_images ? 'Vision' : 'Text only', m.supports_reasoning ? 'Reasoning' : null].filter(Boolean).join(' · ');
+  const from = providerLabel ?? (m.id !== m.display_name ? m.id : null);
   return (
     <div
       id={id}
+      data-ref={ref}
       role="option"
       aria-selected={selected}
-      aria-label={`${m.display_name}${current ? ', current' : ''}${dim ? ", can't see the attached image" : ''}`}
-      onMouseMove={selected ? undefined : onHover}
-      onClick={onPick}
+      aria-label={`${m.display_name}${current ? ', current' : ''}${note ? `, ${note.charAt(0).toLowerCase()}${note.slice(1)}` : ''}`}
+      title={ref}
+      onMouseMove={selected ? undefined : () => onHover(ref)}
+      onClick={() => onPick(ref)}
       className={cx(
-        'group/row tnum relative grid min-h-11.5 items-center gap-x-2 rounded-md px-2 py-1.25 text-sm',
+        'group/row tnum grid min-h-13.5 cursor-default items-center gap-x-3 rounded-lg px-3 py-2 text-sm',
         PICKER_COLS,
-        selected ? 'bg-accent-soft shadow-[inset_0_0_0_1px_var(--accent-border)]' : 'hover:bg-hover',
+        selected && 'bg-accent-soft shadow-[inset_0_0_0_1px_var(--accent-border)]',
       )}
     >
+      <button
+        type="button"
+        aria-label={pinned ? `Remove ${m.display_name} from favourites` : `Add ${m.display_name} to favourites`}
+        aria-pressed={pinned}
+        onClick={(e) => {
+          e.stopPropagation();
+          onTogglePin(ref);
+        }}
+        className={cx(
+          'grid size-6 place-items-center rounded-sm transition-opacity duration-(--dur-fast) hover:bg-hover hover:text-fg focus-visible:opacity-100',
+          pinned ? 'text-accent-text' : 'text-fg-3',
+          pinned || selected ? 'opacity-100' : 'opacity-0 group-hover/row:opacity-100',
+        )}
+      >
+        <Star size={14} strokeWidth={1.75} fill={pinned ? 'currentColor' : 'none'} aria-hidden />
+      </button>
       <span className="min-w-0">
-        <span className={cx('flex items-center gap-2', dim ? 'font-medium text-fg-2' : 'font-semibold text-fg')}>
+        <span className={cx('flex items-center gap-2', note ? 'font-medium text-fg-2' : 'font-semibold text-fg')}>
           <span className="truncate">{m.display_name}</span>
           {/* On the highlighted row (accent-soft too) the tag keeps an outline so it still reads as a tag. */}
           {current ? (
@@ -56,40 +72,11 @@ export const ModelRow = memo(function ModelRow({ id, model: m, current, selected
               Current
             </Tag>
           ) : null}
-          <button
-            type="button"
-            aria-label={pinned ? `Unpin ${m.display_name}` : `Pin ${m.display_name}`}
-            aria-pressed={pinned}
-            onClick={(e) => {
-              e.stopPropagation();
-              onTogglePin();
-            }}
-            className={cx(
-              'grid size-6 shrink-0 place-items-center rounded-sm text-fg-3 transition-opacity duration-(--dur-fast) hover:bg-hover hover:text-fg',
-              pinned ? 'opacity-100' : 'opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100',
-            )}
-          >
-            <Star size={12} strokeWidth={1.75} fill={pinned ? 'currentColor' : 'none'} aria-hidden />
-          </button>
         </span>
-        <span className="block truncate font-mono text-code-sm leading-[1.4] text-fg-3">
-          {m.provider}/{m.id}
-        </span>
+        <span className="mt-0.5 block truncate text-xs text-fg-3">{note ?? (from ? `${from} · ${what}` : what)}</span>
       </span>
-      <span className={cx('text-right', dim ? 'text-fg-3' : 'text-fg')}>{formatContextWindow(m.context_window)}</span>
-      <Price v={m.pricing?.input_per_mtok} best={best.input} dim={dim} />
-      <Price v={m.pricing?.cache_hit_per_mtok} best={best.cached} dim={dim} />
-      <Price v={m.pricing?.output_per_mtok} best={best.output} dim={dim} />
-      <span className="flex flex-wrap justify-end gap-1">
-        {m.supports_images ? <Tag tone={dim ? 'dashed' : 'neutral'}>Vision</Tag> : <Tag tone={dim ? 'dashed' : 'outline'}>Text only</Tag>}
-        {m.supports_reasoning ? <Tag tone={dim ? 'dashed' : 'neutral'}>Reasoning</Tag> : null}
-      </span>
-      {dim ? (
-        <span className="col-span-full mt-px flex items-center gap-1.25 text-2xs text-fg-3">
-          <ImageOff size={11} strokeWidth={1.75} aria-hidden />
-          Can't see the attached image
-        </span>
-      ) : null}
+      <span className={cx('text-right', note ? 'text-fg-3' : 'text-fg-2')}>{formatContextWindow(m.context_window)}</span>
+      <span className={cx('text-right whitespace-nowrap', note ? 'text-fg-3' : 'text-fg-2')}>{m.pricing ? `${formatPrice(m.pricing.input_per_mtok)} / ${formatPrice(m.pricing.output_per_mtok)}` : '—'}</span>
     </div>
   );
 });

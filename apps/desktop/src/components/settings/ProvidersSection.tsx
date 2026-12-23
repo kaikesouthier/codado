@@ -1,5 +1,5 @@
-import { ArrowUpRight, Globe, KeyRound, MoreHorizontal, Plus } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { ArrowUpRight, ChevronDown, Globe, KeyRound, MoreHorizontal, Plus } from 'lucide-react';
+import { Fragment, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { fetchProviderPresets, refreshProviders, removeProvider, setApiKey, testProvider, useConfig, useConnection, useFeature, useNow, useProviders } from '@/lib/api';
 import { getBridge } from '@/lib/bridge';
 import { formatClock, providerTile } from '@/lib/format';
@@ -8,8 +8,7 @@ import { useUiValue } from '@/lib/uiState';
 import { Button, ConfirmDialog, IconButton, Menu, ProviderTile, Spinner, Tag, cx, type MenuItem } from '../common';
 import { SETTINGS_REQUEST_KEY, type SettingsRequest } from '../app/route';
 import { pushToast } from '../app/toastStore';
-import { formatLatency, keyRejected, providerHealth } from '../models/catalog';
-import { providerHost } from '../models/ProviderGroup';
+import { formatLatency, keyRejected, needsAttention, providerHealth, providerHost } from '../models/catalog';
 import { AddProviderDialog, EditProviderDialog } from './AddProviderDialog';
 import { SettingsCard, saveSetting } from './SettingsCard';
 
@@ -47,14 +46,34 @@ export function providerEntries(config: Record<string, ProviderConfigView> | nul
   return out;
 }
 
+/** A local server (Ollama, LM Studio…) or a keyless custom entry: no key to ask for. */
+function isKeyless({ config: c, status: s }: ProviderEntry, preset: ProviderPreset | undefined): boolean {
+  if (c?.has_api_key ?? s?.has_api_key ?? false) return false;
+  return preset ? !preset.requires_key : c?.profile === 'openai_compat' && !c.api_key_env;
+}
+
+type ProviderGroupId = 'attention' | 'ready' | 'unset';
+
+const GROUPS: Array<{ id: ProviderGroupId; title: string }> = [
+  { id: 'attention', title: 'Needs attention' },
+  { id: 'ready', title: 'Ready' },
+  { id: 'unset', title: 'Not set up' },
+];
+
+function groupOf(e: ProviderEntry, preset: ProviderPreset | undefined, now: number): ProviderGroupId {
+  if (!(e.config?.has_api_key ?? e.status?.has_api_key ?? false) && !isKeyless(e, preset)) return 'unset';
+  return needsAttention(e.status, now) ? 'attention' : 'ready';
+}
+
 /** The last `openSettings('providers')` request whose key field was focused (module scope: survives
  * the card unmounting while the settings search filters it out). */
 let consumedFocusAt = 0;
 
 /**
- * Settings › Providers (DESIGN.md §6.19): one row per provider — tile, name + tags (Default, Coding
- * plan), host (mono), status on the right; the key masked with its real last four characters,
- * Replace and ⋯ (test, remove, get a key). A rejected key shows an explanation and a "Paste a new
+ * Settings › Providers (DESIGN.md §6.19): one line per provider (tile, name + tags, status), grouped
+ * into Needs attention, Ready and Not set up. A line opens on click: host, the key masked with its
+ * real last four characters, Replace and ⋯ (test, remove, get a key). One with a rejected key starts
+ * open, with an explanation and a "Paste a new
  * key" field + "Save and test" + "Get a key ↗". Keys go to the daemon via `set_api_key` and are
  * never read back.
  *
@@ -92,20 +111,54 @@ export function ProvidersSection() {
   const presetById = useMemo(() => new Map((presets ?? []).map((p) => [p.id, p])), [presets]);
   const takenIds = useMemo(() => new Set(entries.map((e) => e.id)), [entries]);
   const [req] = useUiValue<SettingsRequest | null>(SETTINGS_REQUEST_KEY, null);
+  /** Lines the user (or a request) opened or closed; the others follow `startsOpen`. */
+  const [opened, setOpened] = useState<Readonly<Record<string, boolean>>>({});
+  const setOpen = (id: string, open: boolean) => setOpened((o) => ({ ...o, [id]: open }));
+  const presetOf = (e: ProviderEntry) => (e.config?.preset ? presetById.get(e.config.preset) : undefined);
+  const groups = GROUPS.map((g) => ({ ...g, entries: entries.filter((e) => groupOf(e, presetOf(e), now) === g.id) })).filter((g) => g.entries.length);
+  const requestedRow = req?.section === 'providers' && req.row?.startsWith('provider-') ? req.row.slice('provider-'.length) : null;
+  useEffect(() => {
+    if (requestedRow) setOpen(requestedRow, true);
+  }, [requestedRow, req?.at]);
   useEffect(() => {
     // A request for one row (a search result) shows that row instead.
     if (req?.section !== 'providers' || req.row || req.at <= consumedFocusAt || !entries.length) return;
     consumedFocusAt = req.at;
+    const wanted = entries.find((e) => keyRejected(e.status)) ?? entries.find((e) => groupOf(e, presetOf(e), now) === 'unset');
+    if (!wanted) return;
+    setOpen(wanted.id, true);
     requestAnimationFrame(() => {
-      const card = document.getElementById('settings-providers');
-      (card?.querySelector<HTMLInputElement>('[data-key-editor][data-danger="true"] input') ?? card?.querySelector<HTMLInputElement>('[data-key-editor] input'))?.focus({ preventScroll: true });
+      const field = document.getElementById(`settings-row-provider-${wanted.id}`)?.querySelector<HTMLInputElement>('[data-key-editor] input');
+      field?.scrollIntoView({ block: 'nearest' });
+      field?.focus({ preventScroll: true });
     });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [req, entries.length]);
   return (
     <SettingsCard id="providers">
-      {entries.map((e) => (
-        <ProviderRow key={e.id} entry={e} isDefault={e.id === defaultProvider} canSetKey={canSetKey} now={now} preset={e.config?.preset ? presetById.get(e.config.preset) : undefined} canRemove={!!presets} />
-      ))}
+      {/* One flat list, so a line keeps its state when a saved key moves it to another group. */}
+      {groups.flatMap((g) => [
+        groups.length > 1 ? (
+          <h3 key={`group:${g.id}`} className="m-0 border-t border-border-subtle px-5 pt-4 pb-2 text-xs font-medium text-fg-3">
+            {g.title}
+          </h3>
+        ) : (
+          <Fragment key={`group:${g.id}`} />
+        ),
+        ...g.entries.map((e) => (
+          <ProviderRow
+            key={e.id}
+            entry={e}
+            open={opened[e.id] ?? keyRejected(e.status)}
+            onOpenChange={(o) => setOpen(e.id, o)}
+            isDefault={e.id === defaultProvider}
+            canSetKey={canSetKey}
+            now={now}
+            preset={presetOf(e)}
+            canRemove={!!presets}
+          />
+        )),
+      ])}
       {!entries.length ? <p className="m-0 border-t border-border-subtle px-4 py-4 text-sm text-fg-3">Waiting for the daemon's provider list…</p> : null}
       {presets ? (
         <div id="settings-row-add-provider" className="flex min-w-0 items-center gap-2.5 border-t border-border-subtle px-4 py-3">
@@ -147,6 +200,8 @@ export function ProvidersSection() {
 
 function ProviderRow({
   entry,
+  open,
+  onOpenChange,
   isDefault,
   canSetKey,
   now,
@@ -154,6 +209,8 @@ function ProviderRow({
   canRemove,
 }: {
   entry: ProviderEntry;
+  open: boolean;
+  onOpenChange(open: boolean): void;
   isDefault: boolean;
   canSetKey: boolean;
   now: number;
@@ -167,8 +224,7 @@ function ProviderRow({
   const tile = preset && base.label === id ? { ...base, label: preset.name } : base;
   const hasKey = c?.has_api_key ?? s?.has_api_key ?? false;
   const rejected = keyRejected(s);
-  /** A local server (Ollama, LM Studio…) or a keyless custom entry: no key to ask for. */
-  const keyless = !hasKey && (preset ? !preset.requires_key : c?.profile === 'openai_compat' && !c.api_key_env);
+  const keyless = isKeyless(entry, preset);
   const keyUrl = KEY_URL[id] ?? preset?.key_url ?? undefined;
   const [editing, setEditing] = useState(!hasKey && !keyless);
   const [confirmRemoveProvider, setConfirmRemoveProvider] = useState(false);
@@ -218,10 +274,10 @@ function ProviderRow({
         : `Test failed${result.error ? ` · ${result.error}` : ''}`
       : health.tone === 'ok'
         ? `Connected · ${models} ${models === 1 ? 'model' : 'models'}${s?.latency_ms != null ? ` · ${formatLatency(s.latency_ms)}` : ''}`
-        : hasKey
+        : hasKey || keyless
           ? health.text
-          : 'Not configured';
-  const tone = result && !testing ? (result.ok ? 'ok' : 'danger') : hasKey ? health.tone : 'muted';
+          : 'No key yet';
+  const tone = result && !testing ? (result.ok ? 'ok' : 'danger') : hasKey || keyless ? health.tone : 'muted';
 
   // ⋯ (edit, test, get a key, remove): beside the masked key and beside the key field alike, so a
   // row waiting for a key (none saved, a rejected one, after "Remove key…") can still be removed.
@@ -250,16 +306,13 @@ function ProviderRow({
   ) : null;
 
   return (
-    <div id={`settings-row-provider-${id}`} className="grid grid-cols-1 gap-2.5 border-t border-border-subtle px-4 py-3">
-      <div className="flex min-w-0 items-center gap-2.5">
-        <ProviderTile provider={id} size={32} />
-        <span className="min-w-0">
-          <span className="flex items-center gap-2 font-semibold text-fg">
-            {tile.label}
-            {isDefault ? <Tag tone="accent">Default</Tag> : null}
-            {codingPlan ? <Tag>Coding plan</Tag> : null}
-          </span>
-          {hostText ? <span className="block truncate font-mono text-code-sm leading-[1.3] text-fg-3">{hostText}</span> : null}
+    <div id={`settings-row-provider-${id}`} className="border-t border-border-subtle">
+      <button type="button" aria-expanded={open} aria-controls={`provider-${id}-details`} onClick={() => onOpenChange(!open)} className="flex min-h-13 w-full min-w-0 items-center gap-3 px-5 py-2.5 text-left hover:bg-hover">
+        <ProviderTile provider={id} size={24} />
+        <span className="flex min-w-0 items-center gap-2 font-semibold text-fg">
+          <span className="truncate">{tile.label}</span>
+          {isDefault ? <Tag tone="accent">Default</Tag> : null}
+          {codingPlan ? <Tag>Coding plan</Tag> : null}
         </span>
         <span className={cx('tnum ml-auto inline-flex min-w-0 items-center gap-1.5 text-xs whitespace-nowrap', tone === 'ok' ? 'text-fg-3' : tone === 'warn' ? 'text-warn' : tone === 'danger' ? 'text-danger' : 'text-fg-3')}>
           {testing ? (
@@ -269,70 +322,78 @@ function ProviderRow({
           )}
           <span className="truncate">{testing ? 'Testing…' : statusText}</span>
         </span>
-      </div>
-      {rejected && s?.last_error ? (
-        <div className="ml-10.5 rounded-md border border-danger-border bg-danger-soft px-3 py-2.5 text-xs leading-[1.5] text-fg-2">
-          <b className="font-semibold text-danger">
-            {tile.label} answered {s.last_error.code} “{s.last_error.message}” at {formatClock(s.last_error.at)}.
-          </b>{' '}
-          {c?.api_key_hint ? (
-            <>
-              The saved key ending in <code className="text-code-sm text-fg">{c.api_key_hint.replace(/^…/, '')}</code> was revoked or belongs to a deleted account.{' '}
-            </>
+        <ChevronDown size={14} strokeWidth={2} className={cx('shrink-0 text-fg-3 transition-transform duration-(--dur-fast)', open && 'rotate-180')} aria-hidden />
+      </button>
+      {open ? (
+        <div id={`provider-${id}-details`} className="grid grid-cols-1 gap-3 px-5 pt-1 pb-5 pl-14">
+          {hostText ? <span className="block truncate font-mono text-code-sm leading-[1.3] text-fg-3">{hostText}</span> : null}
+          {rejected && s?.last_error ? (
+            <div className="rounded-md border border-danger-border bg-danger-soft px-3 py-2.5 text-xs leading-[1.5] text-fg-2">
+              <b className="font-semibold text-danger">
+                {tile.label} answered {s.last_error.code} “{s.last_error.message}” at {formatClock(s.last_error.at)}.
+              </b>{' '}
+              {c?.api_key_hint ? (
+                <>
+                  The saved key ending in <code className="text-code-sm text-fg">{c.api_key_hint.replace(/^…/, '')}</code> was revoked or belongs to a deleted account.{' '}
+                </>
+              ) : null}
+              Sessions on {tile.label} models are paused and will resume when a working key is saved; other providers are not affected.
+            </div>
           ) : null}
-          Sessions on {tile.label} models are paused and will resume when a working key is saved; other providers are not affected.
+          {canSetKey ? (
+            editing || rejected ? (
+              <KeyEditor
+                provider={id}
+                autoFocus={focusKey}
+                danger={rejected}
+                onCancel={
+                  hasKey && !rejected
+                    ? () => {
+                        setFocusKey(false);
+                        setEditing(false);
+                      }
+                    : undefined
+                }
+                // Stay open to show the result: a rejected key's line was open only because of the error.
+                onSaving={() => onOpenChange(true)}
+                onSaved={(r) => {
+                  setFocusKey(false);
+                  setEditing(false);
+                  setResult(r);
+                }}
+                menu={optionsMenu}
+              />
+            ) : (
+              <div className="flex items-center gap-2">
+                <span className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md border border-border bg-sunken px-2.5 font-mono text-code leading-none text-fg-2" title="Keys are never sent back to the app; only the last four characters are known.">
+                  <KeyRound size={14} strokeWidth={1.75} className="shrink-0 text-fg-3" aria-hidden />
+                  {hasKey ? (
+                    <span className="truncate" aria-label={`Key ending in ${(c?.api_key_hint ?? '').replace(/^…/, '')}`}>
+                      {maskedKey(c?.api_key_hint ?? null, id)}
+                    </span>
+                  ) : (
+                    <span className="truncate font-sans text-xs text-fg-3">No key needed</span>
+                  )}
+                </span>
+                <Button
+                  variant="secondary"
+                  onClick={() => {
+                    setFocusKey(true);
+                    setEditing(true);
+                  }}
+                >
+                  {hasKey ? 'Replace' : 'Add key'}
+                </Button>
+                {optionsMenu}
+              </div>
+            )
+          ) : (
+            <p className="m-0 text-xs text-fg-3">
+              This daemon can't store keys from the app yet. Set <code className="text-code-sm text-fg-2">{c?.api_key_env ?? `${id.toUpperCase()}_API_KEY`}</code> in its .env and restart it.
+            </p>
+          )}
         </div>
       ) : null}
-      {canSetKey ? (
-        editing || rejected ? (
-          <KeyEditor
-            provider={id}
-            autoFocus={focusKey}
-            danger={rejected}
-            onCancel={
-              hasKey && !rejected
-                ? () => {
-                    setFocusKey(false);
-                    setEditing(false);
-                  }
-                : undefined
-            }
-            onSaved={(r) => {
-              setFocusKey(false);
-              setEditing(false);
-              setResult(r);
-            }}
-            menu={optionsMenu}
-          />
-        ) : (
-          <div className="flex items-center gap-2 pl-10.5">
-            <span className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md border border-border bg-sunken px-2.5 font-mono text-code leading-none text-fg-2" title="Keys are never sent back to the app; only the last four characters are known.">
-              <KeyRound size={14} strokeWidth={1.75} className="shrink-0 text-fg-3" aria-hidden />
-              {hasKey ? (
-                <span className="truncate" aria-label={`Key ending in ${(c?.api_key_hint ?? '').replace(/^…/, '')}`}>
-                  {maskedKey(c?.api_key_hint ?? null, id)}
-                </span>
-              ) : (
-                <span className="truncate font-sans text-xs text-fg-3">No key needed</span>
-              )}
-            </span>
-            <Button
-              variant="secondary"
-              onClick={() => {
-                setFocusKey(true);
-                setEditing(true);
-              }}
-            >
-              {hasKey ? 'Replace' : 'Add key'}
-            </Button>
-            {optionsMenu}
-          </div>
-        )
-      ) : (
-        <p className="m-0 pl-10.5 text-xs text-fg-3">
-          This daemon can't store keys from the app yet. Set <code className="text-code-sm text-fg-2">{c?.api_key_env ?? `${id.toUpperCase()}_API_KEY`}</code> in its .env and restart it.
-        </p>
-      )}
       <ConfirmDialog
         open={confirmRemove}
         onOpenChange={setConfirmRemove}
@@ -378,6 +439,7 @@ function KeyEditor({
   autoFocus,
   danger,
   onCancel,
+  onSaving,
   onSaved,
   menu,
 }: {
@@ -385,6 +447,7 @@ function KeyEditor({
   autoFocus: boolean;
   danger: boolean;
   onCancel?(): void;
+  onSaving(): void;
   onSaved(r: TestProviderResult): void;
   /** The row's ⋯ options menu (test, get a key, remove), at the end of the field's row. */
   menu?: ReactNode;
@@ -401,6 +464,7 @@ function KeyEditor({
     if (!k || busy) return;
     setBusy(true);
     setError(null);
+    onSaving();
     try {
       await setApiKey(provider, k);
       setKey('');
@@ -425,7 +489,7 @@ function KeyEditor({
     }
   };
   return (
-    <div data-key-editor data-danger={danger ? 'true' : undefined} className="grid grid-cols-1 gap-1.5 pl-10.5">
+    <div data-key-editor data-danger={danger ? 'true' : undefined} className="grid grid-cols-1 gap-1.5">
       <div className="flex items-center gap-2">
         <label
           className={cx(

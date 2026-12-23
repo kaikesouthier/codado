@@ -1,0 +1,16 @@
+name: Rough edge
+description: It works, but something confused you, felt slow or got in the way. One sentence is enough.
+labels: [feedback]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What got in your way
+      description: Say it as you would to a friend. A screenshot helps, but is not needed.
+    validations:
+      required: true
+  - type: input
+    id: setup
+    attributes:
+      label: Your setup, if you know it
+      placeholder: codado 0.6.3, Windows 11, a local model in Ollama

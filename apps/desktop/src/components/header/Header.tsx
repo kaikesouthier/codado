@@ -10,8 +10,6 @@ import { WindowControls } from '../app/WindowControls';
 import { toggleBrowserPane, useBrowserPaneOpen } from '../browser/paneState';
 import { useHeaderCompression } from './compression';
 import { ContextPill } from './ContextPill';
-import { ModelPill } from './ModelPill';
-import { ModePill } from './ModePill';
 import { NeedsYouPill, useNeedsYouPillVisible } from './NeedsYouPill';
 import { StatePill, useTurnStart } from './StatePill';
 import { TitleEditor } from './TitleEditor';
@@ -57,7 +55,8 @@ export function SshChip({ host, className }: { host: string; className?: string 
 
 /**
  * The header IS the title bar (DESIGN.md §6.5): drag region on empty space; row 1 title + state
- * pill, row 2 path · branch · message count · SSH chip; right cluster pills; caption buttons.
+ * pill, row 2 path · branch · message count · SSH chip; right cluster; caption buttons. The model,
+ * its effort and the permission mode are the composer's: they are not repeated here.
  * Measured compression (§3.4) via `data-hdr`. With no session (Home) it shows "New session" and the
  * needs-you pill.
  */
@@ -89,11 +88,7 @@ export function Header({ sessionId }: { sessionId: SessionId | null }) {
   const contentKey = session
     ? [
         session.title,
-        session.model,
-        model?.display_name ?? '',
         model?.context_window ?? 0,
-        session.effort,
-        session.permission_mode,
         session.status,
         turnStart ? 1 : 0,
         needsPill ? 1 : 0,
@@ -152,8 +147,6 @@ export function Header({ sessionId }: { sessionId: SessionId | null }) {
           <div data-hdr-right className="-mx-1 flex min-w-0 shrink items-center gap-1.5 overflow-hidden p-1">
             <NeedsYouPill currentSessionId={session.id} />
             <ContextPill session={session} />
-            <ModelPill session={session} />
-            <ModePill session={session} />
             <span data-hide="4" data-hid="split" data-gap="6" className="flex">
               <Tooltip content={splitDisabled ? 'Split view needs a window at least 1240 px wide' : split ? 'Close split view' : 'Split view'} shortcut="Ctrl \">
                 <span className="flex">

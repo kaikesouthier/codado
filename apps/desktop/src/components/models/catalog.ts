@@ -4,13 +4,13 @@
 import { modelRefOf, providerTile } from '@/lib/format';
 import type { ModelInfo, ModelRef, ProviderStatus } from '@/lib/protocol/types';
 
-export type ModelFilter = 'all' | 'vision' | 'reasoning' | 'long' | 'cheap' | 'pinned';
+export type ModelFilter = 'all' | 'vision' | 'reasoning' | 'long' | 'cheap';
 
 export const ONE_M = 1_000_000;
 /** "Under $0.50/M" filter (input price, cache miss). */
 export const CHEAP_INPUT = 0.5;
 
-export function matchesFilter(m: ModelInfo, f: ModelFilter, pinned: ReadonlySet<ModelRef>): boolean {
+export function matchesFilter(m: ModelInfo, f: ModelFilter): boolean {
   switch (f) {
     case 'all':
       return true;
@@ -22,8 +22,6 @@ export function matchesFilter(m: ModelInfo, f: ModelFilter, pinned: ReadonlySet<
       return m.context_window >= ONE_M * 0.95;
     case 'cheap':
       return !!m.pricing && m.pricing.input_per_mtok < CHEAP_INPUT;
-    case 'pinned':
-      return pinned.has(modelRefOf(m));
   }
 }
 
@@ -45,62 +43,56 @@ export function matchesQuery(m: ModelInfo, query: string): boolean {
   return q.split(/\s+/).every((w) => hay.includes(w));
 }
 
-export interface ProviderGroupModel {
+/** How well a model answers a search: 0 = the whole phrase is in its name or id, 1 = every word is, 2 = it matched by provider or capability. */
+export function matchRank(m: ModelInfo, query: string): 0 | 1 | 2 {
+  const q = query.trim().toLowerCase();
+  const name = `${m.display_name} ${m.id}`.toLowerCase();
+  if (name.includes(q)) return 0;
+  return q.split(/\s+/).every((w) => name.includes(w)) ? 1 : 2;
+}
+
+/** Search results, best match first; `preferred` (favourites, recent) wins between equal matches, then catalog order. */
+export function searchModels(models: readonly ModelInfo[], query: string, preferred: ReadonlySet<ModelRef>): ModelInfo[] {
+  return models
+    .filter((m) => matchesQuery(m, query))
+    .map((m, i) => ({ m, i, rank: matchRank(m, query), pref: preferred.has(modelRefOf(m)) ? 0 : 1 }))
+    .sort((a, b) => a.rank - b.rank || a.pref - b.pref || a.i - b.i)
+    .map((x) => x.m);
+}
+
+export interface PickerProvider {
   provider: string;
   label: string;
   status: ProviderStatus | null;
   models: ModelInfo[];
-  /** Rarely used models folded under "N more: …". */
-  folded: ModelInfo[];
 }
 
-/** Group by provider (catalog order), current/pinned/curated first; older generations fold. */
-export function groupByProvider(models: readonly ModelInfo[], providers: readonly ProviderStatus[] | null, opts: { current?: ModelRef | null; pinned?: ReadonlySet<ModelRef>; unfold?: boolean } = {}): ProviderGroupModel[] {
-  const groups = new Map<string, ProviderGroupModel>();
-  for (const m of models) {
-    let g = groups.get(m.provider);
-    if (!g) {
-      g = { provider: m.provider, label: providerTile(m.provider).label, status: providers?.find((p) => p.id === m.provider) ?? null, models: [], folded: [] };
-      groups.set(m.provider, g);
-    }
-    g.models.push(m);
-  }
-  if (!opts.unfold) {
-    for (const g of groups.values()) {
-      // Fold discovered models beyond the first three of a provider, unless current or pinned.
-      if (g.models.length <= 3) continue;
-      const keep: ModelInfo[] = [];
-      const fold: ModelInfo[] = [];
-      for (const m of g.models) {
-        const ref = modelRefOf(m);
-        const important = ref === opts.current || opts.pinned?.has(ref) || m.source !== 'discovered';
-        if (important || keep.length < 3) keep.push(m);
-        else fold.push(m);
-      }
-      g.models = keep;
-      g.folded = fold;
-    }
-  }
-  return [...groups.values()];
+/**
+ * The picker's provider list, in catalog order: `ready`, and `attention` (key rejected or missing,
+ * rate limited, unreachable). A provider with a key that failed before it listed any model is in
+ * `attention` too, so it does not just vanish.
+ */
+export function pickerProviders(models: readonly ModelInfo[], providers: readonly ProviderStatus[] | null, now: number = Date.now()): { ready: PickerProvider[]; attention: PickerProvider[] } {
+  const all = new Map<string, PickerProvider>();
+  const entry = (id: string): PickerProvider => {
+    let g = all.get(id);
+    if (!g) all.set(id, (g = { provider: id, label: providerTile(id).label, status: providers?.find((p) => p.id === id) ?? null, models: [] }));
+    return g;
+  };
+  for (const m of models) entry(m.provider).models.push(m);
+  for (const p of providers ?? []) if (p.has_api_key && needsAttention(p, now)) entry(p.id);
+  const list = [...all.values()];
+  return { ready: list.filter((g) => !needsAttention(g.status, now)), attention: list.filter((g) => needsAttention(g.status, now)) };
 }
 
-export type PriceColumn = 'input' | 'cached' | 'output';
-
-/** Cheapest selectable value per price column (shown in --ok semibold). */
-export function cheapest(models: readonly ModelInfo[]): Record<PriceColumn, number | null> {
-  const pick = (f: (m: ModelInfo) => number | undefined) => {
-    let min: number | null = null;
-    for (const m of models) {
-      const v = f(m);
-      if (v !== undefined && (min === null || v < min)) min = v;
-    }
-    return min;
-  };
-  return {
-    input: pick((m) => m.pricing?.input_per_mtok),
-    cached: pick((m) => m.pricing?.cache_hit_per_mtok),
-    output: pick((m) => m.pricing?.output_per_mtok),
-  };
+/** Models of the latest sessions (newest first), without repeats. */
+export function recentModels(sessions: ReadonlyArray<{ model: ModelRef }>, limit = 8): ModelRef[] {
+  const out = new Set<ModelRef>();
+  for (const s of sessions) {
+    if (out.size >= limit) break;
+    if (s.model) out.add(s.model);
+  }
+  return [...out];
 }
 
 /** "Cold cache on switch · next turn ≈ $0.062" = last_context_tokens × input price of the target. */
@@ -135,7 +127,7 @@ export function formatLatency(ms: number): string {
 /** Provider health line ("Connected · 142 ms", "Rate limited · resets in 4m", "Key rejected (401)"). */
 export function providerHealth(p: ProviderStatus | null | undefined, now: number = Date.now()): ProviderHealth {
   if (!p) return { tone: 'muted', text: 'Status unknown', short: 'unknown' };
-  if (!p.has_api_key) return { tone: 'muted', text: 'Not configured', short: 'no key' };
+  if (needsKey(p)) return { tone: 'muted', text: 'Not configured', short: 'no key' };
   if (p.last_error && /^(401|403)$/.test(p.last_error.code)) return { tone: 'danger', text: `Key rejected (${p.last_error.code})`, short: 'key rejected' };
   if (p.rate_limited_until && p.rate_limited_until > now) {
     const mins = Math.max(1, Math.ceil((p.rate_limited_until - now) / 60_000));
@@ -158,7 +150,25 @@ export function needsKey(p: ProviderStatus | null | undefined): boolean {
   return !!p && !p.has_api_key && p.profile !== 'openai_compat';
 }
 
-/** The picker collapses such a provider to its header row (DESIGN.md §6.15): rejected or missing key. */
+/** The picker hides such a provider's models (DESIGN.md §6.15): rejected or missing key. */
 export function providerCollapsed(p: ProviderStatus | null | undefined): boolean {
   return keyRejected(p) || needsKey(p);
+}
+
+/** Whether the picker lists a provider under "Needs attention" (its models may still be usable). */
+export function needsAttention(p: ProviderStatus | null | undefined, now: number = Date.now()): boolean {
+  if (providerCollapsed(p)) return true;
+  const { tone } = providerHealth(p, now);
+  return tone === 'warn' || tone === 'danger';
+}
+
+/** Hostname of a provider base URL, plus "coding plan" for z.ai's coding endpoint. */
+export function providerHost(baseUrl: string | null | undefined): string | null {
+  if (!baseUrl) return null;
+  try {
+    const u = new URL(baseUrl);
+    return `${u.hostname}${/\/coding\//.test(u.pathname) ? ' · coding plan' : ''}`;
+  } catch {
+    return baseUrl;
+  }
 }

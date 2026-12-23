@@ -1,10 +1,9 @@
 import { usePendingPermissions, useSession, useSessionCounts } from '@/lib/api';
 import type { SessionId } from '@/lib/protocol/types';
-import { useUiValue } from '@/lib/uiState';
 import { StatusGlyph, Tooltip } from '../common';
 import { jumpToNextNeedsYou } from '../app/GlobalShortcuts';
 import { useBreakpoint } from '../app/layout';
-import { TRAY_COLLAPSED_KEY, useMainView } from '../app/route';
+import { useMainView } from '../app/route';
 
 /** Sessions other than `current` that wait for an approval. */
 export function useOtherNeedsYou(current: SessionId | null): number {
@@ -16,8 +15,8 @@ export function useOtherNeedsYou(current: SessionId | null): number {
 }
 
 /**
- * Amber "N needs you" pill: only when OTHER sessions wait and no approval tray shows them (tray
- * collapsed, Home, Settings), and always below 1100 px (DESIGN.md §6.5: the rail has no line 2,
+ * Amber "N needs you" pill: only when OTHER sessions wait and no approval bar shows them
+ * (Home, Settings), and always below 1100 px (DESIGN.md §6.5: the rail has no line 2,
  * so the header carries the count); click = Ctrl J.
  */
 /** Whether the pill shows (header compression includes it in its content key). */
@@ -25,9 +24,8 @@ export function useNeedsYouPillVisible(currentSessionId: SessionId | null): bool
   const n = useOtherNeedsYou(currentSessionId);
   const view = useMainView();
   const narrow = useBreakpoint() === 'narrow';
-  const [trayCollapsed] = useUiValue(TRAY_COLLAPSED_KEY, false);
-  // The tray shows other sessions' requests above the composer; at ≥ 1100 the pill would repeat it.
-  const trayShows = view === 'session' && !!currentSessionId && !trayCollapsed;
+  // The approval bar shows other sessions' requests above the composer; at ≥ 1100 the pill would repeat it.
+  const trayShows = view === 'session' && !!currentSessionId;
   return n > 0 && !(trayShows && !narrow);
 }
 

@@ -9,7 +9,7 @@ import { changedFiles } from '@/lib/tools';
 import { getUiValue, setUiValue } from '@/lib/uiState';
 import { Button, IconButton, StatusGlyph, cx } from '../common';
 import { turnStartedAt } from './GlobalShortcuts';
-import { currentActive, currentSplit, getMainView, openSession, TRAY_COLLAPSED_KEY } from './route';
+import { currentActive, currentSplit, getMainView, openSession, TRAY_OPEN_KEY } from './route';
 import { dismissToast, dismissToastsWhere, pushToast, useToasts, type Toast } from './toastStore';
 import { watchNotification } from '../watch/watchModel';
 
@@ -18,9 +18,9 @@ export function isOnScreen(sid: SessionId): boolean {
   return getMainView() === 'session' && (currentActive() === sid || currentSplit() === sid);
 }
 
-/** The approval tray shows other sessions' requests above the composer (a needs-you toast would repeat it). */
+/** The approval bar shows other sessions' requests above the composer (a needs-you toast would repeat it). */
 export function trayShowsRequests(): boolean {
-  return getMainView() === 'session' && !!currentActive() && !getUiValue(TRAY_COLLAPSED_KEY, false);
+  return getMainView() === 'session' && !!currentActive();
 }
 
 /** "2 files · +14 −3" for the turn that just ended (messages after the last user message), or null. */
@@ -80,7 +80,7 @@ function ToastSources() {
               label: 'Review',
               primary: true,
               onClick: () => {
-                setUiValue(TRAY_COLLAPSED_KEY, false);
+                setUiValue(TRAY_OPEN_KEY, true);
                 if (getMainView() !== 'session' || !currentActive()) openSession(sid);
               },
             },
@@ -177,7 +177,7 @@ function ToastSources() {
     }
   });
 
-  // Opening a session handles its toasts; a visible approval tray handles needs-you toasts.
+  // Opening a session handles its toasts; the approval bar handles needs-you toasts.
   useEffect(() => {
     const id = setInterval(() => {
       const tray = trayShowsRequests();
@@ -300,7 +300,7 @@ function ToastCard({ toast, paused }: { toast: Toast; paused: boolean }) {
                 variant={a.primary ? 'primary' : 'secondary'}
                 onClick={() => {
                   a.onClick();
-                  // Review brings the request on screen (the tray un-collapses or its session opens).
+                  // Review brings the request on screen (the approval bar opens or its session opens).
                   dismissToast(toast.id);
                 }}
               >

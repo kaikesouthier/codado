@@ -9,7 +9,7 @@ release.
 
 ## Before you start
 
-- **Bugs:** open an issue with the version (`codado version`, or Settings › About in the app), your
+- **Bugs:** open an issue with the version (`codado version`, or Settings › Daemon & about in the app), your
   OS, the provider and model, and the steps to see it.
 - **Changes:** for anything larger than a small fix, open an issue first so we can agree on the
   approach. [AGENTS.md](AGENTS.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explain how the
