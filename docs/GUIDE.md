@@ -17,7 +17,7 @@ keys, MCP servers, and where codado keeps things.
 
 1. Download `codado-<version>-win-x64.exe` from
    [Releases](https://github.com/kaikesouthier/codado/releases/latest), or build it yourself (below).
-   It installs per user (default `%LOCALAPPDATA%\Programs\codado`) and needs no admin rights. It is
+   It installs per user (default `%LOCALAPPDATA%\Programs\codado-desktop`) and needs no admin rights. It is
    not code-signed yet, so SmartScreen warns: choose "More info", then "Run anyway".
 2. Open **codado**. The app starts the daemon by itself (the `codado.exe` bundled in the install
    folder) and leaves it running when you close the window.
@@ -58,7 +58,7 @@ checks a download.
 ## The command line
 
 The installer ships the CLI without putting it on `PATH`: add
-`%LOCALAPPDATA%\Programs\codado\resources\bin`, or use the one you built.
+`%LOCALAPPDATA%\Programs\codado-desktop\resources\bin`, or use the one you built.
 
 ```powershell
 codado                              # terminal UI in the current folder (starts the daemon if needed)
