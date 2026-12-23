@@ -243,6 +243,9 @@ const EMPTY_LOCAL: readonly LocalQueued[] = Object.freeze([]);
 export class AppStore {
   readonly sessions = new Map<SessionId, SessionEntry>();
   models: ModelInfo[] = [];
+  /** Whether the daemon has answered a model list yet: before it does, the list is unknown, not
+   * empty (the picker says it is loading rather than "no models"). */
+  modelsLoaded = false;
   connection: { status: ConnectionStatus; info: ConnectionInfo } = { status: 'connecting', info: INITIAL_CONNECTION_INFO };
   config: ConfigView | null = null;
   providers: ProviderStatus[] | null = null;
@@ -737,6 +740,16 @@ export class AppStore {
 
   setModels(models: ModelInfo[]): void {
     this.models = models;
+    this.modelsLoaded = true;
+    this.notify(['models']);
+  }
+
+  /** A new daemon (or a reconnect): its model list is not known until it answers again, so it is
+   * cleared too: the picker then says it is loading until the new list arrives. */
+  resetModels(): void {
+    if (!this.modelsLoaded && this.models.length === 0) return;
+    this.models = [];
+    this.modelsLoaded = false;
     this.notify(['models']);
   }
 

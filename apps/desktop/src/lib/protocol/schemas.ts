@@ -282,7 +282,7 @@ export const LimitsSchema: z.ZodType<T.Limits> = z.object({
   max_output_tokens: nullableNum(),
   max_subagents: z.number().default(4),
   max_agent_depth: z.number().default(3),
-  agent_wakes: z.number().default(6),
+  agent_wakes: z.number().default(64),
 });
 
 export const ShellConfigSchema: z.ZodType<T.ShellConfig> = z.object({

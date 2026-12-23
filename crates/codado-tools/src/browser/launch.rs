@@ -148,17 +148,32 @@ pub(crate) fn flags(profile: &Path, headless: bool, offline: bool) -> Vec<String
         "--no-default-browser-check".to_owned(),
         // The daemon may end the browser without a goodbye: no "restore pages?" bubble then.
         "--hide-crash-restore-bubble".to_owned(),
+        // Attached over the DevTools protocol, Chromium reports itself as automation-controlled
+        // (`navigator.webdriver` is true), and a browser check treats it as a robot even when a
+        // person is clicking. codado's input reaches the page as the system's own, so the flag
+        // that says "driven by WebDriver" is turned off. Nothing else about the browser changes.
+        "--disable-blink-features=AutomationControlled".to_owned(),
+        // Without a GPU, Chromium refuses to create WebGL contexts from M139 on unless software
+        // rendering is allowed; sites that draw (or check for a canvas) see a browser that cannot.
+        // A visible browser on a GPU-less machine (a VM, a remote desktop) needs it too.
+        "--enable-unsafe-swiftshader".to_owned(),
     ];
     if headless {
-        f.push("--headless".to_owned());
+        // The new headless mode: the same engine as the visible browser, not the old headless
+        // shell (which reports itself as HeadlessChrome).
+        f.push("--headless=new".to_owned());
         f.push("--window-size=1280,900".to_owned());
     } else {
         // Each session opens its own window when it first browses.
         f.push("--no-startup-window".to_owned());
         // A window parked off screen for the app's pane, or covered by other windows, keeps
-        // drawing: Chromium otherwise stops a window it thinks nobody sees.
+        // drawing and keeps its timers running: Chromium otherwise stops a window it thinks
+        // nobody sees, and a page waiting on timers (a browser check, a spinner) stalls.
         f.push("--disable-backgrounding-occluded-windows".to_owned());
-        f.push("--disable-features=CalculateNativeWinOcclusion".to_owned());
+        f.push("--disable-renderer-backgrounding".to_owned());
+        f.push("--disable-background-timer-throttling".to_owned());
+        // One switch, never two: a later `--disable-features=` would replace an earlier one.
+        f.push("--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling".to_owned());
     }
     if offline {
         f.push("--host-resolver-rules=MAP public.test 127.0.0.1 , MAP * ~NOTFOUND , EXCLUDE localhost , EXCLUDE 127.0.0.1".to_owned());
@@ -574,12 +589,27 @@ mod tests {
     fn flags_and_names() {
         let f = flags(Path::new("/data/browser/profile"), true, false);
         assert!(f.contains(&"--remote-debugging-pipe".to_owned()));
-        assert!(f.contains(&"--headless".to_owned()));
-        assert!(!f.iter().any(|a| a.contains("enable-automation") || a.contains("AutomationControlled")), "no automation flags, no disguise");
+        assert!(f.contains(&"--headless=new".to_owned()) && !f.contains(&"--headless".to_owned()), "the new headless mode, not HeadlessChrome");
+        assert!(!f.iter().any(|a| a.contains("enable-automation")), "not launched as automation (no bubble, no banner)");
+        // ...but the browser must not report itself as WebDriver-driven (`navigator.webdriver`
+        // false otherwise), or a page's bot check treats it as a robot.
+        assert!(f.contains(&"--disable-blink-features=AutomationControlled".to_owned()));
+        assert!(f.iter().filter(|a| a.starts_with("--disable-blink-features=")).count() == 1, "one switch only");
+        // WebGL exists without a GPU (a page that draws, or checks that it can), headless or not.
+        assert!(f.contains(&"--enable-unsafe-swiftshader".to_owned()));
         let f = flags(Path::new("/p"), false, false);
         assert!(!f.iter().any(|a| a.starts_with("--host-resolver-rules")));
+        assert!(f.contains(&"--enable-unsafe-swiftshader".to_owned()), "a visible browser on a GPU-less machine too");
         assert!(flags(Path::new("/p"), true, true).iter().any(|a| a.starts_with("--host-resolver-rules=") && a.contains("MAP * ~NOTFOUND")));
-        assert!(f.contains(&"--no-startup-window".to_owned()) && !f.contains(&"--headless".to_owned()));
+        assert!(f.contains(&"--no-startup-window".to_owned()) && !f.iter().any(|a| a.starts_with("--headless")));
+        // A parked window keeps drawing and its timers keep running; one switch only (a second
+        // `--disable-features=` would replace this one).
+        let features: Vec<&String> = f.iter().filter(|a| a.starts_with("--disable-features=")).collect();
+        assert_eq!(features.len(), 1, "{features:?}");
+        assert!(features[0].contains("CalculateNativeWinOcclusion") && features[0].contains("IntensiveWakeUpThrottling"), "{}", features[0]);
+        for flag in ["--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--disable-background-timer-throttling"] {
+            assert!(f.contains(&flag.to_owned()), "{flag}");
+        }
         assert_eq!(name_for(Path::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe")), "Chrome");
         assert_eq!(name_for(Path::new(r"C:\x\Microsoft\Edge\Application\msedge.exe")), "Edge");
         assert_eq!(name_for(Path::new("/usr/bin/brave-browser")), "Brave");

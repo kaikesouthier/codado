@@ -188,6 +188,41 @@ export interface SessionSearchState {
 
 export const IDLE_SESSIONS: SessionSearchState = Object.freeze({ status: 'idle', query: '', hits: [], source: 'daemon', error: null }) as SessionSearchState;
 
+const pendingSessions = new Map<string, SessionSearchState>();
+const pendingFiles = new Map<string, FileSearchState>();
+
+/**
+ * The state for `query` only: on the render where the query has just changed the effect has not
+ * run yet and the store still holds the previous query's results. Those are not shown (nor opened
+ * by Enter): until the effect runs, the query is loading. Cached so `useSyncExternalStore` gets a
+ * stable snapshot.
+ */
+export function sessionSearchStateFor(s: SessionSearchState, query: string | null): SessionSearchState {
+  const q = (query ?? '').trim();
+  if (!q) return IDLE_SESSIONS;
+  if (s.query === q) return s;
+  let pending = pendingSessions.get(q);
+  if (!pending) {
+    pending = Object.freeze({ status: 'loading', query: q, hits: [], source: s.source, error: null }) as SessionSearchState;
+    pendingSessions.set(q, pending);
+    if (pendingSessions.size > 8) pendingSessions.delete(pendingSessions.keys().next().value!);
+  }
+  return pending;
+}
+
+/** As `sessionSearchStateFor`, for files (`query` is the raw query the search was given). */
+export function fileSearchStateFor(s: FileSearchState, query: string | null): FileSearchState {
+  if (query === null) return IDLE_FILES;
+  if (s.query === query) return s;
+  let pending = pendingFiles.get(query);
+  if (!pending) {
+    pending = Object.freeze({ status: 'loading', query, files: [], truncated: true, provisional: false, error: null }) as FileSearchState;
+    pendingFiles.set(query, pending);
+    if (pendingFiles.size > 8) pendingFiles.delete(pendingFiles.keys().next().value!);
+  }
+  return pending;
+}
+
 export interface LocalCorpus {
   sessions(): Iterable<Session>;
   messages(sid: SessionId): readonly Message[];
@@ -296,7 +331,9 @@ export class SessionSearch {
     if (!q) return this.set(IDLE_SESSIONS);
     const limit = this.opts.limit ?? 30;
     if (this.opts.isSupported?.() === false) return this.set({ status: 'ready', query: q, hits: searchLocal(this.corpus, q, limit), source: 'local', error: null });
-    this.set({ ...this.state, status: 'loading', query: q });
+    // Hits of another query are not this query's: showing them while it loads (and letting Enter
+    // act on one) opens a session that does not match what was typed.
+    this.set({ ...this.state, status: 'loading', query: q, hits: this.state.query === q ? this.state.hits : [], error: null });
     this.timer = setTimeout(async () => {
       try {
         const hits = await this.fetcher(q, limit);

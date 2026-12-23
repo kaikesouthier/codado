@@ -255,8 +255,31 @@ pub(crate) fn walk_builder(root: &Path, hidden: bool, ignored: bool, filter: Wal
     wb
 }
 
-pub(crate) fn walk_threads() -> usize {
-    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 12)
+/// Tree walks running in this process right now (see [`walk_share`]).
+static ACTIVE_WALKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// One running tree walk's share of the machine; dropped when the walk is over.
+pub(crate) struct WalkShare {
+    pub threads: usize,
+}
+
+impl Drop for WalkShare {
+    fn drop(&mut self) {
+        ACTIVE_WALKS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The threads a tree walk that starts now may use: the cores (at most 12) divided among the walks
+/// already running. Many sessions search at once when agents work side by side; each walk taking
+/// every core for itself only makes them fight over the disk and the processor.
+pub(crate) fn walk_share() -> WalkShare {
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 12);
+    let running = ACTIVE_WALKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    WalkShare { threads: threads_for(cores, running) }
+}
+
+fn threads_for(cores: usize, running: usize) -> usize {
+    (cores / running.max(1)).max(1)
 }
 
 fn grep_blocking(
@@ -329,7 +352,8 @@ fn grep_blocking(
             Err(e) => return ToolOutput::error(format!("Error: invalid type: {e}")),
         }
     }
-    wb.threads(walk_threads());
+    let share = walk_share();
+    wb.threads(share.threads);
 
     // Pass 1: which files match, and how many matching lines each has.
     let hits: Mutex<Vec<FileHit>> = Mutex::new(Vec::new());
@@ -610,6 +634,18 @@ impl Sink for ContentSink<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_walks_share_the_cores() {
+        assert_eq!(threads_for(12, 1), 12);
+        assert_eq!(threads_for(12, 4), 3);
+        assert_eq!(threads_for(12, 30), 1, "never zero");
+        assert_eq!(threads_for(1, 1), 1);
+        // A walk holds its share while it lives: one that starts beside it gets no more threads.
+        let first = walk_share();
+        let second = walk_share();
+        assert!(second.threads <= first.threads && second.threads >= 1);
+    }
 
     #[test]
     fn glob_splitting_respects_braces() {

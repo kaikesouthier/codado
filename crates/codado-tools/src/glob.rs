@@ -3,7 +3,7 @@
 use crate::access::{WalkFilter, network_path_error};
 use crate::args::{normalize_args, parse_args};
 use crate::fsutil::{display_relative, not_found_message};
-use crate::grep::{walk_builder, walk_threads};
+use crate::grep::{walk_builder, walk_share};
 use crate::{PermissionInfo, Tool, ToolCtx, ToolKind};
 use async_trait::async_trait;
 use codado_core::ToolOutput;
@@ -203,7 +203,8 @@ fn search(
     let heap: Mutex<BinaryHeap<Reverse<(SystemTime, String)>>> = Mutex::new(BinaryHeap::new());
     let total = AtomicUsize::new(0);
     let mut wb = walk_builder(base, true, include_ignored, filter.clone());
-    wb.threads(walk_threads());
+    let share = walk_share();
+    wb.threads(share.threads);
     wb.build_parallel().run(|| {
         let heap = &heap;
         let total = &total;

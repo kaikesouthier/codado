@@ -9,8 +9,8 @@ import { SetRow, SettingsCard, Unsupported, saveSetting } from './SettingsCard';
  * Settings › Safety: the hard limits (docs/security/HARD_LIMITS_PLAN.md). They hold in every
  * permission mode, Auto included, and for agents. Only the user changes them, here or in
  * config.toml: the agent cannot. Card Limits: what each category does. Card In Auto: wait for the
- * user instead of refusing, and stricter limits after untrusted content. Card Exceptions: narrow
- * ones (one category, and one command or one host).
+ * user instead of running with a note, and stricter limits after untrusted content. Card
+ * Exceptions: narrow ones (one category, and one command or one host).
  */
 
 /** The categories a setting changes, in the order the page shows them. `codado` has none. */
@@ -110,7 +110,7 @@ export function SafetySection() {
   const save = (what: string, patch: Partial<SafetyConfig>) => void saveSetting(what, () => updateConfig({ safety: patch }));
   return (
     <>
-      <SettingsCard id="safety-limits" title="Limits" description="Checked before every tool call, in every permission mode, Auto included, and for agents.">
+      <SettingsCard id="safety-limits" title="Limits" description="Checked before every tool call, in every permission mode, Auto included, and for agents. In Auto a flagged call runs with a note (only Refuse stops it there, and codado's own guards).">
         {SAFETY_CATEGORIES.map((c) => (
           <SetRow key={c.id} row={safetyRow(c.id)} label={c.label} help={c.help}>
             <Segmented
@@ -127,22 +127,22 @@ export function SafetySection() {
           <Tag tone="outline">Always</Tag>
         </SetRow>
         <p className="m-0 border-t border-border-subtle px-4 py-3 text-xs text-fg-3">
-          Best effort: the commands are read with real shell parsers, and anything hidden or too unusual to read is asked about or refused. Off means the ordinary permission
-          mode decides; Note runs the call and tells you; Ask asks you, allow once only (in Auto it refuses, unless Wait for me in Auto is on); Refuse never runs it.
+          Best effort: the commands are read with real shell parsers, and anything hidden or too unusual to read is asked about or refused (in Auto, noted). Off means the ordinary permission
+          mode decides; Note runs the call and tells you; Ask asks you, allow once only (in Auto the call runs with a note instead, unless Wait for me in Auto is on); Refuse never runs it.
         </p>
       </SettingsCard>
       <SettingsCard id="safety-auto" title="In Auto" description="Sessions in Auto usually run without you.">
         <SetRow
           row="safety-auto-waits"
           label="Wait for me in Auto"
-          help="Off: in Auto, a call a limit would ask about is refused and the session goes on without it. On: the session stops and waits for your answer."
+          help="Off: in Auto, a call a limit would ask about runs with a note and the session goes on. On: the session stops and waits for your answer."
         >
           <Switch label="Wait for me in Auto" checked={safety.auto_waits} disabled={!canWrite} onChange={(v) => save('Wait for me in Auto', { auto_waits: v })} />
         </SetRow>
         <SetRow
           row="safety-tighten"
           label="Stricter after outside content"
-          help="Once a turn has read a web page, search results, a download, git history, a background job's output, an agent's report, another tool's output or a file outside the workspace, Off and Note act as Ask for the rest of it. Agents it starts begin the same way."
+          help="Once a turn has read a web page, search results, a download, git history, a background job's output, an agent's report, another tool's output or a file outside the workspace, Off and Note act as Ask for the rest of it: in the ask modes they ask, and in Auto they are only noted (or ask with Wait for me in Auto on). Agents it starts begin the same way."
         >
           <Switch
             label="Stricter after outside content"

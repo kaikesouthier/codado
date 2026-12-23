@@ -2710,9 +2710,9 @@ pub enum Event {
     BrowserViewState {
         state: BrowserViewState,
     },
-    /// A call met codado's safety limits: it was refused, asked about (in any mode, `auto`
-    /// included), or ran with a note. Sent to every client, so the app can tell the user even
-    /// when the session is not open (an unattended `auto` session that a limit stopped).
+    /// A call met codado's safety limits: it was refused, asked about (in the ask modes, or in
+    /// `auto` with `auto_waits`), or ran with a note. Sent to every client, so the app can tell
+    /// the user even when the session is not open (an unattended `auto` session gets the note).
     SafetyHit {
         session_id: SessionId,
         call_id: String,

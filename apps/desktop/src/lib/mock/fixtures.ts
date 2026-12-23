@@ -276,7 +276,7 @@ export function mockConfig(models: ModelInfo[]): ConfigView {
       max_output_tokens: null,
       max_subagents: 4,
       max_agent_depth: 3,
-      agent_wakes: 6,
+      agent_wakes: 64,
     },
     ui: { collapse_reasoning: true, fps: 60, mouse: true, inline_images: true, theme: 'dark', font_size: 14, notifications: true },
     permissions: { network: 'ask', ask_outside_reads: false },

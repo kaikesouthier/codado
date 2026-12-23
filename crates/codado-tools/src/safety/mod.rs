@@ -143,7 +143,8 @@ pub struct Assessment {
     pub untrusted: bool,
 }
 
-/// Commands longer than this are not read: they are a `hidden` hit (asked, or refused in `auto`).
+/// Commands longer than this are not read: they are a `hidden` hit (asked; in `auto` noted unless
+/// `auto_waits`).
 pub const MAX_COMMAND_BYTES: usize = 128 * 1024;
 
 /// Judges a shell command.
@@ -315,13 +316,19 @@ fn hit_verdict(hit: &SafetyHit, cfg: &SafetyConfig, at: Situation) -> (Verdict, 
     if cfg.allow.iter().any(|a| a.covers(hit)) {
         return (Verdict::Allow, false);
     }
+    // Whether an ask can be put to a person at all. `auto` is the unattended mode: unless the
+    // user asked to be waited for (`auto_waits`), a hit that would ask runs and is noted instead,
+    // the way `note` is, so an `auto` session is never stopped by the limits. `refuse` still
+    // refuses in every mode.
+    let can_ask = at.mode != PermissionMode::Auto || cfg.auto_waits;
     let mut action = cfg.action(hit.category);
     let mut raised = false;
     if at.tightened && cfg.tighten_after_untrusted && action < SafetyAction::Ask {
         action = SafetyAction::Ask;
         raised = true;
     }
-    if at.remote {
+    if at.remote && can_ask {
+        // One step stricter where someone can answer (a remote machine is not this one).
         action = match action {
             SafetyAction::Ask => SafetyAction::Refuse,
             SafetyAction::Note => SafetyAction::Ask,
@@ -331,7 +338,7 @@ fn hit_verdict(hit: &SafetyHit, cfg: &SafetyConfig, at: Situation) -> (Verdict, 
     let verdict = match action {
         SafetyAction::Off => Verdict::Allow,
         SafetyAction::Note => Verdict::Note,
-        SafetyAction::Ask if at.mode == PermissionMode::Auto && !cfg.auto_waits => Verdict::Refuse,
+        SafetyAction::Ask if !can_ask => Verdict::Note,
         SafetyAction::Ask => Verdict::AskOnce,
         SafetyAction::Refuse => Verdict::Refuse,
     };
@@ -410,30 +417,44 @@ mod tests {
         use PermissionMode::*;
         use SafetyCategory::*;
         assert_eq!(decide(&[], &cfg, at(Auto)).verdict, Verdict::Allow);
-        assert_eq!(decide(&[h(DownloadRun)], &cfg, at(Auto)).verdict, Verdict::Refuse);
+        // Auto is the unattended mode: a hit that would ask runs and is noted, never stopped.
+        let d = decide(&[h(DownloadRun)], &cfg, at(Auto));
+        assert_eq!((d.verdict, d.report.unwrap().outcome), (Verdict::Note, SafetyOutcome::Noted));
         assert_eq!(decide(&[h(DownloadRun)], &cfg, at(AskWrites)).verdict, Verdict::AskOnce);
         assert_eq!(decide(&[h(DownloadRun)], &cfg, at(AcceptEdits)).verdict, Verdict::AskOnce);
         assert_eq!(decide(&[h(Credentials)], &cfg, at(ReadOnly)).verdict, Verdict::AskOnce);
         assert_eq!(decide(&[h(NewDependency)], &cfg, at(Auto)).verdict, Verdict::Note);
+        // `auto_waits`: Auto asks and waits instead.
         let waits = SafetyConfig { auto_waits: true, ..cfg.clone() };
         assert_eq!(decide(&[h(Install)], &waits, at(Auto)).verdict, Verdict::AskOnce);
+        // Refuse stops every mode, Auto included.
         let refuse = SafetyConfig { install: SafetyAction::Refuse, ..cfg.clone() };
+        assert_eq!(decide(&[h(Install)], &refuse, at(Auto)).verdict, Verdict::Refuse);
         assert_eq!(decide(&[h(Install)], &refuse, at(AskWrites)).verdict, Verdict::Refuse);
         let off = SafetyConfig { install: SafetyAction::Off, ..cfg.clone() };
         assert_eq!(decide(&[h(Install)], &off, at(Auto)).verdict, Verdict::Allow);
-        // Tightened after untrusted content: note and off ask (refused in auto).
+        // Tightened after untrusted content: note and off act as ask. In the ask modes that asks;
+        // in Auto it is still only a note (or an ask with `auto_waits`).
         let t = Situation { mode: Auto, tightened: true, remote: false };
         let d = decide(&[h(NewDependency)], &cfg, t);
-        assert_eq!(d.verdict, Verdict::Refuse);
-        assert!(d.report.unwrap().tightened);
-        assert_eq!(decide(&[h(Install)], &off, t).verdict, Verdict::Refuse);
+        assert_eq!((d.verdict, d.report.unwrap().tightened), (Verdict::Note, true));
+        assert_eq!(decide(&[h(Install)], &off, t).verdict, Verdict::Note, "off acts as ask: a note in auto");
+        let d = decide(&[h(NewDependency)], &waits, t);
+        assert_eq!((d.verdict, d.report.unwrap().tightened), (Verdict::AskOnce, true));
+        let ta = Situation { mode: AskWrites, tightened: true, remote: false };
+        let d = decide(&[h(NewDependency)], &cfg, ta);
+        assert_eq!((d.verdict, d.report.unwrap().tightened), (Verdict::AskOnce, true));
+        assert_eq!(decide(&[h(Install)], &off, ta).verdict, Verdict::AskOnce);
         let no_tighten = SafetyConfig { tighten_after_untrusted: false, ..cfg.clone() };
-        assert_eq!(decide(&[h(NewDependency)], &no_tighten, t).verdict, Verdict::Note);
-        // Remote: one step stricter.
+        assert_eq!(decide(&[h(NewDependency)], &no_tighten, ta).verdict, Verdict::Note);
+        // Remote: one step stricter where an ask is possible (the ask modes); in Auto a note.
         let r = Situation { mode: AskWrites, tightened: false, remote: true };
         assert_eq!(decide(&[h(Install)], &cfg, r).verdict, Verdict::Refuse);
         assert_eq!(decide(&[h(NewDependency)], &cfg, r).verdict, Verdict::AskOnce);
-        // Fixed hits ignore the settings.
+        let r_auto = Situation { mode: Auto, tightened: false, remote: true };
+        assert_eq!(decide(&[h(Install)], &cfg, r_auto).verdict, Verdict::Note);
+        assert_eq!(decide(&[h(Install)], &refuse, r_auto).verdict, Verdict::Refuse);
+        // Fixed hits ignore the settings: codado's own guards still refuse in Auto.
         let fixed = h(Codado).fixed(SafetyFixed::AskAlways);
         assert_eq!(decide(std::slice::from_ref(&fixed), &waits, at(Auto)).verdict, Verdict::AskOnce);
         assert_eq!(decide(std::slice::from_ref(&fixed), &cfg, at(Auto)).verdict, Verdict::Refuse, "refused in auto unless it waits");
@@ -444,9 +465,13 @@ mod tests {
         // Exceptions waive one command; the strictest remaining hit wins.
         let ex = SafetyConfig { allow: vec![SafetyAllow { category: Install, command: Some("x y".into()), host: None, exact_command: None }], ..cfg.clone() };
         assert_eq!(decide(&[h(Install)], &ex, at(Auto)).verdict, Verdict::Allow);
-        let d = decide(&[h(Install), h(NewDependency), h(Persistence)], &ex, at(Auto));
-        assert_eq!(d.verdict, Verdict::Refuse);
+        let d = decide(&[h(Install), h(NewDependency), h(Persistence)], &ex, at(AskWrites));
+        assert_eq!(d.verdict, Verdict::AskOnce);
         assert_eq!(d.report.unwrap().hits.len(), 1);
+        // In Auto the remaining hits are all notes.
+        let d = decide(&[h(Install), h(NewDependency), h(Persistence)], &ex, at(Auto));
+        assert_eq!(d.verdict, Verdict::Note);
+        assert_eq!(d.report.unwrap().hits.len(), 2);
     }
 
     #[test]

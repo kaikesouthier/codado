@@ -164,12 +164,26 @@ function PaletteDialog({ onClose }: { onClose(): void }) {
 
   const items = useMemo(() => [...sessionItems, ...actionItems, ...fileItems], [sessionItems, actionItems, fileItems]);
   useEffect(() => setActive(0), [raw, segScope]);
+  // Keep the highlight on the same row when async results land before it (they are inserted into
+  // session hits), instead of moving it onto whatever now has that index.
+  const lastIds = useRef<string[]>([]);
+  useEffect(() => {
+    const ids = items.map((i) => i.id);
+    const prev = lastIds.current;
+    lastIds.current = ids;
+    if (ids.length === prev.length && ids.every((id, i) => id === prev[i])) return;
+    const keep = prev[active];
+    const at = keep ? ids.indexOf(keep) : -1;
+    const next = at >= 0 ? at : items.length ? Math.min(active, items.length - 1) : 0;
+    if (next !== active) setActive(next);
+  }, [items, active]);
+  const safeActive = items.length ? Math.min(active, items.length - 1) : 0;
   useEffect(() => {
     if (active >= items.length && items.length) setActive(items.length - 1);
   }, [active, items.length]);
   useEffect(() => {
-    listRef.current?.querySelector(`[data-index="${active}"]`)?.scrollIntoView({ block: 'nearest' });
-  }, [active]);
+    listRef.current?.querySelector(`[data-index="${safeActive}"]`)?.scrollIntoView({ block: 'nearest' });
+  }, [safeActive]);
 
   const choose = (it: Item, split: boolean) => {
     onClose();
@@ -196,10 +210,10 @@ function PaletteDialog({ onClose }: { onClose(): void }) {
     if (e.nativeEvent.isComposing) return;
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
-      if (items.length) setActive((a) => (a + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length);
+      if (items.length) setActive((safeActive + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length);
     } else if (e.key === 'Enter') {
       e.preventDefault();
-      const it = items[active];
+      const it = items[safeActive];
       if (it) choose(it, e.ctrlKey || e.metaKey);
     } else if (e.key === 'Tab') {
       e.preventDefault();
@@ -225,7 +239,7 @@ function PaletteDialog({ onClose }: { onClose(): void }) {
         </div>
         {list.map((it) => {
           const i = index++;
-          return <PaletteRow key={it.id} item={it} q={q} index={i} id={`${listId}-${i}`} selected={i === active} onHover={() => setActive(i)} onChoose={(split) => choose(it, split)} />;
+          return <PaletteRow key={it.id} item={it} q={q} index={i} id={`${listId}-${i}`} selected={i === safeActive} onHover={() => setActive(i)} onChoose={(split) => choose(it, split)} />;
         })}
       </div>
     ) : null;
@@ -254,7 +268,7 @@ function PaletteDialog({ onClose }: { onClose(): void }) {
           role="combobox"
           aria-expanded
           aria-controls={listId}
-          aria-activedescendant={items.length ? `${listId}-${active}` : undefined}
+          aria-activedescendant={items.length ? `${listId}-${safeActive}` : undefined}
           aria-label="Search sessions, actions and files"
           value={raw}
           onChange={(e) => setRaw(e.target.value)}

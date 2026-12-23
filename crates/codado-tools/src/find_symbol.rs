@@ -11,7 +11,7 @@ use crate::access::{WalkFilter, network_path_error};
 use crate::args::{normalize_args, parse_args};
 use crate::file_outline::{is_return_type, is_type_body, joined_lines, paren_balance, strip_line_comment, type_head};
 use crate::fsutil::{decode_text, display_relative, not_found_message};
-use crate::grep::{walk_builder, walk_threads};
+use crate::grep::{walk_builder, walk_share};
 use crate::text::{cut_line, truncate_middle};
 use crate::{PermissionInfo, Tool, ToolCtx, ToolKind};
 use async_trait::async_trait;
@@ -236,7 +236,8 @@ impl Job {
         let stopped = AtomicBool::new(false);
         let too_large = AtomicUsize::new(0);
         let mut wb = walk_builder(&self.root, false, false, self.walk.clone());
-        wb.threads(walk_threads());
+        let share = walk_share();
+        wb.threads(share.threads);
         wb.build_parallel().run(|| {
             let (hits, stopped, too_large) = (&hits, &stopped, &too_large);
             let job = &self;

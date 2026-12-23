@@ -188,14 +188,25 @@ fn page_of(st: &HubState, session: &str) -> Option<String> {
 
 /// A request the URL rules hold: let through, or failed (a refused document is recorded on its
 /// page). Pages are judged by the rules as they are; parts of a page (images, scripts, requests)
-/// only when they are `http` or `https`.
+/// only when they are `http` or `https`. A document that is not `http` or `https` at all (a
+/// `blob:` or `data:` frame, `about:blank`: the page's own content, no address to judge) is let
+/// through: failing it would blank a part of the page codado has no rule about.
 fn on_request_paused(hub: &Hub, ev: &Event) {
     let p = &ev.params;
     let id = s(p, "requestId");
     let url = p.get("request").map(|r| s(r, "url")).unwrap_or_default();
     let document = s(p, "resourceType") == "Document";
     let policy = hub.policy.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let verdict = if document { site::checked(&url, &policy).map(|_| ()) } else { site::subresource_checked(&url, &policy) };
+    // A document with no scheme to judge (a `blob:` or `data:` frame, `about:blank`: the page's own
+    // content) is let through: failing it would blank a part of the page codado has no rule about.
+    let judged = !document || url::Url::parse(url.trim()).is_ok_and(|u| matches!(u.scheme(), "http" | "https"));
+    let verdict = if !judged {
+        Ok(())
+    } else if document {
+        site::checked(&url, &policy).map(|_| ())
+    } else {
+        site::subresource_checked(&url, &policy)
+    };
     let sess = ev.session.as_deref();
     match verdict {
         Ok(()) => hub.reply("Fetch.continueRequest", json!({"requestId": id}), sess),
@@ -289,7 +300,11 @@ pub(crate) fn on_event(hub: &Hub, ev: Event) {
                     st.pages.values().any(|ps| (ps.target_id == target || (!opener.is_empty() && ps.target_id == opener)) && ps.let_go)
                 };
                 if !let_go {
+                    // The same guards the adopted session gets: a page before `adopt` runs its
+                    // requests through Fetch and holds its own cross-site frames too.
+                    hub.reply("Network.enable", json!({}), Some(&child));
                     hub.reply("Fetch.enable", fetch_patterns(), Some(&child));
+                    hub.reply("Target.setAutoAttach", json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}), Some(&child));
                 }
             }
             if kind == "iframe" && !sess.is_empty() {
@@ -1055,6 +1070,12 @@ pub(crate) async fn adopt(b: &Browser, state: &mut SessionState, target_id: &str
     let attached = b.call("Target.attachToTarget", json!({"targetId": target_id, "flatten": true}), None).await?;
     let session = s(&attached, "sessionId");
     b.hub.lock().pages.insert(session.clone(), PageState::new(target_id));
+    // The session that held the page's first requests (see `start`) is no longer needed, and is
+    // detached before this one enables Fetch, so two sessions never hold the same requests.
+    let guards = b.hub.lock().guards.remove(target_id).unwrap_or_default();
+    for g in guards {
+        let _ = b.call("Target.detachFromTarget", json!({"sessionId": g}), None).await;
+    }
     let setup = async {
         b.call("Page.enable", json!({}), Some(&session)).await?;
         b.call("Page.setLifecycleEventsEnabled", json!({"enabled": true}), Some(&session)).await?;
@@ -1063,12 +1084,6 @@ pub(crate) async fn adopt(b: &Browser, state: &mut SessionState, target_id: &str
         b.call("Target.setAutoAttach", json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}), Some(&session)).await
     };
     setup.await?;
-    // The session that held the page's first requests (see `start`) is no longer needed: this
-    // one holds them now.
-    let guards = b.hub.lock().guards.remove(target_id).unwrap_or_default();
-    for g in guards {
-        let _ = b.call("Target.detachFromTarget", json!({"sessionId": g}), None).await;
-    }
     // Where the page is (a popup navigated before codado attached to it).
     if let Ok(tree) = b.call("Page.getFrameTree", json!({}), Some(&session)).await {
         let url = tree.get("frameTree").and_then(|t| t.get("frame")).map(|f| s(f, "url")).unwrap_or_default();
@@ -1211,28 +1226,30 @@ impl Page<'_> {
         }
     }
 
-    /// Waits for the page to settle after an input: a navigation it started finishes loading,
-    /// and the network goes quiet. Never longer than [`SETTLE_CAP`] (a load it started: up to
-    /// [`LOAD_CAP`]).
-    pub(crate) async fn settle(&self, navs_before: u64) {
+    /// Waits for the page to settle after an input: a load it started finishes, and the network
+    /// goes quiet. A page that is still loading gets [`LOAD_CAP`]; one that has loaded gets
+    /// [`SETTLE_CAP`].
+    pub(crate) async fn settle(&self) {
         if !self.sleep(Duration::from_millis(120)).await {
             return;
         }
         let start = Instant::now();
         loop {
-            let Some((loading, quiet, navs, dialog)) = self.state(|p| {
+            let Some((loading, quiet, dialog)) = self.state(|p| {
                 let busy = p.inflight.values().filter(|t| t.elapsed() < LONG_REQUEST).count();
                 // A navigation the input asked for counts as loading until it starts (a busy
                 // machine can take a while to start it), for at most two seconds.
                 let requested = p.nav_requested.is_some_and(|t| t.elapsed() < NAV_START_WAIT);
-                (p.loading || requested, busy == 0 && p.last_net.elapsed() >= QUIET, p.navs, p.dialog.is_some())
+                (p.loading || requested, busy == 0 && p.last_net.elapsed() >= QUIET, p.dialog.is_some())
             }) else {
                 return;
             };
             if dialog || self.cancel.is_cancelled() || self.gone() {
                 return;
             }
-            let cap = if loading || navs != navs_before { LOAD_CAP } else { SETTLE_CAP };
+            // Only a page that is still loading gets the long cap: once it has loaded, a page that
+            // goes on talking (a check polling, a page's own updates) is not held for 30 s.
+            let cap = if loading { LOAD_CAP } else { SETTLE_CAP };
             if (!loading && quiet) || start.elapsed() >= cap {
                 return;
             }
@@ -1500,7 +1517,9 @@ impl Page<'_> {
 
     /// A real mouse click at viewport point (x, y).
     pub(crate) async fn click_at(&self, x: f64, y: f64, button: &str, count: u32, modifiers: i64) -> Result<(), String> {
-        self.input("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": x, "y": y, "modifiers": modifiers})).await?;
+        // On screen, the move is made in a few steps first, as a hand would: a widget that scores
+        // the pointer's path (a "verify you are human" box) sees an approach, not a teleport.
+        self.move_to(x, y).await?;
         for n in 1..=count.max(1) {
             self.input("Input.dispatchMouseEvent", json!({"type": "mousePressed", "x": x, "y": y, "button": button, "clickCount": n, "modifiers": modifiers})).await?;
             self.input("Input.dispatchMouseEvent", json!({"type": "mouseReleased", "x": x, "y": y, "button": button, "clickCount": n, "modifiers": modifiers})).await?;
@@ -1511,6 +1530,8 @@ impl Page<'_> {
         Ok(())
     }
 
+    /// Moves the pointer to viewport point (x, y) — the page's own input (DevTools); it never moves
+    /// the user's cursor.
     pub(crate) async fn move_to(&self, x: f64, y: f64) -> Result<(), String> {
         self.input("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": x, "y": y})).await
     }
@@ -1540,12 +1561,16 @@ impl Page<'_> {
             None => (px, py, vw, vh),
         };
         let fit = (1280.0 / w).min(1.0);
-        let r = self
-            .call(
-                "Page.captureScreenshot",
-                json!({"format": "png", "clip": {"x": x, "y": y, "width": w, "height": h, "scale": fit / dpr}, "captureBeyondViewport": full_page || element.is_some(), "fromSurface": true}),
-            )
-            .await?;
+        let params = |surface: bool| {
+            json!({"format": "png", "clip": {"x": x, "y": y, "width": w, "height": h, "scale": fit / dpr}, "captureBeyondViewport": full_page || element.is_some(), "fromSurface": surface})
+        };
+        // The window's surface first (what is drawn). A window that is not drawing (minimized,
+        // headless on a machine without a GPU, a renderer that just restarted) refuses it: the
+        // page's own view is captured instead, rather than the call failing.
+        let r = match self.call("Page.captureScreenshot", params(true)).await {
+            Ok(r) => r,
+            Err(e) => self.call("Page.captureScreenshot", params(false)).await.map_err(|_| e)?,
+        };
         let data = r.get("data").and_then(Value::as_str).unwrap_or("");
         use base64::Engine as _;
         let png = base64::engine::general_purpose::STANDARD.decode(data).map_err(|e| format!("Error: the screenshot was not readable: {e}"))?;
@@ -1681,19 +1706,6 @@ impl Page<'_> {
         Ok(d.get("root").cloned().unwrap_or(Value::Null))
     }
 
-    /// An element's border box by backend id in the page's own session (viewport coordinates).
-    pub(crate) async fn box_of(&self, backend: i64) -> Option<(f64, f64, f64, f64)> {
-        let bm = self.call("DOM.getBoxModel", json!({"backendNodeId": backend})).await.ok()?;
-        let b: Vec<f64> = bm.get("model")?.get("border")?.as_array()?.iter().filter_map(Value::as_f64).collect();
-        if b.len() != 8 {
-            return None;
-        }
-        let x0 = b[0].min(b[6]);
-        let y0 = b[1].min(b[3]);
-        let x1 = b[2].max(b[4]);
-        let y1 = b[5].max(b[7]);
-        Some((x0, y0, x1 - x0, y1 - y0))
-    }
 }
 
 fn gone_message(e: &str) -> String {

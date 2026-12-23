@@ -35,6 +35,11 @@ pub(crate) struct Detected {
     /// `backendNodeId`s of Turnstile response inputs (filled through the protocol: they may sit
     /// in a closed shadow root).
     pub turnstile_inputs: Vec<i64>,
+    /// The widget's own checkbox (a `checkbox` input or a `role="checkbox"` element that names
+    /// itself as the check), when the page's DOM exposes it. A widget that exposes one can be
+    /// clicked rather than solved; `None` when it draws its box where the page's DOM cannot see it
+    /// (a cross-origin frame), which is why the click itself goes through the accessibility tree.
+    pub checkbox: Option<i64>,
 }
 
 impl Detected {
@@ -71,7 +76,25 @@ fn attr<'a>(n: &'a Value, name: &str) -> Option<&'a str> {
     n.get("attributes")?.as_array()?.chunks(2).find(|p| p.first().and_then(Value::as_str) == Some(name))?.get(1)?.as_str()
 }
 
-/// A Turnstile site key in a string (`0x4AAAA…`, or the documented test keys `1x000…AA`).
+/// Whether a checkbox says it is the browser check's own ("Verify you are human", "I'm not a
+/// robot", a Turnstile or reCAPTCHA box): a page's own box ("Remember me") says nothing of the
+/// kind, and is never clicked in its place.
+fn names_the_check(n: &Value) -> bool {
+    let words = ["verify", "human", "robot", "captcha", "turnstile", "recaptcha", "challenge"];
+    ["aria-label", "title", "name", "id", "class"].iter().any(|k| {
+        attr(n, k).is_some_and(|v| {
+            let v = v.to_ascii_lowercase();
+            words.iter().any(|w| v.contains(w))
+        })
+    })
+}
+
+/// The titles Cloudflare's interstitial ("Just a moment…", "Attention Required!") shows.
+fn is_moment(title: &str) -> bool {
+    let t = title.trim().to_lowercase();
+    t.starts_with("just a moment") || t.starts_with("attention required")
+}
+
 fn turnstile_key(s: &str) -> Option<String> {
     s.split(['/', '?', '&', '=', '#']).find(|seg| seg.len() >= 18 && seg.as_bytes()[1] == b'x' && (b'0'..=b'3').contains(&seg.as_bytes()[0]) && seg[2..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')).map(str::to_owned)
 }
@@ -135,6 +158,16 @@ pub(crate) fn detect(doc: &Value) -> Detected {
                     hcap_challenge.get_or_insert(f);
                 }
             }
+            "INPUT" if attr(n, "type").is_some_and(|t| t.eq_ignore_ascii_case("checkbox")) => {
+                if names_the_check(n) {
+                    d.checkbox.get_or_insert(backend);
+                }
+            }
+            "DIV" | "SPAN" | "BUTTON" if attr(n, "role") == Some("checkbox") => {
+                if names_the_check(n) {
+                    d.checkbox.get_or_insert(backend);
+                }
+            }
             "SCRIPT" => {
                 if let Some(src) = attr(n, "src") {
                     if src.contains("/cdn-cgi/challenge-platform/") && !src.contains("/turnstile/") {
@@ -192,7 +225,7 @@ pub(crate) fn detect(doc: &Value) -> Detected {
             stack.push(doc);
         }
     }
-    let is_moment = title.to_lowercase().starts_with("just a moment") || title.to_lowercase().starts_with("attention required");
+    let is_moment = is_moment(&title);
     let attr_for = |needle: &str| sitekey_attr.iter().find(|w| w.class.contains(needle)).cloned();
     if (interstitial && (turnstile.is_some() || is_moment)) || (is_moment && turnstile.is_some()) {
         d.kind = Some(Kind::CloudflareChallenge);
@@ -233,6 +266,8 @@ pub(crate) fn detect(doc: &Value) -> Detected {
     if d.widget.as_ref().is_some_and(|w| w.backend == 0) {
         d.widget = None;
     }
+    // The box is only used with a widget on the page; a backend id of 0 names nothing.
+    d.checkbox = d.checkbox.filter(|b| *b != 0 && d.kind.is_some());
     d
 }
 
@@ -352,11 +387,6 @@ pub(crate) fn handoff_bar_js(message: &str, taken: bool) -> String {
 /// Isolated-world removal of the bar (codado's own; a page element with its id stays).
 pub(crate) const HANDOFF_CLEANUP_JS: &str = "(() => { const h = window.__codadoHandoffHost; if (h) h.remove(); window.__codadoHandoffHost = null; return true; })()";
 
-/// Where to click a widget's checkbox, relative to its iframe's box: near the left edge, at half
-/// height (Turnstile 300×65, reCAPTCHA 304×78 and hCaptcha 303×78 all put it there).
-pub(crate) fn checkbox_point(x: f64, y: f64, w: f64, h: f64) -> (f64, f64) {
-    (x + (30.0f64).min(w / 2.0), y + h / 2.0)
-}
 
 #[cfg(test)]
 mod tests {
@@ -397,6 +427,48 @@ mod tests {
     }
 
     #[test]
+    fn the_widgets_checkbox_is_clicked_where_it_is_drawn() {
+        // A widget whose box the page's DOM exposes: its centre is the target, wherever it sits.
+        let widget = el(
+            "DIV",
+            10,
+            &["class", "cf-turnstile", "data-sitekey", "0x4AAAAAAABkMYinukE8nzY"],
+            vec![
+                el("IFRAME", 11, &["src", "https://challenges.cloudflare.com/turnstile/if/abc/0x4AAAAAAABkMYinukE8nzY/light/normal/x"], vec![]),
+                json!({"nodeName": "#document-fragment", "backendNodeId": 12, "shadowRootType": "open", "children": [
+                    el("INPUT", 14, &["type", "checkbox", "aria-label", "Verify you are human"], vec![])
+                ]}),
+            ],
+        );
+        let d = detect(&page(vec![widget], "Sign up"));
+        assert_eq!((d.kind, d.checkbox, d.widget.as_ref().map(|w| w.backend)), (Some(Kind::Turnstile), Some(14), Some(11)));
+        // Its box too.
+        let widget = el(
+            "DIV",
+            20,
+            &["class", "h-captcha", "data-sitekey", "10000000-ffff-ffff-ffff-000000000001"],
+            vec![el("IFRAME", 21, &["src", "https://newassets.hcaptcha.com/captcha/v1/x/static/hcaptcha.html#frame=checkbox"], vec![]), el("DIV", 22, &["role", "checkbox", "aria-label", "I am human"], vec![])],
+        );
+        assert_eq!(detect(&page(vec![widget], "x")).checkbox, Some(22));
+        // A page's own checkbox ("Remember me"), before the widget: never clicked in its place.
+        let widget = el(
+            "DIV",
+            20,
+            &["class", "cf-turnstile", "data-sitekey", "0x4AAAAAAABkMYinukE8nzY"],
+            vec![el("INPUT", 23, &["type", "checkbox", "name", "remember"], vec![]), el("IFRAME", 21, &["src", "https://challenges.cloudflare.com/turnstile/if/x"], vec![])],
+        );
+        assert_eq!(detect(&page(vec![widget], "Sign in")).checkbox, None);
+        // A widget drawn entirely in a closed shadow root: no element to centre, the frame's edge
+        // is the fallback.
+        let widget = json!({"nodeName": "DIV", "backendNodeId": 30, "attributes": ["class", "cf-turnstile", "data-sitekey", "0x4AAAAAAABkMYinukE8nzY"],
+            "shadowRoots": [{"nodeName": "#document-fragment", "backendNodeId": 31, "shadowRootType": "closed", "children": [
+                el("IFRAME", 32, &["src", "https://challenges.cloudflare.com/turnstile/if/abc/0x4AAAAAAABkMYinukE8nzY/light/normal/x"], vec![])
+            ]}], "children": [el("INPUT", 33, &["type", "hidden", "name", "cf-turnstile-response"], vec![])]});
+        let d = detect(&page(vec![widget], "x"));
+        assert_eq!((d.checkbox, d.widget.as_ref().map(|w| w.backend)), (None, Some(32)));
+    }
+
+    #[test]
     fn the_just_a_moment_page() {
         let body = vec![
             el("SCRIPT", 20, &[], vec![json!({"nodeName": "#text", "backendNodeId": 21, "nodeValue": "window._cf_chl_opt={cvId:'3'}"})]),
@@ -421,7 +493,6 @@ mod tests {
         let d = detect(&page(vec![el("IFRAME", 50, &["src", "https://newassets.hcaptcha.com/captcha/v1/abc/static/hcaptcha.html#frame=checkbox&id=0&sitekey=10000000-ffff-ffff-ffff-000000000001"], vec![])], "x"));
         assert_eq!((d.kind, d.site_key.as_deref()), (Some(Kind::HCaptcha), Some("10000000-ffff-ffff-ffff-000000000001")));
         assert!(!detect(&page(vec![el("P", 60, &[], vec![])], "Hello")).found());
-        assert_eq!(checkbox_point(100.0, 200.0, 300.0, 65.0), (130.0, 232.5));
     }
 
     #[test]

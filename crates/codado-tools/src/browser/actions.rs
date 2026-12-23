@@ -15,11 +15,6 @@ use tokio_util::sync::CancellationToken;
 
 /// Longest a hand-off waits for the user.
 const HANDOFF_WAIT: Duration = Duration::from_secs(600);
-/// How long the free captcha path waits for a widget to clear on its own before it clicks the
-/// widget's checkbox (Turnstile clears, or shows its box, within a few seconds).
-const FIRST_WAIT: Duration = Duration::from_secs(5);
-/// How long it waits after that click (and for a check page that clears on its own).
-const FREE_WAIT: Duration = Duration::from_secs(15);
 /// Characters of page text per `text` action.
 const TEXT_PAGE: usize = 20_000;
 /// How long the site guard waits for a page whose address is not known yet (a tab or popup that
@@ -288,6 +283,9 @@ pub(crate) async fn run(b: &Browser, state: &mut SessionState, batch: &Batch, en
         super::view::activate_tab(b, &state.tabs[i].target_id).await;
     }
     let mut acted = false;
+    // Whether the call arrived at a page (a navigation, a reload, back or forward): a check that
+    // greets a newly opened page is tried for free without being asked.
+    let mut arrived = false;
     for (n, action) in batch.actions.iter().enumerate() {
         let step = n + 1;
         if let Some(s) = &env.session {
@@ -422,7 +420,13 @@ pub(crate) async fn run(b: &Browser, state: &mut SessionState, batch: &Batch, en
                 let logged = page.console_seq();
                 let r = run_action(&mut page, action, env, &mut out).await;
                 if r.is_ok() && action.acts() && !matches!(action, Action::Handoff { .. }) {
-                    page.settle(navs).await;
+                    // A page that arrived on a browser check is not waited on to finish loading:
+                    // the check is what is on screen, and it is clicked next.
+                    let on_a_check = matches!(action, Action::Navigate { .. } | Action::Back | Action::Forward | Action::Reload)
+                        && detect_read(&mut page).await.is_some_and(|d| d.found() && !d.passed);
+                    if !on_a_check {
+                        page.settle().await;
+                    }
                 }
                 // Uncaught errors the action led to (recorded on local development pages, and on
                 // tabs whose console was read).
@@ -451,6 +455,9 @@ pub(crate) async fn run(b: &Browser, state: &mut SessionState, batch: &Batch, en
             }
         };
         acted |= action.acts();
+        if matches!(action, Action::Navigate { .. } | Action::Back | Action::Forward | Action::Reload) {
+            arrived = true;
+        }
         // The site guard, after the action: what it says of a page the call was not approved for
         // (its title, its address, what the page threw) is not reported.
         if let Some(site) = off_site(&Page { b, tab: &mut state.tabs[i], cancel }, env_for_checks).await {
@@ -517,8 +524,43 @@ pub(crate) async fn run(b: &Browser, state: &mut SessionState, batch: &Batch, en
     if page.dialog().is_none() && !cancel.is_cancelled() && (acted || batch.snapshot) && out.captcha.is_none() {
         let d = detect(&mut page).await;
         if d.found() {
-            out.lines.push(format!("{}{}", d.describe(), if d.passed { "" } else { " Use the `captcha` action." }));
-            out.captcha = Some(json!({"kind": d.kind.map(Kind::id), "state": status_of(&d)}));
+            // A check that greets a page the call just arrived on is tried here, for free, rather
+            // than left to the model to ask for: a challenge is something a caller should not have
+            // to know to name. A box still standing open on the page is clicked the same way; an
+            // image grid (a real challenge) is left alone, since only a person or a service can.
+            let greets_the_page = d.kind == Some(Kind::CloudflareChallenge) || (d.challenge.is_none() && (d.checkbox.is_some() || d.widget.is_some()));
+            if arrived && !d.passed && greets_the_page && !env.read_only && let Some(kind) = d.kind && !engine::is_let_go(page.b, &page.tab.session) {
+                let (passed, clicks) = free_click(&mut page, kind, AUTO_BUDGET).await;
+                out.captcha = Some(json!({"kind": kind.id(), "state": if passed { "passed" } else { "waiting" }, "method": "auto"}));
+                out.lines.push(format!(
+                    "{} check: {}",
+                    kind.label(),
+                    if !passed {
+                        "not passed yet (see `captcha`)".to_owned()
+                    } else if clicks == 0 {
+                        "passed for free (it cleared on its own)".to_owned()
+                    } else {
+                        format!("passed for free (after {} on its checkbox)", if clicks == 1 { "one click".to_owned() } else { format!("{clicks} clicks") })
+                    }
+                ));
+                // Whatever the check opened is left to load, and the page is where it is now.
+                page.settle().await;
+                out.url = page.tab.secrets.redact(&mask_url(&page.url()));
+                if let Ok(Value::String(t)) = page.eval("document.title").await {
+                    out.title = page.tab.secrets.redact(&t);
+                }
+                // A pass that lands the page on a site this call was not approved for: the same
+                // guard as any other move, reported instead of the page's contents.
+                if let Some(site) = off_site(&page, env).await {
+                    out.lines.push(off_site_line(None, &site, true));
+                    out.stopped = Some("site");
+                    out.off_site = Some(site);
+                    return out;
+                }
+            } else {
+                out.lines.push(format!("{}{}", d.describe(), if d.passed { "" } else { " Use the `captcha` action." }));
+                out.captcha = Some(json!({"kind": d.kind.map(Kind::id), "state": status_of(&d)}));
+            }
         }
     }
     if page.dialog().is_some() {
@@ -775,10 +817,50 @@ async fn detect(page: &mut Page<'_>) -> Detected {
 async fn detect_read(page: &mut Page<'_>) -> Option<Detected> {
     let doc = page.document().await.ok()?;
     let mut d = captcha::detect(&doc);
-    if d.found() && !d.passed && page.eval(captcha::TOKEN_PRESENT_JS).await.ok().and_then(|v| v.as_bool()) == Some(true) {
+    if d.found()
+        && !d.passed
+        && (page.eval(captcha::TOKEN_PRESENT_JS).await.ok().and_then(|v| v.as_bool()) == Some(true) || turnstile_live_token(page, &d).await)
+    {
         d.passed = true;
     }
     Some(d)
+}
+
+/// Calls `function` on the DOM node a backend id names (a response field may sit in a closed shadow
+/// root, where `document.querySelectorAll` cannot see it and a `value` attribute is not the live
+/// property). Returns the function's value.
+async fn node_call(page: &Page<'_>, backend: i64, function: &str, args: Value) -> Option<Value> {
+    let obj = page.call("DOM.resolveNode", json!({"backendNodeId": backend})).await.ok()?;
+    let object_id = obj.pointer("/object/objectId")?.as_str()?.to_owned();
+    let r = page.call("Runtime.callFunctionOn", json!({"objectId": object_id, "functionDeclaration": function, "arguments": args, "returnByValue": true})).await.ok()?;
+    r.pointer("/result/value").cloned()
+}
+
+/// Whether a Turnstile response field already holds a token, read from the input's live `value`
+/// (the page's script sets the property, never the attribute).
+async fn turnstile_live_token(page: &Page<'_>, d: &Detected) -> bool {
+    for &backend in &d.turnstile_inputs {
+        if matches!(node_call(page, backend, "function() { return typeof this.value === 'string' && this.value.length > 20; }", json!([])).await, Some(Value::Bool(true))) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Puts a solved token into a Turnstile response field through the node itself (works in a closed
+/// shadow root too) and fires the events a page listens for.
+async fn set_turnstile_value(page: &Page<'_>, backend: i64, token: &str) -> bool {
+    let args = json!([{"value": token, "type": "string"}]);
+    matches!(
+        node_call(
+            page,
+            backend,
+            "function(t) { this.value = t; this.dispatchEvent(new Event('input', {bubbles: true})); this.dispatchEvent(new Event('change', {bubbles: true})); return this.value.length > 20; }",
+            args
+        )
+        .await,
+        Some(Value::Bool(true))
+    )
 }
 
 /// Text field kinds the agent may not type into.
@@ -863,6 +945,44 @@ async fn require_frame_site(page: &Page<'_>, node: &RefNode, site: &str, what: &
     }
 }
 
+/// Waits for a page to finish loading (its `load` lifecycle, with no load in flight), or — once its
+/// content is there — for a browser check's box to appear: a challenge draws its box long before
+/// its own load ends, and waiting for the load first is what made the click feel late. A page whose
+/// content never even started is an error, as it was before.
+async fn wait_loaded(page: &mut Page<'_>) -> Result<(), String> {
+    let start = Instant::now();
+    let mut next_check = Instant::now();
+    loop {
+        let Some((loading, life, dialog)) = page.state(|p| (p.loading, p.lifecycle.clone(), p.dialog.is_some())) else {
+            return Err("Error: the tab closed.".into());
+        };
+        if dialog || page.cancel.is_cancelled() || (life.iter().any(|l| l == "load") && !loading) {
+            return Ok(());
+        }
+        let dom = life.iter().any(|l| l == "DOMContentLoaded");
+        if dom && Instant::now() >= next_check {
+            next_check = Instant::now() + Duration::from_millis(500);
+            if detect_read(page).await.is_some_and(|d| d.found() && !d.passed) {
+                return Ok(());
+            }
+        }
+        if dom && start.elapsed() > Duration::from_secs(15) {
+            return Ok(());
+        }
+        if start.elapsed() >= engine::LOAD_CAP {
+            return if dom {
+                Ok(())
+            } else {
+                Err(format!("Error: the page did not finish loading within {} s (it may still be usable: take a snapshot).", engine::LOAD_CAP.as_secs()))
+            };
+        }
+        if page.gone() {
+            return Err("Error: the page crashed or the tab closed while loading.".into());
+        }
+        let _ = page.sleep(Duration::from_millis(200)).await;
+    }
+}
+
 async fn navigate(page: &mut Page<'_>, url: &str, env: &Env) -> Result<String, String> {
     let checked = site::checked(url, &env.policy)?;
     // Going to a local development page: its console is recorded from its first script on.
@@ -899,7 +1019,7 @@ async fn navigate(page: &mut Page<'_>, url: &str, env: &Env) -> Result<String, S
         page.state_mut(|p| p.loading = false);
         return Ok("moved within the page".into());
     }
-    page.wait_load().await?;
+    wait_loaded(page).await?;
     // A name that resolved to an address the rules refuse: the page was stopped and left blank.
     if let Some(b) = take_main_blocked(page) {
         return Err(format!("{} The tab was left blank.", b.why));
@@ -926,9 +1046,8 @@ async fn history(page: &mut Page<'_>, delta: i64) -> Result<String, String> {
     let Some(entry) = usize::try_from(idx).ok().and_then(|i| entries.get(i)) else {
         return Err(format!("Error: there is no {} page in this tab's history.", if delta < 0 { "earlier" } else { "later" }));
     };
-    let navs = page.navs();
     page.call("Page.navigateToHistoryEntry", json!({"entryId": entry.get("id")})).await?;
-    page.settle(navs).await;
+    page.settle().await;
     let url = entry.get("url").and_then(Value::as_str).unwrap_or("");
     Ok(format!("now at {}", short(&page.tab.secrets.redact(&mask_url(url)), 120)))
 }
@@ -1349,11 +1468,9 @@ async fn handoff(page: &mut Page<'_>, env: &Env, message: &str, captcha: bool) -
             engine::let_go(page.b, &page.tab.session).await;
         }
         was_popped = now_popped;
-        if captcha && !taken {
-            let d = detect(page).await;
-            if !d.found() || d.passed {
-                break Ok(HandoffEnd::Solved);
-            }
+        if captcha && !taken && detect_read(page).await.is_some_and(|d| d.passed || !d.found()) {
+            // A page that could not be read (it is between documents) is not a solved check.
+            break Ok(HandoffEnd::Solved);
         }
         if start.elapsed() >= HANDOFF_WAIT {
             break Err("Error: the user did not finish within 10 minutes. Ask them in chat before trying again.".to_owned());
@@ -1386,24 +1503,217 @@ async fn take_over(page: &mut Page<'_>, env: &Env) {
     engine::let_go(page.b, &page.tab.session).await;
 }
 
-/// Waits up to `max` for the captcha to pass (or, on a check page, for the page to move on).
-/// A page that is loading or cannot be read counts as not there yet.
-async fn wait_pass(page: &mut Page<'_>, max: Duration, interstitial_url: Option<&str>, seen: &Detected) -> Detected {
-    let start = Instant::now();
-    let mut last = seen.clone();
-    loop {
-        let loading = page.state(|p| p.loading).unwrap_or(false);
-        if !loading && let Some(d) = detect_read(page).await {
-            let moved_on = interstitial_url.is_some() && d.kind != Some(Kind::CloudflareChallenge);
-            if d.passed || moved_on || !d.found() {
-                return d;
-            }
-            last = d;
+/// How long one free attempt runs. A check either takes the click within a few seconds of its box
+/// appearing, or it is not going to pass by itself.
+const ATTEMPT_BUDGET: Duration = Duration::from_secs(25);
+/// The same for a check that turns up on the way to a page, where the caller did not ask for it.
+const AUTO_BUDGET: Duration = Duration::from_secs(10);
+/// A click the check has not answered within this long did not take: try again.
+const RECLICK: Duration = Duration::from_secs(5);
+/// Clicks after which another will not help.
+const MAX_CLICKS: u32 = 6;
+
+/// The widget's checkbox as the accessibility tree reports it: its backend node id and whether it
+/// is checked. The tree pierces the closed shadow root the widget draws itself in, and the node is
+/// *absent* while the check runs its spinner and its proof of work and *appears* exactly when the
+/// box can be clicked: that is the click moment, read rather than guessed. `require_name`: the page's
+/// own tree has other checkboxes (a sign-in form's "Remember me"), so there only one whose name
+/// says it is the check counts; a frame of the check's own holds no other box.
+async fn ax_checkbox(page: &Page<'_>, session: &str, require_name: bool) -> Option<(i64, bool)> {
+    const CHECK_WORDS: [&str; 7] = ["verify", "human", "robot", "captcha", "turnstile", "recaptcha", "challenge"];
+    let _ = page.call_on(session, "Accessibility.enable", json!({})).await;
+    let tree = page.call_on(session, "Accessibility.getFullAXTree", json!({})).await.ok()?;
+    for n in tree.get("nodes")?.as_array()? {
+        if n.get("ignored").and_then(Value::as_bool) == Some(true) {
+            continue;
         }
-        if start.elapsed() >= max || !page.sleep(Duration::from_millis(400)).await {
-            return last;
+        if !n.pointer("/role/value").and_then(Value::as_str).is_some_and(|r| r.eq_ignore_ascii_case("checkbox")) {
+            continue;
+        }
+        if require_name {
+            let name = [n.pointer("/name/value").and_then(Value::as_str), n.pointer("/description/value").and_then(Value::as_str)]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase();
+            if !CHECK_WORDS.iter().any(|w| name.contains(w)) {
+                continue;
+            }
+        }
+        let Some(backend) = n.get("backendDOMNodeId").and_then(Value::as_i64) else { continue };
+        let checked = n
+            .get("properties")
+            .and_then(Value::as_array)
+            .and_then(|props| props.iter().find(|p| p.get("name").and_then(Value::as_str) == Some("checked")))
+            .and_then(|p| p.pointer("/value/value"))
+            .is_some_and(|v| v.as_bool().unwrap_or_else(|| v.as_str() == Some("true")));
+        return Some((backend, checked));
+    }
+    None
+}
+
+/// The sessions of this page's own frames: the page itself, then its out-of-process frames (a
+/// check's widget, a sign-in provider's), as the hub already tracks them. Only this page's frames:
+/// another tab's checkbox is another tab's to click.
+fn page_frames(page: &Page<'_>) -> Vec<String> {
+    let st = page.b.hub.lock();
+    let mut out = vec![page.tab.session.clone()];
+    out.extend(st.children.iter().filter(|(_, c)| c.page == page.tab.session).map(|(s, _)| s.clone()));
+    out
+}
+
+/// The box's place in its own frame: its left edge and vertical middle (where the control is drawn,
+/// not its label).
+async fn node_box(page: &Page<'_>, session: &str, backend: i64) -> Option<(f64, f64)> {
+    let bm = page.call_on(session, "DOM.getBoxModel", json!({"backendNodeId": backend})).await.ok()?;
+    let q = bm.pointer("/model/content")?.as_array()?;
+    if q.len() < 8 {
+        return None;
+    }
+    let xs: Vec<f64> = [0, 2, 4, 6].iter().filter_map(|i| q.get(*i)?.as_f64()).collect();
+    let ys: Vec<f64> = [1, 3, 5, 7].iter().filter_map(|i| q.get(*i)?.as_f64()).collect();
+    if xs.len() != 4 || ys.len() != 4 {
+        return None;
+    }
+    Some((xs.iter().cloned().fold(f64::INFINITY, f64::min), ys.iter().sum::<f64>() / 4.0))
+}
+
+/// A SPACE keypress into the frame: with the checkbox focused, this activates it wherever it is
+/// drawn, which is how a person does it with the keyboard.
+async fn press_space(page: &Page<'_>, session: &str) {
+    let mut down = json!({"type": "keyDown", "key": " ", "code": "Space", "windowsVirtualKeyCode": 32, "nativeVirtualKeyCode": 32});
+    down["text"] = json!(" ");
+    down["unmodifiedText"] = json!(" ");
+    let _ = page.call_on(session, "Input.dispatchKeyEvent", down).await;
+    let _ = page.sleep(Duration::from_millis(40)).await;
+    let _ = page.call_on(session, "Input.dispatchKeyEvent", json!({"type": "keyUp", "key": " ", "code": "Space", "windowsVirtualKeyCode": 32, "nativeVirtualKeyCode": 32})).await;
+}
+
+/// A mouse click at a point of a frame's own viewport, with a short approach first, through the
+/// page's own input (the events are trusted).
+async fn click_in_frame(page: &Page<'_>, session: &str, x: f64, y: f64) {
+    let ev = |kind: &'static str, x: f64, y: f64, buttons: u32| {
+        let mut p = json!({"type": kind, "x": x.round(), "y": y.round(), "clickCount": if buttons > 0 { 1 } else { 0 }});
+        if buttons > 0 {
+            p["button"] = json!("left");
+            p["buttons"] = json!(buttons);
+        }
+        p
+    };
+    for i in 0..=3 {
+        let f = f64::from(i) / 3.0;
+        let _ = page.call_on(session, "Input.dispatchMouseEvent", ev("mouseMoved", x - 24.0 + 24.0 * f, y - 10.0 + 10.0 * f, 0)).await;
+        let _ = page.sleep(Duration::from_millis(15)).await;
+    }
+    let _ = page.call_on(session, "Input.dispatchMouseEvent", ev("mouseMoved", x, y, 0)).await;
+    let _ = page.sleep(Duration::from_millis(40)).await;
+    let _ = page.call_on(session, "Input.dispatchMouseEvent", ev("mousePressed", x, y, 1)).await;
+    let _ = page.sleep(Duration::from_millis(60)).await;
+    // On a release the button is no longer down: `buttons` is 0, the click still counts as one.
+    let _ = page
+        .call_on(session, "Input.dispatchMouseEvent", json!({"type": "mouseReleased", "x": x.round(), "y": y.round(), "button": "left", "buttons": 0, "clickCount": 1}))
+        .await;
+}
+
+/// The free pass: the widget is driven from its own accessibility tree. The checkbox appearing is
+/// the moment to click it (before that the check is still running its spinner and its proof of
+/// work, with nothing to click); the checked state, a token in the page's field, or the wall's own
+/// page being replaced by the site is the verdict. Nothing heavy happens between the click and the
+/// verdict: a busy renderer queues input behind its own work, and a check decides fast.
+async fn free_click(page: &mut Page<'_>, kind: Kind, budget: Duration) -> (bool, u32) {
+    let started = Instant::now();
+    let wall = kind == Kind::CloudflareChallenge;
+    let mut clicks = 0;
+    let mut last_click: Option<Instant> = None;
+    // A page that is replacing itself reads as "no check" for a moment, so a pass is only believed
+    // once it is read so several times in a row on a page that finished loading.
+    let mut seen_clear = 0u8;
+    loop {
+        if page.cancel.is_cancelled() || started.elapsed() >= budget {
+            return (false, clicks);
+        }
+        // The verdict is what the page is, read the way detection reads it (shadow roots and frames
+        // included): a check's own page is gone, or the widget's field holds its token.
+        let clear = match detect_read(page).await {
+            Some(d) if wall => !d.found(),
+            Some(d) => d.passed || !d.found(),
+            None => false,
+        } && page_settled(page).await;
+        if clear {
+            seen_clear += 1;
+            if seen_clear >= 3 {
+                return (true, clicks);
+            }
+            let _ = page.sleep(Duration::from_millis(400)).await;
+            continue;
+        }
+        seen_clear = 0;
+        // A widget that clears by itself deserves its moment before a click.
+        if clicks == 0 && started.elapsed() < Duration::from_millis(1_200) {
+            let _ = page.sleep(Duration::from_millis(100)).await;
+            continue;
+        }
+        if clicks >= MAX_CLICKS {
+            let _ = page.sleep(Duration::from_millis(700)).await;
+            continue;
+        }
+        if last_click.is_some_and(|t| t.elapsed() < RECLICK) {
+            let _ = page.sleep(Duration::from_millis(200)).await;
+            continue;
+        }
+        // The widget's box, read through the accessibility tree of the page and of its frames: the
+        // checkbox is absent while the check runs its spinner and proof of work, and appears
+        // exactly when the box can be clicked. The check's own frame is read first; in the page's
+        // own tree only a box that names itself as the check counts (not "Remember me").
+        let frames = page_frames(page);
+        let ordered: Vec<(String, bool)> =
+            frames.iter().skip(1).map(|s| (s.clone(), false)).chain(frames.first().map(|s| (s.clone(), true))).collect();
+        let mut found: Option<(String, i64, bool)> = None;
+        for (session, require_name) in ordered {
+            if let Some((backend, checked)) = ax_checkbox(page, &session, require_name).await {
+                found = Some((session, backend, checked));
+                break;
+            }
+        }
+        match found {
+            Some((_, _, true)) => {
+                // Checked: the check is verifying.
+                let _ = page.sleep(Duration::from_millis(400)).await;
+            }
+            Some((session, backend, false)) => {
+                // One activation only: a click on the box where it is drawn, or Space with it
+                // focused when its box cannot be read. Doing both clicks a checkbox twice.
+                let mut activated = false;
+                if let Some((left, cy)) = node_box(page, &session, backend).await {
+                    click_in_frame(page, &session, left + 13.0, cy).await;
+                    activated = true;
+                } else if page.call_on(&session, "DOM.focus", json!({"backendNodeId": backend})).await.is_ok() {
+                    press_space(page, &session).await;
+                    activated = true;
+                }
+                if activated {
+                    clicks += 1;
+                    last_click = Some(Instant::now());
+                } else {
+                    let _ = page.sleep(Duration::from_millis(400)).await;
+                }
+            }
+            // Nothing to click yet (a check running its proof of work, or an image puzzle).
+            None => {
+                let _ = page.sleep(Duration::from_millis(400)).await;
+            }
         }
     }
+}
+
+/// The page is showing a finished document: not blank, not the browser's error page, not still
+/// loading. A pass is not believed on a page in between.
+async fn page_settled(page: &mut Page<'_>) -> bool {
+    matches!(
+        page.eval("document.readyState === 'complete' && !!location.href && location.href !== 'about:blank' && !location.href.startsWith('chrome-error:')").await,
+        Ok(Value::Bool(true))
+    )
 }
 
 async fn captcha_action(page: &mut Page<'_>, method: CaptchaMethod, page_action: Option<&str>, env: &Env, out: &mut Outcome) -> Result<String, String> {
@@ -1426,25 +1736,19 @@ async fn captcha_action(page: &mut Page<'_>, method: CaptchaMethod, page_action:
     let interstitial = (kind == Kind::CloudflareChallenge).then(|| page.url());
     match method {
         CaptchaMethod::Auto => {
-            let mut d = wait_pass(page, FIRST_WAIT, interstitial.as_deref(), &d).await;
-            let mut clicked = false;
-            let passed = |d: &Detected| d.passed || (interstitial.is_some() && d.kind != Some(Kind::CloudflareChallenge)) || !d.found();
-            if !passed(&d)
-                && d.challenge.is_none()
-                && let Some(w) = d.widget.clone()
-                && let Some((x, y, bw, bh)) = page.box_of(w.backend).await
-                && bw >= 20.0
-                && bh >= 20.0
-            {
-                let (cx, cy) = captcha::checkbox_point(x, y, bw, bh);
-                page.click_at(cx, cy, "left", 1, 0).await?;
-                clicked = true;
-                d = wait_pass(page, FREE_WAIT, interstitial.as_deref(), &d).await;
-            }
-            if passed(&d) {
+            let (passed, clicks) = free_click(page, kind, ATTEMPT_BUDGET).await;
+            if passed {
                 record(out, "passed", json!({}));
-                return Ok(format!("passed for free ({})", if clicked { "after one click on its checkbox" } else { "it cleared on its own" }));
+                return Ok(format!(
+                    "passed for free ({})",
+                    match clicks {
+                        0 => "it cleared on its own".to_owned(),
+                        1 => "after one click on its checkbox".to_owned(),
+                        n => format!("after {n} clicks on its checkbox"),
+                    }
+                ));
             }
+            let d = detect(page).await;
             let challenge = d.challenge.is_some();
             record(out, if challenge { "challenge" } else { "waiting" }, json!({}));
             let next = if kind == Kind::HCaptcha {
@@ -1452,7 +1756,7 @@ async fn captcha_action(page: &mut Page<'_>, method: CaptchaMethod, page_action:
             } else {
                 "Next: {\"action\": \"captcha\", \"method\": \"solve\"} (a paid service, if the user set one up) or \"handoff\" (the user solves it)."
             };
-            Ok(format!("not passed{}. {next}", if challenge { ": it shows a challenge (pictures or a puzzle)" } else if clicked { " after one click on its checkbox" } else { " yet" }))
+            Ok(format!("not passed{}. {next}", if challenge { ": it shows a challenge (pictures or a puzzle)" } else if clicks > 0 { " after a click on its checkbox" } else { " yet" }))
         }
         CaptchaMethod::Handoff => {
             if no_window(page.b) {
@@ -1474,9 +1778,9 @@ async fn captcha_action(page: &mut Page<'_>, method: CaptchaMethod, page_action:
                 HandoffEnd::Solved => "solved",
                 HandoffEnd::Skipped => "skipped",
             });
-            let after = detect(page).await;
-            let ok = after.passed || !after.found() || (interstitial.is_some() && after.kind != Some(Kind::CloudflareChallenge));
-            record(out, if ok { "passed" } else { status_of(&after) }, json!({}));
+            let after = detect_read(page).await;
+            let ok = after.as_ref().is_some_and(|a| a.passed || !a.found() || (interstitial.is_some() && a.kind != Some(Kind::CloudflareChallenge)));
+            record(out, if ok { "passed" } else { after.as_ref().map_or("waiting", status_of) }, json!({}));
             let note = note.map(|n| format!(" {n}")).unwrap_or_default();
             match end {
                 HandoffEnd::Skipped => Err(format!("Error: the user skipped the captcha. Do not ask again; ask the user how to go on.{note}")),
@@ -1559,18 +1863,12 @@ async fn paid_solve(page: &mut Page<'_>, kind: Kind, d: &Detected, page_action: 
     }
     if kind == Kind::Turnstile {
         for backend in &d.turnstile_inputs {
-            if let Ok(desc) = page.call("DOM.describeNode", json!({"backendNodeId": backend})).await
-                && let Some(node_id) = desc.get("node").and_then(|n| n.get("nodeId")).and_then(Value::as_i64)
-                && node_id > 0
-            {
-                let _ = page.call("DOM.setAttributeValue", json!({"nodeId": node_id, "name": "value", "value": solved.token})).await;
-            }
+            let _ = set_turnstile_value(page, *backend, &solved.token).await;
         }
     }
-    let navs = page.navs();
     let did = page.eval_page_world(&captcha::inject_js(&solved.token, kind, d.callback.as_deref())).await.unwrap_or(Value::Null);
     let callback = did.as_array().is_some_and(|a| a.iter().any(|v| v.as_str() == Some("callback")));
-    page.settle(navs).await;
+    page.settle().await;
     let cost = if solved.reported { usd(solved.cost_usd) } else { format!("{} (list price)", usd(solved.cost_usd)) };
     let spent = env.spend.as_ref().map_or(solved.cost_usd, Spend::today);
     let text = format!(

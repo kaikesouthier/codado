@@ -25,6 +25,9 @@ export interface TranscriptProps {
 
 /** Unpin threshold (DESIGN.md §6.6: stick unless the user scrolled up more than 48 px). */
 const PIN_DISTANCE = 48;
+/** How far from the end the view must be before "jump to latest" is offered (the unpin band is
+ * smaller: a nudge off the end is still at the end as far as a reader is concerned). */
+const JUMP_DISTANCE = 96;
 /** A scroll counts as the user's when it follows an input event within this window. */
 const INTENT_MS = 500;
 
@@ -104,9 +107,16 @@ export function useFollowBottom(ref: RefObject<HTMLDivElement | null>, initially
   const [atBottom, setAtBottom] = useState(initiallyStuck);
   // More than a screen from the end: reason enough to offer the way back, whatever the session does.
   const [far, setFar] = useState(false);
+  // Actually away from the end by enough to offer the way back. `atBottom` is the follow intent
+  // (unpinned at the first upward intent, however close), so it cannot answer this: a view nudged
+  // 20 px off the end while a turn streams is "unpinned" but has nothing to jump to.
+  const [detached, setDetached] = useState(false);
   const checkFar = useCallback(() => {
     const el = ref.current;
-    if (el) setFar(el.scrollHeight - el.scrollTop - el.clientHeight > el.clientHeight);
+    if (!el) return;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setFar(dist > el.clientHeight);
+    setDetached(dist > JUMP_DISTANCE);
   }, [ref]);
   const set = useCallback((v: boolean) => {
     if (stuck.current !== v) {
@@ -143,6 +153,7 @@ export function useFollowBottom(ref: RefObject<HTMLDivElement | null>, initially
         lastTop.current = top;
         const dist = el.scrollHeight - top - el.clientHeight;
         setFar(dist > el.clientHeight);
+        setDetached(dist > JUMP_DISTANCE);
         // Scrolling up is always leaving the end, however close to it: a trackpad, a smooth wheel
         // tick, ArrowUp or a scrollbar drag starts inside PIN_DISTANCE, and re-pinning there made
         // the next streamed token pull the view straight back down. Only a way down re-pins.
@@ -156,7 +167,11 @@ export function useFollowBottom(ref: RefObject<HTMLDivElement | null>, initially
       },
       onWheel: (e: React.WheelEvent) => {
         intent();
-        if (e.deltaY < 0) set(false);
+        // Only a scroller that can actually move up leaves the end: a short transcript (or one
+        // already at the top) fires no scroll event after the wheel, so unpinning there would never
+        // re-pin and the next streamed text would not be followed.
+        const el = e.currentTarget as HTMLElement;
+        if (e.deltaY < 0 && el.scrollTop > 0 && el.scrollHeight > el.clientHeight + 1) set(false);
       },
       onKeyDown: (e: React.KeyboardEvent) => {
         if (/^(PageUp|PageDown|ArrowUp|ArrowDown|Home|End| )$/.test(e.key)) intent();
@@ -174,7 +189,7 @@ export function useFollowBottom(ref: RefObject<HTMLDivElement | null>, initially
       },
     };
   }, [ref, set]);
-  return { stuck, atBottom, far, checkFar, set, stick, handlers };
+  return { stuck, atBottom, detached, far, checkFar, set, stick, handlers };
 }
 
 /** Whether a row renders (part of) message `mid` (reveal requests). */
@@ -529,7 +544,7 @@ function TranscriptView({ sessionId, bottomInset }: { sessionId: SessionId; bott
           </div>
           {empty ? <EmptyState history={history} /> : null}
         </div>
-        <JumpToLatest visible={!follow.atBottom && !empty && (live || newCount > 0 || follow.far)} live={live} newCount={newCount} onJump={jump} />
+        <JumpToLatest visible={follow.detached && !empty && (live || newCount > 0 || follow.far)} live={live} newCount={newCount} onJump={jump} />
         {findOpen ? <FindInSession sessionId={sessionId} rows={rows} scrollRef={scrollRef} onReveal={reveal} onClose={() => setFindOpen(false)} /> : null}
       </div>
     </TranscriptContext.Provider>

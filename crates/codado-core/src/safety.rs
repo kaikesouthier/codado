@@ -91,8 +91,8 @@ pub enum SafetyAction {
     Off,
     /// The call runs (in the ask modes: the ordinary decision), and the user is told.
     Note,
-    /// Ask the user (allow once only). In `auto` the call is refused instead, unless
-    /// [`SafetyConfig::auto_waits`] is set.
+    /// Ask the user (allow once only). In `auto` the call runs and is noted instead, unless
+    /// [`SafetyConfig::auto_waits`] is set (then it is asked and waited for).
     #[default]
     Ask,
     /// Refused in every mode.
@@ -217,10 +217,12 @@ pub struct SafetyConfig {
     pub weakening: SafetyAction,
     pub credentials: SafetyAction,
     pub hidden: SafetyAction,
-    /// In `auto`, a hit whose category asks waits for the user's answer instead of being refused.
+    /// In `auto`, a hit whose category asks waits for the user's answer instead of running with
+    /// a note.
     pub auto_waits: bool,
     /// After the current turn used untrusted content (web pages, search results, tools that are not
-    /// built in, files outside the workspace), `note` and `off` act as `ask`.
+    /// built in, files outside the workspace), `note` and `off` act as `ask`. In `auto` without
+    /// `auto_waits` that is still only a note (the call runs and the user is told).
     pub tighten_after_untrusted: bool,
     /// Narrow exceptions.
     pub allow: Vec<SafetyAllow>,

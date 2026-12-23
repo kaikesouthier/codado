@@ -284,10 +284,13 @@ messages it shortens (`agent-<id>-messages-<first>-<last>-<chars>.md`, in the re
 lead in full.
 
 **Wake:** a queued report starts a parent turn when the parent is idle, the agent was
-`spawned_by: "model"`, and the parent's wake budget allows it: `limits.agent_wakes` (default 6)
+`spawned_by: "model"`, and the parent's wake budget allows it: `limits.agent_wakes` (default 64)
 report-started turns per user message (the counter resets when a user message arrives; stored in
 the parent's meta so a restart does not reset it). Out of budget, the report waits like a
-normal note and the parent says so in a notice.
+normal note and the parent says so in a notice. The budget is a loop bound, not a work bound: a
+report that arrives while a turn runs is steered into that turn, so a large orchestration spends
+one wake per batch of reports; the default leaves room for a big run to keep the parent waking on
+its own, and a session that needs more can raise the value in `config.toml`.
 
 (Implementation notes.) Who delivers a report is decided by `reported_seq` under the agent's own
 lock (`agents::claim`): the agent's turn end, a wait, or a read; exactly one of them gets it. The
@@ -315,7 +318,7 @@ the next daemon, which delivers reports still due when it starts (`agents::repor
   session, its agents keep working and their reports wait for the user's next message.
 - **Limits:** `limits.max_subagents` (running agents per parent, default 4),
   `limits.max_agent_depth` (default 1: agents cannot start agents), `limits.agent_wakes`
-  (default 6). The parent's cost shown to users includes its agents (clients sum
+  (default 64). The parent's cost shown to users includes its agents (clients sum
   `usage.cost_usd` over the session and its children).
 - **Files:** every agent has its own read/write tracking (`FileTimes` per session already), so a
   stale view in one agent cannot silently overwrite another's edit.

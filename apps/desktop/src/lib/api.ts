@@ -87,7 +87,7 @@ import type {
   WorktreeAction,
   ResolveWorktreeResult,
 } from './protocol/types';
-import { FileSearch, IDLE_FILES, scalarRangesToUtf16, SessionSearch, type FileSearchState, type FileSearchWhere, type SessionSearchState } from './search';
+import { FileSearch, fileSearchStateFor, scalarRangesToUtf16, SessionSearch, sessionSearchStateFor, type FileSearchState, type FileSearchWhere, type SessionSearchState } from './search';
 import { compareSessions, orderProjectGroups, recencyTime, type SessionSort } from './sessionOrder';
 import { getUiValue, setUiValue, useUiValue } from './uiState';
 import { agentOptionsFromMeta, compactionFromMeta, fileRewindsFromMeta, forkFromMeta, ProtocolError, watchFromMeta } from './protocol/schemas';
@@ -774,6 +774,11 @@ export function useModels(): readonly ModelInfo[] {
   return useStoreValue(['models'], () => store.models);
 }
 
+/** Whether the catalog has arrived: until then the list is unknown, not empty. */
+export function useModelsLoaded(): boolean {
+  return useStoreValue(['models'], () => store.modelsLoaded);
+}
+
 /** One model by ref (`provider/model`). */
 export function useModel(ref: ModelRef | null | undefined): ModelInfo | undefined {
   return useStoreValue(['models'], () => findModel(store.models, ref), [ref]);
@@ -781,9 +786,7 @@ export function useModel(ref: ModelRef | null | undefined): ModelInfo | undefine
 
 /** Re-fetch live model lists from every provider. */
 export async function refreshModels(): Promise<ModelInfo[]> {
-  const models = await client.call({ type: 'refresh_models' });
-  store.setModels(models);
-  return models;
+  return client.refreshModels();
 }
 
 // =============================================================================================
@@ -1952,7 +1955,7 @@ export function useFileSearch(query: string | null, where: FileSearchWhere): Fil
   }, [searcher, query, sessionId, cwd]);
   useEffect(() => () => searcher.dispose(), [searcher]);
   const subscribe = useCallback((cb: () => void) => searcher.subscribe(cb), [searcher]);
-  const get = () => (query === null ? IDLE_FILES : searcher.get());
+  const get = () => fileSearchStateFor(searcher.get(), query);
   return useSyncExternalStore(subscribe, get, get);
 }
 
@@ -1972,7 +1975,7 @@ export function useSessionSearch(query: string | null): SessionSearchState {
   }, [searcher, query]);
   useEffect(() => () => searcher.dispose(), [searcher]);
   const subscribe = useCallback((cb: () => void) => searcher.subscribe(cb), [searcher]);
-  const get = () => searcher.get();
+  const get = () => sessionSearchStateFor(searcher.get(), query);
   return useSyncExternalStore(subscribe, get, get);
 }
 

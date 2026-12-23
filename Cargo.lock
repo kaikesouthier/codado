@@ -492,7 +492,7 @@ dependencies = [
 
 [[package]]
 name = "codado"
-version = "0.6.0"
+version = "0.6.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -515,7 +515,7 @@ dependencies = [
 
 [[package]]
 name = "codado-client"
-version = "0.6.0"
+version = "0.6.2"
 dependencies = [
  "codado-core",
  "futures-util",
@@ -536,7 +536,7 @@ dependencies = [
 
 [[package]]
 name = "codado-core"
-version = "0.6.0"
+version = "0.6.2"
 dependencies = [
  "async-trait",
  "libc",
@@ -550,7 +550,7 @@ dependencies = [
 
 [[package]]
 name = "codado-daemon"
-version = "0.6.0"
+version = "0.6.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -589,7 +589,7 @@ dependencies = [
 
 [[package]]
 name = "codado-mcp"
-version = "0.6.0"
+version = "0.6.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -616,7 +616,7 @@ dependencies = [
 
 [[package]]
 name = "codado-provider"
-version = "0.6.0"
+version = "0.6.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -637,7 +637,7 @@ dependencies = [
 
 [[package]]
 name = "codado-store"
-version = "0.6.0"
+version = "0.6.2"
 dependencies = [
  "async-trait",
  "codado-core",
@@ -655,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "codado-tools"
-version = "0.6.0"
+version = "0.6.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -696,7 +696,7 @@ dependencies = [
 
 [[package]]
 name = "codado-tui"
-version = "0.6.0"
+version = "0.6.2"
 dependencies = [
  "anyhow",
  "arboard",
@@ -723,7 +723,7 @@ dependencies = [
 
 [[package]]
 name = "codado-view"
-version = "0.6.0"
+version = "0.6.2"
 dependencies = [
  "codado-core",
  "insta",

@@ -1,6 +1,6 @@
 import { ImageIcon, RefreshCw, Search } from 'lucide-react';
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
-import { refreshModels, updateConfig, useAttachmentDrafts, useConfig, useFeature, useModels, useNow, useProviders, useSession } from '@/lib/api';
+import { refreshModels, updateConfig, useAttachmentDrafts, useConfig, useFeature, useModels, useModelsLoaded, useNow, useProviders, useSession } from '@/lib/api';
 import { modelRefOf } from '@/lib/format';
 import type { Effort, ModelInfo, ModelRef } from '@/lib/protocol/types';
 import { IconButton, Kbd, Modal, Spinner } from '../common';
@@ -24,27 +24,80 @@ export function ModelPicker() {
 
 const MIN_W = 640;
 
-/** Position: left/right edges = the column; from the composer it opens upward, from the header downward (DESIGN.md §6.15). */
+/**
+ * Position: the column of the composer (or under the header). Every style is a complete object:
+ * a `fixed` element with both `top` and `bottom` is stretched between them, and a leftover
+ * translate would shift it off the column, so each branch replaces the style rather than merging.
+ * Measured again on resize, and until the composer is in the DOM (the picker can open before it).
+ */
 function usePickerPosition(from: 'composer' | 'header', zone: string): CSSProperties {
-  const [style, setStyle] = useState<CSSProperties>({ left: '50%', top: '12vh', width: `min(760px, calc(100vw - 48px))`, transform: 'translateX(-50%)', maxHeight: '76vh' });
+  const [style, setStyle] = useState<CSSProperties>(() => place(from, zone));
   useLayoutEffect(() => {
-    const comp = document.querySelector<HTMLElement>(`[data-focus-zone="${zone}"]`);
-    const header = document.querySelector<HTMLElement>('header.ui-header');
-    const hb = header?.getBoundingClientRect().bottom ?? 56;
-    if (!comp) return;
-    const r = comp.getBoundingClientRect();
-    const vw = window.innerWidth;
-    const w = Math.min(Math.max(r.width, MIN_W), vw - 16);
-    const left = Math.max(8, Math.min(r.left - (w - r.width) / 2, vw - w - 8));
-    // Upward from the composer: anchored at the bottom, hugging its content up to the header (a
-    // short catalog must not leave an empty block between the list and the footer).
-    if (from === 'composer') {
-      const bottom = Math.max(8, window.innerHeight - r.top + 8);
-      setStyle({ left, width: w, bottom, maxHeight: Math.max(240, window.innerHeight - bottom - hb - 8) });
-    }
-    else setStyle({ left, width: w, top: hb + 8, maxHeight: window.innerHeight - hb - 48 });
+    const measure = () =>
+      setStyle((prev) => {
+        const next = place(from, zone);
+        return sameStyle(prev, next) ? prev : next;
+      });
+    measure();
+    window.addEventListener('resize', measure);
+    // The composer may mount after the dialog (a new session, a pane switch): keep trying until it
+    // is there, and follow it while it is laid out.
+    let tries = 0;
+    let raf = 0;
+    const settle = () => {
+      measure();
+      if (++tries < 90 && !document.querySelector(`[data-focus-zone="${zone}"]`)) raf = requestAnimationFrame(settle);
+    };
+    raf = requestAnimationFrame(settle);
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null;
+    ro?.observe(document.body);
+    return () => {
+      window.removeEventListener('resize', measure);
+      cancelAnimationFrame(raf);
+      ro?.disconnect();
+    };
   }, [from, zone]);
   return style;
+}
+
+function sameStyle(a: CSSProperties, b: CSSProperties): boolean {
+  const ak = Object.keys(a) as Array<keyof CSSProperties>;
+  const bk = Object.keys(b) as Array<keyof CSSProperties>;
+  return ak.length === bk.length && ak.every((k) => a[k] === b[k]);
+}
+
+/** Below this much room above the composer, hugging it would not leave a usable list: the dialog
+ * is anchored under the header instead. It never decides the height itself. */
+const MIN_USABLE = 420;
+
+function place(from: 'composer' | 'header', zone: string): CSSProperties {
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const comp = document.querySelector<HTMLElement>(`[data-focus-zone="${zone}"]`);
+  const header = document.querySelector<HTMLElement>('header.ui-header');
+  const hb = header?.getBoundingClientRect().bottom ?? 56;
+  const top = Math.max(8, hb + 8);
+  // Under the header, never taller than what is left below it (a window at 200% interface size is
+  // a small viewport; a height floor there would push the footer off screen).
+  const below = Math.max(0, vh - top - 16);
+  const under = { left: 24, width: Math.min(760, Math.max(160, vw - 48)), top, maxHeight: below };
+  if (!comp) return under;
+  const r = comp.getBoundingClientRect();
+  // A composer that is there but not laid out (a hidden pane) has no box to anchor to.
+  if (r.width < 1 || r.height < 1) return under;
+  const w = Math.min(Math.max(r.width, MIN_W), Math.max(160, vw - 16));
+  const left = Math.max(8, Math.min(r.left - (w - r.width) / 2, Math.max(8, vw - w - 8)));
+  // Upward from the composer, anchored by its bottom edge. A short catalog must not leave an empty
+  // block between the list and the footer, so there is no floor beyond what the content needs...
+  if (from === 'composer') {
+    const bottom = Math.max(8, vh - r.top + 8);
+    const fits = vh - bottom - hb - 8;
+    // ...but where the composer sits low (the home screen) there is no room for a usable list: it
+    // opens from under the header instead, over the page (the scrim dims it), still in the column.
+    if (fits < MIN_USABLE) return { ...under, left, width: w };
+    return { left, width: w, bottom, maxHeight: fits };
+  }
+  return { left, width: w, top, maxHeight: below };
 }
 
 interface Row {
@@ -68,6 +121,7 @@ function PickerDialog({ state, onClose }: { state: Extract<ModelPickerState, { o
   const session = useSession(initial.sid);
   const config = useConfig();
   const models = useModels();
+  const modelsLoaded = useModelsLoaded();
   const providers = useProviders();
   const pinned = usePinnedModels();
   const drafts = useAttachmentDrafts(target.key);
@@ -287,8 +341,16 @@ function PickerDialog({ state, onClose }: { state: Extract<ModelPickerState, { o
           );
         })}
         {!groups.length ? (
-          <p className="m-0 px-2 py-8 text-center text-sm text-fg-3">
-            {models.length ? `No models match${query ? ` “${query}”` : ' this filter'}.` : 'No models yet. Add a provider key in Settings › Providers, then refresh.'}
+          <p role="status" className="m-0 flex items-center justify-center gap-2 px-2 py-8 text-center text-sm text-fg-3">
+            {!modelsLoaded ? (
+              <>
+                <Spinner size={14} decorative /> Loading models…
+              </>
+            ) : models.length ? (
+              `No models match${query ? ` “${query}”` : ' this filter'}.`
+            ) : (
+              'No models yet. Add a provider key in Settings › Providers, then refresh.'
+            )}
           </p>
         ) : null}
       </div>

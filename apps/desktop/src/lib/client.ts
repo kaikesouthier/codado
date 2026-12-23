@@ -33,6 +33,7 @@ import {
   type Delivery,
   type Message,
   type MessageId,
+  type ModelInfo,
   type OptionalCommand,
   type QueuedMessage,
   type SendResult,
@@ -476,7 +477,11 @@ export class Client {
     for (const [sid, e] of this.s.sessions) if (e.history === 'full') this.s.beginHistoryLoad(sid);
     const d = this.conn?.info.daemon;
     const key = d ? `${d.pid}:${d.started_at}:${d.version}` : null;
-    if (key && this.daemonKey && key !== this.daemonKey) this.s.resetFeatures();
+    if (key && this.daemonKey && key !== this.daemonKey) {
+      this.s.resetFeatures();
+      // Another daemon's catalog is not this one's: the picker says it is loading until it answers.
+      this.s.resetModels();
+    }
     if (key) this.daemonKey = key;
     try {
       // Each result is applied as soon as it arrives (in the microtask right after its frame), so
@@ -583,11 +588,22 @@ export class Client {
   }
 
   private async refreshModelsQuietly(): Promise<void> {
+    const gen = this.connGen;
     try {
-      this.s.setModels(await this.call({ type: 'list_models' }));
+      const models = await this.call({ type: 'list_models' });
+      // A list from the daemon before a reconnect is not this daemon's catalog.
+      if (gen === this.connGen) this.s.setModels(models);
     } catch {
       /* next resync */
     }
+  }
+
+  /** Re-fetch live model lists; a list that answers after a reconnect is dropped. */
+  async refreshModels(): Promise<ModelInfo[]> {
+    const gen = this.connGen;
+    const models = await this.call({ type: 'refresh_models' });
+    if (gen === this.connGen) this.s.setModels(models);
+    return models;
   }
 
   private scheduleUsageRefresh(): void {

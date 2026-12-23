@@ -639,7 +639,7 @@ export interface SafetyConfig {
   weakening: SafetyAction;
   credentials: SafetyAction;
   hidden: SafetyAction;
-  /** In `auto`, a hit whose category asks waits for the user instead of being refused. */
+  /** In `auto`, a hit whose category asks stops and waits for the user instead of running with a note. */
   auto_waits: boolean;
   /** After a turn used untrusted content, `note` and `off` act as `ask` for the rest of it. */
   tighten_after_untrusted: boolean;
@@ -708,7 +708,7 @@ export interface Limits {
   max_subagents: number;
   /** How deep agents may nest: 1 (default) = agents cannot start agents. */
   max_agent_depth: number;
-  /** Turns an agent report may start in its parent per user message (default 6). */
+  /** Turns an agent report may start in its parent per user message (default 64). */
   agent_wakes: number;
 }
 

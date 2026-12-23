@@ -4,7 +4,7 @@
 //! `.git` is skipped).
 
 use crate::access::WalkFilter;
-use crate::grep::{walk_builder, walk_threads};
+use crate::grep::{walk_builder, walk_share};
 use ignore::WalkState;
 use std::path::Path;
 use std::sync::Mutex;
@@ -42,7 +42,8 @@ pub fn list_tree(root: &Path, filter: WalkFilter, cap: usize, cancel: &Cancellat
     let count = AtomicUsize::new(0);
     let truncated = AtomicBool::new(false);
     let mut wb = walk_builder(root, true, false, filter);
-    wb.threads(walk_threads());
+    let share = walk_share();
+    wb.threads(share.threads);
     wb.build_parallel().run(|| {
         let (entries, count, truncated) = (&entries, &count, &truncated);
         Box::new(move |entry| {

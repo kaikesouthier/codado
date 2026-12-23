@@ -534,7 +534,11 @@ pub struct Limits {
     /// tree-wide `max_subagents` budget is the real limit; this is a sanity bound on the shape.
     pub max_agent_depth: u32,
     /// Turns an agent's report may start in its idle parent per user message (the count resets
-    /// when the user writes). Beyond it a report waits in the parent's queue like any note.
+    /// when the user writes). Beyond it a report waits in the parent's queue like any note. A
+    /// large orchestration wakes the parent once per batch of reports (a report that arrives while
+    /// a turn runs is steered into it), so this is a loop bound, not a work bound: keep it well
+    /// above the few turns a small task takes, so agents finishing one after another do not leave
+    /// the parent asleep until the user writes again.
     pub agent_wakes: u32,
 }
 
@@ -555,7 +559,7 @@ impl Default for Limits {
             max_output_tokens: None,
             max_subagents: 4,
             max_agent_depth: 3,
-            agent_wakes: 6,
+            agent_wakes: 64,
         }
     }
 }

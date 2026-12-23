@@ -6,3 +6,7 @@
 # go back to link.exe (changing the linker rebuilds everything once).
 [target.x86_64-pc-windows-msvc]
 linker = "rust-lld"
+# Link the C runtime statically: the default links VCRUNTIME140.dll, which a fresh Windows install
+# does not have (it comes with the Visual C++ Redistributable), so codado.exe silently fails to
+# start there. With it, codado.exe needs only what Windows itself ships.
+rustflags = ["-C", "target-feature=+crt-static"]

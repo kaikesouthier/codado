@@ -5,6 +5,51 @@ and versions follow [Semantic Versioning](https://semver.org/) (see [docs/VERSIO
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-23
+
+### Changed
+
+- **Safety limits note in Auto instead of refusing.** In `Auto`, a call a safety limit would ask
+  about (`Ask`, the default for most categories) now runs and is noted: the tool card and the
+  model's output say so, and the session is no longer stopped or left without the step, so
+  ordinary work such as `chmod` on a test folder, `scp` to a new host or writing `~/.ssh/config`
+  does not stall an unattended run. `Refuse` still stops the call in every mode, codado's own
+  guards (its settings, data and keys) still refuse in `Auto`, and "Wait for me in Auto"
+  (`[safety] auto_waits`) still asks and waits. In the ask modes nothing changes: an ask is an
+  allow-once prompt. Stricter after outside content also only notes in `Auto`.
+- **Browser checks are tried as a page opens.** When a page the agent opens greets it with a
+  "verify you are human" checkbox, codado tries it for free at once, with real input as soon as the
+  box is drawn, instead of waiting for the model to ask. A picture challenge is still left to you or
+  the paid service. The browser also no longer reports itself as automated (`navigator.webdriver`),
+  which made such checks fail even when you clicked them yourself.
+
+### Fixed
+
+- **The Windows daemon runs on a fresh PC.** `codado.exe` linked the Visual C++ runtime
+  dynamically, so on a Windows install without the VC++ Redistributable (no `VCRUNTIME140.dll`) it
+  failed to load and the app could not start the daemon. The Windows build now links the C runtime
+  statically and needs only what Windows itself ships.
+- **Agents in a large run keep reporting to the lead without the user writing again.** The wake
+  budget (`limits.agent_wakes`, report-started turns per user message) defaulted to 6, and each
+  agent finishing on its own woke the lead once, so a big orchestration's later reports queued
+  until the user sent a message. The default is now 64 (still a loop bound, and still settable in
+  `config.toml`); an agent's report that arrives while a turn runs was already steered into it and
+  still is.
+- **Browser fixes.** A document that is not `http` or `https` (a `blob:` frame) is no longer
+  refused by the URL rules, and a screenshot falls back to the page's own view when the window's
+  surface is not drawing. A headless browser can draw with WebGL without a GPU, which it needs on a
+  machine with no graphics card, and a call no longer waits out a page's own polling before it goes
+  on.
+- **The model picker stays on the composer.** Opening it from a composer or the header could keep
+  the default centred placement (both a `top` and a `bottom`, and a leftover translate), which
+  squeezed or shifted the list; it is now placed from the column it belongs to, and re-measured.
+  While the daemon has not listed its models yet it says "Loading models…" instead of "No models
+  yet", and fills in as the catalog arrives.
+- **The command palette never offers the previous query's sessions.** While a new search loaded,
+  the old hits stayed on screen, and Enter could open a session that did not match what was typed.
+- **"Jump to latest" only when there is something to jump to.** A view nudged just off the end
+  while a turn streamed kept the pill on screen; it now needs to be really away from the end.
+
 ## [0.6.0] - 2026-12-15
 
 ### Added

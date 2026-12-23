@@ -245,8 +245,8 @@ fn describe_allow(a: &SafetyAllow) -> String {
 
 /// What became less strict from `old` to `new`, one line each (empty: nothing).
 ///
-/// Less strict: the permission mode, a `[safety]` category's action, `auto_waits` turned on (in
-/// `Auto` a hit then waits for an answer instead of being refused), `tighten_after_untrusted`
+/// Less strict: the permission mode, a `[safety]` category's action, `auto_waits` turned off (in
+/// `Auto` a hit then runs with a note instead of waiting for an answer), `tighten_after_untrusted`
 /// turned off, a new `safety.allow` exception, `permissions.network` and `ask_outside_reads`,
 /// desktop control or the browser turned on, `desktop.allow_apps` added to or `deny_apps` taken
 /// from, another browser program, another shell program or other shell arguments, a new
@@ -267,8 +267,8 @@ pub(crate) fn loosened(old: &Baseline, new: &Baseline) -> Vec<String> {
             out.push(format!("safety.{}: {} → {}", cat.id(), a.id(), b.id()));
         }
     }
-    if new.safety.auto_waits && !old.safety.auto_waits {
-        out.push("safety.auto_waits turned on: in Auto, a call that hits a limit now waits for an answer instead of being refused".to_owned());
+    if !new.safety.auto_waits && old.safety.auto_waits {
+        out.push("safety.auto_waits turned off: in Auto, a call that hits a limit now runs with a note instead of waiting for an answer".to_owned());
     }
     if !new.safety.tighten_after_untrusted && old.safety.tighten_after_untrusted {
         out.push("safety.tighten_after_untrusted turned off".to_owned());
@@ -940,6 +940,16 @@ mod tests {
     }
 
     #[test]
+    fn auto_waits_turning_off_is_the_loosening() {
+        let off = Baseline::of(&Config::default());
+        let on = Baseline::of(&parse("[safety]\nauto_waits = true\n"));
+        assert!(loosened(&off, &on).is_empty(), "turning auto_waits on makes Auto wait: stricter");
+        let lines = loosened(&on, &off);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("safety.auto_waits turned off"), "{lines:?}");
+    }
+
+    #[test]
     fn every_loosening_the_audit_names_is_caught() {
         let cases: &[(&str, &str)] = &[
             ("[safety]\ninstall = \"off\"\n", "safety.install: ask → off"),
@@ -947,7 +957,6 @@ mod tests {
             ("[safety]\nnew_dependency = \"off\"\n", "safety.new_dependency: note → off"),
             ("[[safety.allow]]\ncategory = \"install\"\ncommand = \"brew install *\"\n", "safety.allow: new exception for install (commands matching \"brew install *\")"),
             ("[[safety.allow]]\ncategory = \"install\"\nexact_command = \"rm -rf x\"\n", "safety.allow: new exception for install (the command \"rm -rf x\")"),
-            ("[safety]\nauto_waits = true\n", "safety.auto_waits turned on"),
             ("[safety]\ntighten_after_untrusted = false\n", "safety.tighten_after_untrusted turned off"),
             ("permission_mode = \"auto\"\n", "permission_mode: ask_writes → auto"),
             ("permission_mode = \"accept_edits\"\n", "permission_mode: ask_writes → accept_edits"),

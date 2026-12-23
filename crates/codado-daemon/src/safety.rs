@@ -373,12 +373,17 @@ mod tests {
         let call = json!({"command": "scp tools/deploy.sh deploy.example.com:/srv/"});
         let passed = run(&known, call.clone());
         assert!(passed.verdict.is_none() && passed.report.is_none(), "{:?}", passed.report);
-        assert_eq!(run(&SafetyInput::default(), call).verdict, Some(cls::Verdict::Refuse), "no known hosts: stopped as before");
-        // A secret still stops, and so does a file of another `workdir`.
-        assert_eq!(run(&known, json!({"command": "scp .env deploy.example.com:/srv/"})).verdict, Some(cls::Verdict::Refuse));
+        // In `auto` a hit whose category is `ask` runs with a note (not stopped as it used to be).
+        let unknown = run(&SafetyInput::default(), call);
+        assert_eq!(unknown.verdict, Some(cls::Verdict::Note), "no known hosts: noted in Auto");
+        assert!(unknown.report.is_some());
+        // A secret, and a file of another `workdir`, are flagged too (and noted in auto).
+        let secret = run(&known, json!({"command": "scp .env deploy.example.com:/srv/"}));
+        assert_eq!(secret.verdict, Some(cls::Verdict::Note));
+        assert!(secret.report.is_some());
         let other = dir.path().join("other");
         let away = run(&known, json!({"command": "scp notes.txt deploy.example.com:/srv/", "workdir": other.to_string_lossy()}));
-        assert_eq!(away.verdict, Some(cls::Verdict::Refuse));
+        assert_eq!(away.verdict, Some(cls::Verdict::Note));
         let summary = &away.report.unwrap().hits[0].summary;
         assert!(summary.contains("outside the workspace"), "{summary}");
     }
