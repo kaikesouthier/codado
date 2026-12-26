@@ -62,6 +62,7 @@ import { decideWindowChrome, isTrustedSender, overlayColors, parseArgvCommand, r
 import { SettingsStore } from './settings';
 import { DaemonLink } from './transport';
 import { appIcon, AppTray, type BadgeCounts } from './tray';
+import { fetchWithoutRedirects } from './net-fetch';
 import { Updater } from './updater';
 import { DEFAULT_FEED_URL, feedUrl, FEED_URL_ENV, installTarget } from './updates';
 import { fitBounds, readWindowState, settleBounds, trackWindowState } from './window-state';
@@ -174,7 +175,7 @@ function start(): void {
   const updater = new Updater({
     currentVersion: app.getVersion(),
     feedUrl: releaseList,
-    fetch: (url, init) => net.fetch(url, init),
+    fetch: fetchWithoutRedirects((options) => net.request(options)),
     target: installTarget({ platform: process.platform, arch: process.arch, isPackaged: app.isPackaged, execPath: process.execPath, env: process.env }),
     arch: process.arch,
     workDir: path.join(app.getPath('temp'), 'codado-update'),

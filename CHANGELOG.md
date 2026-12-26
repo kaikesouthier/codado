@@ -5,7 +5,22 @@ and versions follow [Semantic Versioning](https://semver.org/) (see [docs/VERSIO
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-26
+
+### Fixed
+
+- **Updating from inside the app works.** In every version up to 0.7.0, "Install and restart" failed with
+  "Redirect was cancelled". Those versions cannot repair themselves: download this one once from the
+  releases page and run it over the old one. Your chats and settings stay.
+
 ## [0.7.0] - 2026-12-26
+
+### Known problem
+
+- **"Install and restart" under Updates fails** with "Redirect was cancelled", in this version and every
+  one before it. Download 0.7.1 or later once from the
+  [releases page](https://github.com/kaikesouthier/codado/releases/latest) and run it over this one; your
+  chats and settings stay. Updating from inside the app works from 0.7.1 on.
 
 ### Added
 

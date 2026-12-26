@@ -12,7 +12,7 @@
  * The new app hands the running daemon over (`codado upgrade`, main.ts) and reads
  * `update-pending.json` to tell the user what happened.
  *
- * No Electron imports: main passes `net.fetch`, the installer launch and the relaunch in, and vitest
+ * No Electron imports: main passes the fetch (net-fetch.ts), the installer launch and the relaunch in, and vitest
  * drives the class against a local fake release server. Lane "shell".
  */
 import { createHash } from 'node:crypto';
@@ -29,7 +29,7 @@ export interface UpdaterOptions {
   currentVersion: string;
   /** `feedUrl()` of updates.ts. */
   feedUrl: string;
-  /** `net.fetch` in the app (Chromium's stack: the system proxy applies); global fetch in tests. */
+  /** `fetchWithoutRedirects(net.request)` in the app (Chromium's stack: the system proxy applies); global fetch in tests. */
   fetch: FetchLike;
   target: InstallTarget;
   /** `process.arch`. */
@@ -467,33 +467,27 @@ export class Updater {
 
   /**
    * GET following at most 5 redirects, each to an allowed address (https, or http to this
-   * computer). A fetch that hides redirects (an opaque one) is asked again following them, and its
-   * final address is checked when it says.
+   * computer). The fetch must show a redirect as the 3xx it is (`fetchWithoutRedirects` in the app).
    */
   private async get(url: string, headers: Record<string, string> = {}, signal?: AbortSignal): Promise<Response> {
     const ctl = signal ? null : new AbortController();
     const timer = ctl ? setTimeout(() => ctl.abort(), this.o.timeoutMs ?? 30_000) : undefined;
-    const init = (redirect: RequestRedirect): RequestInit => ({
+    const init: RequestInit = {
       method: 'GET',
-      redirect,
+      redirect: 'manual',
       headers: { 'User-Agent': `codado-desktop/${this.o.currentVersion}`, ...headers },
       signal: signal ?? ctl!.signal,
-    });
+    };
     try {
       let at = url;
       for (let hop = 0; ; hop++) {
         if (!isAllowedUrl(at)) throw new UpdateError(`refusing ${originOf(at)}: updates are only downloaded over https`);
         let res: Response;
         try {
-          res = await this.o.fetch(at, init('manual'));
+          res = await this.o.fetch(at, init);
         } catch (e) {
           if ((signal ?? ctl!.signal).aborted) throw new UpdateError(`${originOf(at)} did not answer in time`);
           throw new UpdateError(`cannot reach ${originOf(at)}: ${message(e)}`);
-        }
-        if (res.type === 'opaqueredirect' || res.status === 0) {
-          res = await this.o.fetch(at, init('follow'));
-          if (res.url && !isAllowedUrl(res.url)) throw new UpdateError(`refusing ${originOf(res.url)}: updates are only downloaded over https`);
-          return res;
         }
         const location = res.status >= 300 && res.status < 400 ? res.headers.get('location') : null;
         if (!location) return res;

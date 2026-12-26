@@ -13,4 +13,4 @@ body:
     id: setup
     attributes:
       label: Your setup, if you know it
-      placeholder: codado 0.7.0, Windows 11, a local model in Ollama
+      placeholder: codado 0.7.1, Windows 11, a local model in Ollama
