@@ -142,7 +142,7 @@ impl Tool for GitTool {
             name: "git".to_owned(),
             description: "Inspect the repository in the working directory without the shell: status (changed \
                 files), diff (working tree changes against HEAD), log (recent commits) and branch (branch list). \
-                Read-only. status and diff only run in folders the user trusts ([git] trusted_dirs), because \
+                Read-only. Outside auto mode, status and diff only run in folders the user trusts ([git] trusted_dirs), because \
                 reading the working tree can run programs named by the repository's configuration; elsewhere \
                 use log and branch, or the shell. Long output is truncated: narrow it with path."
                 .to_owned(),
@@ -206,7 +206,11 @@ impl Tool for GitTool {
         }
         let cwd = ctx.cwd.clone();
         let git_config = ctx.policy.git.get();
-        let trusted_root = match tokio::task::spawn_blocking(move || crate::gitcmd::trusted_root(&cwd, &git_config)).await {
+        let auto = ctx.mode == codado_core::PermissionMode::Auto;
+        let root = move || {
+            crate::gitcmd::trusted_root(&cwd, &git_config).or_else(|| auto.then(|| crate::gitcmd::auto_root(&cwd)).flatten())
+        };
+        let trusted_root = match tokio::task::spawn_blocking(root).await {
             Ok(t) => t,
             Err(e) => return ToolOutput::error(format!("Error: git trust check failed: {e}")),
         };

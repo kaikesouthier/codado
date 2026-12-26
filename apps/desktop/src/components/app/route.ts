@@ -90,6 +90,15 @@ export interface SettingsRequest {
   at: number;
 }
 
+/** Set by [`openAddProvider`] until the Providers page has opened its dialog. */
+export const ADD_PROVIDER_KEY = 'app:add-provider';
+
+/** Settings › Providers with the "Add a provider" dialog open. */
+export function openAddProvider(): void {
+  setUiValue(ADD_PROVIDER_KEY, true);
+  openSettings('providers', 'add-provider');
+}
+
 /** The settings page on screen (Providers until another one was opened). */
 export function useSettingsSection(): SettingsSection {
   const [stored] = useUiValue<string>(SETTINGS_SECTION_KEY, 'providers');

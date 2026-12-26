@@ -30,6 +30,7 @@ mod safety;
 mod server;
 mod session;
 mod settings;
+mod situation;
 mod turn;
 mod util;
 pub mod watchguard;

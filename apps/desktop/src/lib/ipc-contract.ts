@@ -127,6 +127,8 @@ export interface WindowState {
   maximized: boolean;
   focused: boolean;
   fullscreen: boolean;
+  /** Hidden (closed into the tray) or minimized: `document.visibilityState` stays visible then. */
+  hidden?: boolean;
 }
 
 export interface TitleBarOverlayColors {
@@ -181,6 +183,12 @@ export interface AppSettings {
   browserPane: BrowserPanePreference;
   /** Settings › Daemon & about › Updates: look for a newer release at start-up and every 6 hours. */
   checkForUpdates: boolean;
+  /** Settings › Notifications: closing the window leaves the app in the tray, so it can still notify. */
+  keepInTray: boolean;
+  /** Settings › Notifications: the computer does not go to sleep while a session runs (on mains power). */
+  keepAwake: boolean;
+  /** The user was told once that closing the window leaves the app in the tray. */
+  trayHintShown: boolean;
 }
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
@@ -203,6 +211,9 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   lastSessionId: null,
   browserPane: 'app',
   checkForUpdates: true,
+  keepInTray: true,
+  keepAwake: true,
+  trayHintShown: false,
 };
 
 /** Commands the shell sends to the renderer (tray menu, notification click, single-instance argv). */

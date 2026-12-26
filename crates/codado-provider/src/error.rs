@@ -47,6 +47,37 @@ pub(crate) const GLM_TERMINAL_CODES: &[&str] = &[
 pub(crate) const DEFAULT_RETRY_STATUSES: &[u16] = &[408, 429, 500, 502, 503, 504];
 
 impl ProviderError {
+    /// Whether the provider (or the network) is unavailable for now, so the same request can work
+    /// later: a lost connection, a stalled answer, an overloaded or failing server, a rate limit.
+    /// Not a refusal of the request, a wrong key, or an exhausted quota or balance.
+    pub fn is_outage(&self) -> bool {
+        if self.is_context_overflow() {
+            return false;
+        }
+        match self {
+            Self::Network(_) | Self::IdleTimeout => true,
+            Self::Http { status, code, message, .. } => {
+                if let Some(retryable) = code.as_deref().and_then(business_code_retryable) {
+                    return retryable;
+                }
+                let text = format!("{} {message}", code.as_deref().unwrap_or("")).to_ascii_lowercase();
+                if ["insufficient_quota", "quota", "balance", "billing", "credit"].iter().any(|w| text.contains(w)) {
+                    return false;
+                }
+                *status == 529 || DEFAULT_RETRY_STATUSES.contains(status)
+            }
+            // An error sent in the middle of an answer has no status, only its text.
+            Self::Stream(message) => {
+                let m = message.to_ascii_lowercase();
+                ["interrupted the generation (finish_reason", "ended without any output", "provider returned error", "overloaded", "server error", "server_error", "temporarily", "unavailable", "try again", "timed out", "timeout", "rate limit", "rate_limit"]
+                    .iter()
+                    .any(|w| m.contains(w))
+                    && !["quota", "balance", "billing", "credit"].iter().any(|w| m.contains(w))
+            }
+            _ => false,
+        }
+    }
+
     /// Whether retrying the same request could succeed (only used before the first byte).
     pub fn is_retryable(&self) -> bool {
         match self {
@@ -176,6 +207,40 @@ pub(crate) fn business_code_retryable(code: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_provider_that_is_down_for_now_is_an_outage() {
+        let http = |status, code: Option<&str>, message: &str| ProviderError::Http { status, code: code.map(Into::into), message: message.into(), retry_after: None };
+        for e in [
+            ProviderError::Network("refused".into()),
+            ProviderError::IdleTimeout,
+            http(503, None, "try later"),
+            http(529, None, "overloaded"),
+            http(429, None, "slow down"),
+            http(429, Some("1302"), "too many requests"),
+            ProviderError::Stream("the provider interrupted the generation (finish_reason insufficient_system_resource)".into()),
+            ProviderError::Stream("Provider returned error (code 502)".into()),
+            ProviderError::Stream("The engine is currently overloaded".into()),
+        ] {
+            assert!(e.is_outage(), "{e}");
+        }
+        for e in [
+            http(400, None, "bad request"),
+            http(500, None, "the request exceeds the available context size"),
+            http(401, None, "wrong key"),
+            http(402, None, "Insufficient Balance"),
+            http(429, Some("insufficient_quota"), "You exceeded your current quota"),
+            http(429, Some(GLM_TERMINAL_CODES[0]), "account locked"),
+            ProviderError::Config("no key".into()),
+            ProviderError::Cancelled,
+            ProviderError::Stream(GARBLED_OUTPUT_MESSAGE.into()),
+            ProviderError::Stream(GARBLED_REPETITION_MESSAGE.into()),
+            ProviderError::Stream("invalid tool schema".into()),
+            ProviderError::Stream("the conversation no longer fits the model's context window (finish_reason model_context_window_exceeded)".into()),
+        ] {
+            assert!(!e.is_outage(), "{e}");
+        }
+    }
 
     fn http(status: u16, code: Option<&str>) -> ProviderError {
         ProviderError::Http { status, code: code.map(str::to_owned), message: "m".into(), retry_after: None }

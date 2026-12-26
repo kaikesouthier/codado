@@ -20,7 +20,8 @@ keys, MCP servers, and where codado keeps things.
    It installs per user (default `%LOCALAPPDATA%\Programs\codado-desktop`) and needs no admin rights. It is
    not code-signed yet, so SmartScreen warns: choose "More info", then "Run anyway".
 2. Open **codado**. The app starts the daemon by itself (the `codado.exe` bundled in the install
-   folder) and leaves it running when you close the window.
+   folder). When you close the window, the app stays in the tray to notify you (Settings ›
+   Notifications), and the daemon keeps your sessions running either way.
 3. In **Settings › Providers**, paste a key for DeepSeek, GLM or OpenRouter, or press **Add
    provider** for any other service or a local model server. Add a search key in **Settings › Web
    search**. Pick a project folder on Home and send a message.

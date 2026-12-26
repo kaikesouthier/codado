@@ -13,16 +13,18 @@ pub const LOADED_SECRETS_VAR: &str = "CODADO_LOADED_SECRETS";
 pub const ENV_FILE_VAR: &str = "CODADO_ENV_FILE";
 
 /// Loads `config_dir/config.toml` (missing file = defaults; parse errors are returned), then
-/// loads `config_dir/.env` and `$CODADO_ENV_FILE` into the process environment WITHOUT
-/// overriding variables that are already set.
+/// loads `config_dir/.env` and `$CODADO_ENV_FILE` into the process environment. Variables that are
+/// already set stay as they are, except for the keys in `config_dir/.env`: that is where codado
+/// saves a key the user enters, and an old one in the system's environment must not come back
+/// at the next start (see [`is_saved_key`]).
 pub fn load(config_dir: &Path) -> anyhow::Result<Config> {
     let config = load_config_file(&config_dir.join("config.toml"))?;
 
     let mut set = Vec::new();
     tighten_env_file(&config_dir.join(".env"));
-    set.extend(load_env_file(&config_dir.join(".env"), false)?);
+    set.extend(load_env_file(&config_dir.join(".env"), false, |name| is_saved_key(name, &config))?);
     if let Some(extra) = std::env::var_os(ENV_FILE_VAR).filter(|v| !v.is_empty()) {
-        set.extend(load_env_file(Path::new(&extra), true)?);
+        set.extend(load_env_file(Path::new(&extra), true, |_| false)?);
     }
     record_loaded(&set);
     Ok(config)
@@ -169,9 +171,23 @@ fn tighten_env_file(path: &Path) -> Option<u32> {
     }
 }
 
-/// Loads one .env file into the environment without overriding existing variables and returns
-/// the names it set. A missing file is an error only when `required`.
-fn load_env_file(path: &Path, required: bool) -> anyhow::Result<Vec<String>> {
+/// Whether a variable of codado's own `.env` holds a key or token (by its name, or because a
+/// provider names it in `api_key_env`), so that its value there wins over the environment's.
+/// Anything else in the file (a proxy, a path) still gives way to the environment.
+fn is_saved_key(name: &str, config: &Config) -> bool {
+    let upper = name.to_ascii_uppercase();
+    ["_KEY", "_TOKEN", "_SECRET"].iter().any(|s| upper.ends_with(s))
+        || upper.starts_with("CODADO_MCP_")
+        || config.providers.values().filter_map(|p| p.api_key_env.as_deref()).any(|v| {
+            let v = v.trim();
+            if cfg!(windows) { v.eq_ignore_ascii_case(name) } else { v == name }
+        })
+}
+
+/// Loads one .env file into the environment and returns the names it set. A variable that is
+/// already set is replaced only when `wins` says so and the file's value is not empty. A missing
+/// file is an error only when `required`.
+fn load_env_file(path: &Path, required: bool, wins: impl Fn(&str) -> bool) -> anyhow::Result<Vec<String>> {
     let text = match std::fs::read(path) {
         Ok(bytes) => String::from_utf8(bytes)
             .with_context(|| format!("{} is not valid UTF-8", path.display()))?,
@@ -180,7 +196,8 @@ fn load_env_file(path: &Path, required: bool) -> anyhow::Result<Vec<String>> {
     };
     let mut set = Vec::new();
     for (key, value) in parse_env_file(&text) {
-        if std::env::var_os(&key).is_some() {
+        let current = std::env::var_os(&key);
+        if current.is_some() && (value.trim().is_empty() || !wins(&key)) {
             continue;
         }
         // `set_var` panics on a NUL byte (and the panic message prints the whole value) and the
@@ -193,6 +210,9 @@ fn load_env_file(path: &Path, required: bool) -> anyhow::Result<Vec<String>> {
         // environment accessors synchronize with set_var, and the daemon does not read the
         // environment from foreign (C) code concurrently.
         unsafe { std::env::set_var(&key, &value) };
+        if current.is_some_and(|c| !c.is_empty() && c != *value) {
+            tracing::info!("{key} is also set in the environment; the key saved in {} is used", path.display());
+        }
         set.push(key);
     }
     Ok(set)
@@ -426,7 +446,7 @@ mod tests {
             format!("{nul}=secret-a\0tail\n{long}={}\n{fine}=ok\n", "x".repeat(40_000)),
         )
         .unwrap();
-        let set = load_env_file(&dir.path().join(".env"), false).unwrap();
+        let set = load_env_file(&dir.path().join(".env"), false, |_| false).unwrap();
         assert_eq!(set, vec![fine.clone()]);
         assert!(std::env::var_os(&nul).is_none() && std::env::var_os(&long).is_none());
         assert_eq!(std::env::var(&fine).unwrap(), "ok");
@@ -510,7 +530,7 @@ mod tests {
         // SAFETY: test-only, unique variable names.
         unsafe { std::env::set_var(&preset, "original") };
         std::fs::write(dir.path().join(".env"), format!("{preset}=fromfile\n{fresh}=secret\n")).unwrap();
-        let set = load_env_file(&dir.path().join(".env"), false).unwrap();
+        let set = load_env_file(&dir.path().join(".env"), false, |_| false).unwrap();
         assert_eq!(set, vec![fresh.clone()]);
         assert_eq!(std::env::var(&preset).unwrap(), "original");
         assert_eq!(std::env::var(&fresh).unwrap(), "secret");
@@ -519,9 +539,32 @@ mod tests {
         assert!(loaded.split(',').any(|n| n == fresh), "{loaded}");
         assert!(!loaded.split(',').any(|n| n == preset));
 
-        assert!(load_env_file(&dir.path().join("missing.env"), false).unwrap().is_empty());
-        let err = format!("{:#}", load_env_file(&dir.path().join("missing.env"), true).unwrap_err());
+        assert!(load_env_file(&dir.path().join("missing.env"), false, |_| false).unwrap().is_empty());
+        let err = format!("{:#}", load_env_file(&dir.path().join("missing.env"), true, |_| false).unwrap_err());
         assert!(err.contains("missing.env"), "{err}");
+    }
+
+    #[test]
+    fn a_key_saved_in_codado_wins_over_an_old_one_in_the_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let unique = format!("CODADO_TEST_WINS_{}", std::process::id());
+        let name = |s: &str| format!("{unique}{s}");
+        let (key, named, other, empty) = (name("_API_KEY"), name("_NAMED"), name("_PROXY"), name("_EMPTY_API_KEY"));
+        for v in [&key, &named, &other, &empty] {
+            // SAFETY: test-only, unique variable names.
+            unsafe { std::env::set_var(v, "old") };
+        }
+        std::fs::write(dir.path().join("config.toml"), format!("[providers.x]\nbase_url = \"http://localhost:1/v1\"\napi_key_env = \"{named}\"\n")).unwrap();
+        std::fs::write(dir.path().join(".env"), format!("{key}=\"new\"\n{named}=new\n{other}=new\n{empty}=\n")).unwrap();
+        load(dir.path()).unwrap();
+        let value = |v: &str| std::env::var(v).unwrap();
+        assert_eq!((value(&key), value(&named)), ("new".to_owned(), "new".to_owned()));
+        // Not a key, or nothing saved: the environment's value stays.
+        assert_eq!((value(&other), value(&empty)), ("old".to_owned(), "old".to_owned()));
+        // The replaced ones are kept from child processes like any key codado loaded.
+        let loaded = std::env::var(LOADED_SECRETS_VAR).unwrap();
+        assert!(loaded.split(',').any(|n| n == key) && loaded.split(',').any(|n| n == named), "{loaded}");
+        assert!(!loaded.split(',').any(|n| n == other || n == empty), "{loaded}");
     }
 
     #[test]

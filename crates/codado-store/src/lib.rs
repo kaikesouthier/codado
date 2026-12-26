@@ -228,7 +228,7 @@ fn part_attachments(part: &Part, out: &mut Vec<String>) {
                 out.extend(output.attachments.iter().map(|a| a.id.0.clone()));
             }
         }
-        Part::Text { .. } | Part::Reasoning { .. } | Part::Unknown => {}
+        Part::Text { .. } | Part::Reasoning { .. } | Part::Note { .. } | Part::Unknown => {}
     }
 }
 

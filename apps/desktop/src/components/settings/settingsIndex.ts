@@ -93,6 +93,7 @@ export const SETTINGS_ROWS: readonly SettingsRowEntry[] = [
   { section: 'daemon', row: 'update-status', label: 'Updates', help: 'Is a newer codado released? Install it, check now', keywords: 'update upgrade new version release download install check latest' },
   { section: 'daemon', row: 'update-auto', label: 'Check for updates automatically', help: 'At start-up and every 6 hours', keywords: 'update automatic check auto releases github' },
   { section: 'daemon', row: 'about', label: 'About', help: 'App and daemon versions, platform and protocol', keywords: 'version about platform protocol build commit' },
+  { section: 'daemon', row: 'report', label: 'Report a problem', help: 'Opens the bug form on GitHub, filled in', keywords: 'report problem bug issue github feedback help support' },
   { section: 'appearance', row: 'theme', label: 'Theme', help: 'Ink, Paper or Match system', keywords: 'dark light ink paper system mode colors' },
   { section: 'appearance', row: 'reading-font', label: 'Reading font', help: 'Serif or sans for assistant replies', keywords: 'font serif sans typeface' },
   { section: 'appearance', row: 'reading-size', label: 'Reading size', help: 'Text size of assistant replies', keywords: 'text font size prose' },
@@ -102,8 +103,10 @@ export const SETTINGS_ROWS: readonly SettingsRowEntry[] = [
   { section: 'appearance', row: 'reduce-motion', label: 'Reduce motion', help: 'Stops shimmer, spinners and expand animations', keywords: 'animation motion' },
   { section: 'appearance', row: 'title-bar', label: 'Use system title bar', help: 'The native window frame, from the next time you open the app', keywords: 'window frame native title bar caption' },
   { section: 'notifications', row: 'notify-permission', label: 'Needs permission', help: "Also when focused, if that session isn't on screen", keywords: 'notifications notify permission' },
-  { section: 'notifications', row: 'notify-finished', label: 'Session finished', help: 'Includes cost and files changed', keywords: 'notifications notify done finished' },
-  { section: 'notifications', row: 'notify-errors', label: 'Errors, rate limits and stalls', help: 'Stall = no tokens for 5 minutes while running', keywords: 'notifications notify errors rate limits stalls' },
+  { section: 'notifications', row: 'notify-finished', label: 'Session finished', help: 'Says what it answered, the files it changed and its cost', keywords: 'notifications notify done finished' },
+  { section: 'notifications', row: 'notify-errors', label: 'Errors, rate limits and outages', help: 'Also when a provider stops answering and the session waits for it', keywords: 'notifications notify errors rate limits stalls outage' },
+  { section: 'notifications', row: 'keep-in-tray', label: 'Stay in the tray when the window is closed', help: 'So codado can still notify you', keywords: 'tray background close window quit minimize hide' },
+  { section: 'notifications', row: 'keep-awake', label: 'Keep the computer awake', help: 'While a session is running, not on battery', keywords: 'sleep awake power standby away' },
   { section: 'notifications', row: 'quiet-hours', label: 'Quiet hours', help: 'Permission requests still notify', keywords: 'notifications quiet hours night do not disturb' },
 ];
 

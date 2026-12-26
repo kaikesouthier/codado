@@ -4,6 +4,7 @@ import { getBridge } from '@/lib/bridge';
 import { formatDuration } from '@/lib/format';
 import { BrandMark, Button, Spinner, Switch } from '../common';
 import { configPathHint, knownConfigPath, openConfigFile } from './configFile';
+import { ReportProblemRow } from './ReportProblem';
 import { RestartDaemonRow } from './RestartDaemonRow';
 import { SetRow, SettingsCard, saveSetting } from './SettingsCard';
 import { UpdatesCard } from './UpdatesCard';
@@ -19,7 +20,7 @@ function daemonBuild(build: { commit: string; dirty?: boolean } | null | undefin
 /**
  * Settings › Daemon & about (DESIGN.md §6.19). Card Daemon: Status (connected · pid · uptime ·
  * address), Restart daemon (a live hand-off; see RestartDaemonRow), Resume interrupted turns, Config
- * file. Card Updates (UpdatesCard). Card About: the app and daemon versions, platform and protocol. Sessions live in the daemon,
+ * file. Card Updates (UpdatesCard). Card About: the app and daemon versions, platform and protocol; Report a problem. Sessions live in the daemon,
  * so they keep running when the window closes.
  */
 export function DaemonSection() {
@@ -165,6 +166,7 @@ function AboutCard() {
             .join(' · ')}
         </div>
       </div>
+      <ReportProblemRow os={PLATFORM[bridge.platform] ?? bridge.platform} />
     </SettingsCard>
   );
 }

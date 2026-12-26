@@ -422,7 +422,8 @@ pub(crate) fn ends_turn(messages: &[Message], i: usize) -> bool {
         })
         .collect();
     if calls.is_empty() {
-        return true;
+        // A note after an answer without calls asks the model to go on (`Turn::go_on`).
+        return !m.parts.iter().any(|p| matches!(p, Part::Note { .. }));
     }
     let cut = matches!(m.finish, Some(codado_core::FinishReason::Error | codado_core::FinishReason::Aborted))
         || calls.iter().any(|tc| matches!(tc.state, ToolState::Denied | ToolState::Aborted));
@@ -527,7 +528,14 @@ pub(crate) fn convert(messages: &[Message], ctx: &ConvertCtx<'_>) -> Vec<ChatMes
         if !pinned.is_empty() {
             content.push(ContentPart::Text { text: PINNED_PREAMBLE.to_owned() });
             for mi in pinned {
-                if let ChatMessage::User { content: parts } = convert_user(&messages[mi], mi, None, None, ctx, &plan) {
+                // Its note told the time and context of back then; the request is what matters.
+                let mut request = messages[mi].clone();
+                for p in &mut request.parts {
+                    if matches!(p, Part::Note { .. }) {
+                        *p = Part::Unknown;
+                    }
+                }
+                if let ChatMessage::User { content: parts } = convert_user(&request, mi, None, None, ctx, &plan) {
                     content.extend(parts.into_iter().map(|p| match p {
                         ContentPart::Text { text } if text.chars().count() > PINNED_PART_CHARS => {
                             ContentPart::Text { text: crate::compact::truncate_middle(&text, PINNED_PART_CHARS) }
@@ -646,6 +654,12 @@ fn origin_prefix(origin: &MessageOrigin) -> Option<String> {
     }
 }
 
+/// codado's own note as the model gets it. The text is codado's, with anything quoted in it made
+/// inert where it was written (see `situation`).
+fn note_text(text: &str) -> String {
+    format!("<system-reminder>\n{text}\n</system-reminder>")
+}
+
 fn convert_user(
     m: &Message,
     mi: usize,
@@ -689,6 +703,7 @@ fn convert_user(
                 }
                 content.push(attachment_part(attachment, plan.contains(&(mi, pi, 0)), ctx));
             }
+            Part::Note { text } => content.push(ContentPart::Text { text: note_text(text) }),
             _ => {}
         }
     }
@@ -891,6 +906,7 @@ fn convert_assistant(m: &Message, mi: usize, ctx: &ConvertCtx<'_>, plan: &HashSe
     let mut calls = Vec::new();
     let mut results = Vec::new();
     let mut images = Vec::new();
+    let mut notes = Vec::new();
     for (pi, p) in m.parts.iter().enumerate() {
         match p {
             Part::Reasoning { text: r, .. } => reasoning.push_str(r),
@@ -919,12 +935,27 @@ fn convert_assistant(m: &Message, mi: usize, ctx: &ConvertCtx<'_>, plan: &HashSe
                     }
                 }
             }
+            Part::Note { text } => notes.push(ContentPart::Text { text: note_text(text) }),
             _ => {}
+        }
+    }
+    // Beside tool calls, a note goes at the end of the last result: a user message there would end
+    // the turn for providers that take reasoning back only within one (the earlier steps would lose
+    // theirs, and with it the prefix cache), and some refuse one right after a tool result.
+    if let Some(ChatMessage::Tool { content, .. }) = results.last_mut() {
+        for n in notes.drain(..) {
+            if let ContentPart::Text { text } = n {
+                content.push_str("\n\n");
+                content.push_str(&text);
+            }
         }
     }
     if calls.is_empty() && !has_text {
         // Nothing the model said survives (aborted or failed before any output): sending an
         // empty assistant turn is rejected by some APIs and adds nothing.
+        if !notes.is_empty() {
+            out.push(ChatMessage::User { content: notes });
+        }
         return;
     }
     let same_model = m.model.as_ref() == Some(ctx.model);
@@ -937,6 +968,9 @@ fn convert_assistant(m: &Message, mi: usize, ctx: &ConvertCtx<'_>, plan: &HashSe
     if calls.is_empty() && text.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none() {
         // Neither tool calls nor text survived with meaningful content. Sending an empty assistant
         // turn is rejected by DeepSeek/OpenAI ("model output must contain either output text or tool calls, these cannot both be empty").
+        if !notes.is_empty() {
+            out.push(ChatMessage::User { content: notes });
+        }
         return;
     }
     out.push(ChatMessage::Assistant {
@@ -947,8 +981,8 @@ fn convert_assistant(m: &Message, mi: usize, ctx: &ConvertCtx<'_>, plan: &HashSe
         tool_calls: calls,
     });
     out.extend(results);
-    if !images.is_empty() {
-        let mut content = Vec::with_capacity(images.len() * 2);
+    if !images.is_empty() || !notes.is_empty() {
+        let mut content = Vec::with_capacity(images.len() * 2 + notes.len());
         for (tool, a, planned) in images {
             let a = &AttachmentMeta { name: neutralize_reserved(&a.name).into_owned(), ..a.clone() };
             let note = match ctx.media.get(&a.id).map(Arc::as_ref) {
@@ -970,6 +1004,7 @@ fn convert_assistant(m: &Message, mi: usize, ctx: &ConvertCtx<'_>, plan: &HashSe
             };
             content.push(ContentPart::Text { text: note });
         }
+        content.extend(notes);
         out.push(ChatMessage::User { content });
     }
 }

@@ -327,6 +327,11 @@ pub enum Part {
     Attachment {
         attachment: AttachmentMeta,
     },
+    /// What codado tells the model beside the message (the time, how full its context is, what
+    /// changed). Not part of what anyone said: clients do not show it.
+    Note {
+        text: String,
+    },
     #[serde(other)]
     Unknown,
 }

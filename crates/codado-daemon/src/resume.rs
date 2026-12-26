@@ -101,7 +101,9 @@ pub(crate) fn fix_messages(messages: &mut [Message], resume: bool) -> Fix {
     }
     let aborted_call = last.parts.iter().any(|p| matches!(p, Part::ToolCall(tc) if tc.state == ToolState::Aborted));
     fix.cut_off |= unfinished || stopped || aborted_call;
-    fix.continue_turn = has_calls || unfinished || stopped;
+    // A note after an answer without calls asked the model to go on (`Turn::go_on`).
+    let asked_on = last.parts.iter().any(|p| matches!(p, Part::Note { .. }));
+    fix.continue_turn = has_calls || unfinished || stopped || asked_on;
     fix
 }
 
@@ -267,6 +269,14 @@ mod tests {
         let fix = fix_messages(&mut msgs, true);
         assert!(fix.continue_turn, "the user message still waits for its answer");
         assert_eq!(msgs[1], failed, "the discarded answer is left as it is");
+    }
+
+    #[test]
+    fn an_answer_asked_to_go_on_continues() {
+        let said = Part::Text { text: "part one".into() };
+        let note = Part::Note { text: "go on".into() };
+        assert!(fix_messages(&mut [assistant(vec![said.clone(), note], Some(FinishReason::Length))], true).continue_turn);
+        assert!(!fix_messages(&mut [assistant(vec![said], Some(FinishReason::Stop))], true).continue_turn);
     }
 
     #[test]

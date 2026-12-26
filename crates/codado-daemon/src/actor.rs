@@ -159,6 +159,29 @@ struct RunningCompaction {
     reply: CompactReply,
 }
 
+/// Queues a note for the model naming background jobs codado stopped: it still believes they run.
+fn queue_jobs_note(shared: &SessionShared, jobs: &[codado_tools::JobInfo], why: &str) {
+    if jobs.is_empty() {
+        return;
+    }
+    let list: Vec<String> = jobs
+        .iter()
+        .take(10)
+        .map(|j| format!("{} (`{}`)", j.id, j.command.lines().next().unwrap_or("").chars().take(200).collect::<String>()))
+        .collect();
+    let mut g = shared.lock();
+    g.session.queued.push(QueuedMessage {
+        id: codado_core::MessageId::new(),
+        text: format!("{why}: {}. Start them again if they are still needed.", list.join(", ")),
+        attachments: Vec::new(),
+        delivery: Delivery::Steer,
+        origin: MessageOrigin::System,
+        created_at: codado_core::now_ms(),
+        client_msg_id: None,
+    });
+    g.upserted();
+}
+
 struct Stopping {
     mode: ShutdownMode,
     replies: Vec<oneshot::Sender<()>>,
@@ -246,6 +269,9 @@ impl Actor {
             if !self.busy()
                 && let Some(stopping) = self.stopping.take()
             {
+                // Only now: a turn that went on until here still had them.
+                let jobs = self.hub.jobs.running(&self.shared.id);
+                queue_jobs_note(&self.shared, &jobs, "codado restarted, which stopped these background jobs");
                 self.persist().await;
                 self.hub.remove_actor(&self.shared);
                 for r in stopping.replies {
@@ -429,6 +455,7 @@ impl Actor {
         if mode == PermissionMode::ReadOnly && before != PermissionMode::ReadOnly {
             let stopped = self.hub.jobs.kill_running(&self.shared.id).await;
             if !stopped.is_empty() {
+                queue_jobs_note(&self.shared, &stopped, "The session became read-only, which stopped these background jobs");
                 self.notice(
                     NoticeLevel::Warn,
                     format!(
@@ -598,6 +625,7 @@ impl Actor {
                 headers.push(codado_core::Message { parts: Vec::new(), ..m.clone() });
             }
             if !headers.is_empty() {
+                crate::situation::forget(&mut g.session.meta);
                 let message_ids = headers.iter().map(|h| h.id.clone()).collect();
                 g.emit(Event::MessagesDiscarded { session_id: self.shared.id.clone(), message_ids, removed_at: None });
             }
@@ -680,6 +708,7 @@ impl Actor {
             if summary_reset {
                 forks::reset_summary(&mut g);
             }
+            crate::situation::forget(&mut g.session.meta);
             g.session.queued.extend(note);
             if g.session.status != SessionStatus::Idle {
                 g.set_status(SessionStatus::Idle);
@@ -741,6 +770,7 @@ impl Actor {
             if summary_reset {
                 forks::reset_summary(&mut g);
             }
+            crate::situation::forget(&mut g.session.meta);
             let ids: Vec<MessageId> = headers.iter().map(|h| h.id.clone()).collect();
             g.emit(Event::MessagesRestored { session_id: self.shared.id.clone(), message_ids: ids.clone() });
             let context_tokens = {
@@ -975,6 +1005,9 @@ impl Actor {
                 }
                 g.touch();
                 g.upserted();
+                if (model_changed || effort_changed) && let Some(t) = &self.turn {
+                    t.ctl.model_changed.notify_waiters();
+                }
                 let _ = reply.send(Ok(()));
             }
             ActorCmd::SetMode { mode, reply } => {

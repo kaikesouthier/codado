@@ -611,13 +611,23 @@ fn finished(session: &Session) -> bool {
 /// The agent's final message and how its last turn ended.
 fn last_outcome(g: &Guard<'_>) -> (Outcome, Option<String>) {
     let last = g.messages.iter().rev().find(|m| m.role == Role::Assistant && !m.discarded);
-    let text = last.and_then(|m| {
-        let t: Vec<&str> = m.parts.iter().filter_map(|p| match p {
+    // An answer cut off at the output limit goes on in the next message (`Turn::go_on`): the
+    // earlier pieces belong to it.
+    let mut pieces: Vec<&str> = Vec::new();
+    let goes_on = |m: &Message| {
+        m.parts.iter().any(|p| matches!(p, Part::Note { .. })) && !m.parts.iter().any(|p| matches!(p, Part::ToolCall(_)))
+    };
+    for (i, m) in g.messages.iter().rev().filter(|m| !m.discarded).skip_while(|m| m.role != Role::Assistant).enumerate() {
+        if m.role != Role::Assistant || (i > 0 && !goes_on(m)) {
+            break;
+        }
+        pieces.extend(m.parts.iter().rev().filter_map(|p| match p {
             Part::Text { text } if !text.trim().is_empty() => Some(text.trim()),
             _ => None,
-        }).collect();
-        (!t.is_empty()).then(|| t.join("\n"))
-    });
+        }));
+    }
+    pieces.reverse();
+    let text = (!pieces.is_empty()).then(|| pieces.join("\n"));
     // A turn that ends without failing always answers what it was given last; one with no answer
     // after the latest input was stopped before its first request produced anything (an agent
     // stopped right after it started must not read as finished, which would wake its parent).
@@ -1868,6 +1878,11 @@ pub(crate) async fn resolve_worktree(hub: &Arc<HubInner>, agent: &SessionId, act
     };
     if running && action != WorktreeAction::Keep {
         return Err(format!("agent {agent} is still running; wait for it (agent_wait) or stop it first, then {} its work", action.as_str()));
+    }
+    let jobs = hub.jobs.running(agent);
+    if !jobs.is_empty() && action != WorktreeAction::Keep {
+        let ids: Vec<&str> = jobs.iter().map(|j| j.id.as_str()).collect();
+        return Err(format!("agent {agent} still has background jobs running in its worktree ({}); wait for them or stop them first, then {} its work", ids.join(", "), action.as_str()));
     }
     let mut wt = before.clone();
     let result = match action {

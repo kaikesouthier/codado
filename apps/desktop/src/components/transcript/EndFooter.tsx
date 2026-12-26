@@ -3,6 +3,7 @@ import { memo, useState, type ReactNode } from 'react';
 import { getMessage, retryTurn, sendMessage, useCanRetryTurn, useMessage, useNotices, type Notice } from '@/lib/api';
 import { formatClock, formatTokens } from '@/lib/format';
 import type { Message, MessageId, SessionId } from '@/lib/protocol/types';
+import { openSettings } from '../app/route';
 import { Button, cx } from '../common';
 import { CopyButton } from './CopyButton';
 import type { EndReason } from './rows';
@@ -87,6 +88,11 @@ export function endView(reason: EndReason, m: Message | undefined, abortedTools:
   }
 }
 
+/** The provider an error says has no key, or null (`missing_key_error` in codado-provider). */
+export function missingKeyProvider(error: string | null): string | null {
+  return /\bprovider ([a-z0-9-]+): no API key\b/.exec(error ?? '')?.[1] ?? null;
+}
+
 const LABEL: Record<Exclude<Action, null>, string> = { retry: 'Retry', continue: 'Continue', resume: 'Resume' };
 
 /** The newest error notice raised since the turn started (clock slack: the daemon stamps the message). */
@@ -113,6 +119,7 @@ export const EndFooter = memo(function EndFooter({ sessionId, messageId, reason,
   const view = endView(reason, m, abortedTools, m?.role === 'user' ? turnErrorNotice(notices, m.created_at) : null);
   const Icon = view.icon;
   const action = last ? view.action : null;
+  const keyless = last && reason === 'error' ? missingKeyProvider(view.copy) : null;
   // `retry_turn` (PROTOCOL_ADDITIONS §13) re-runs a failed or stopped turn without a duplicate
   // message, and a turn stopped while its tools ran simply goes on: Retry, Continue and Resume all
   // use it when it applies; otherwise Continue/Resume send a short message.
@@ -139,6 +146,11 @@ export const EndFooter = memo(function EndFooter({ sessionId, messageId, reason,
         <b>{view.lead}</b> {view.detail}
         {failed ? <span className="tx-end-fail"> Couldn't send: {failed}</span> : null}
       </div>
+      {keyless ? (
+        <Button size="sm" variant="primary" onClick={() => openSettings('providers', `provider-${keyless}`)}>
+          Add a key
+        </Button>
+      ) : null}
       {action && canRetry ? (
         <Button size="sm" variant="secondary" disabled={busy} onClick={() => void run()} icon={action === 'retry' ? <RotateCcw size={13} strokeWidth={1.75} aria-hidden /> : undefined}>
           {LABEL[action]}

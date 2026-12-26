@@ -375,8 +375,7 @@ impl PlanError {
     fn message(&self, path: &Path) -> String {
         match self {
             PlanError::NotFound { hint } => format!(
-                "Error: old_string was not found in {}.{hint} Re-read the file (read tool) and copy the exact \
-                 current text, including indentation, without line-number prefixes.",
+                "Error: old_string was not found in {}.{hint}",
                 path.display()
             ),
             PlanError::Ambiguous { count, lines, tier } => {
@@ -683,60 +682,130 @@ fn near_match_hint(lf: &str, old_lf: &str) -> String {
                 remove them, they are not part of the file."
             .to_owned();
     }
+    const REREAD: &str = " Re-read the file (read tool) and copy the exact current text.";
     let old_lines: Vec<&str> = old_lf.split('\n').collect();
-    let Some((first_idx, first)) = old_lines.iter().enumerate().find(|(_, l)| !l.trim().is_empty()) else {
-        return String::new();
-    };
-    let target = squash(first);
-    if target.is_empty() {
-        return String::new();
-    }
     let file_lines: Vec<&str> = lf.split('\n').collect();
-    let candidates: Vec<usize> = file_lines
+    let wanted: Vec<(usize, String)> =
+        old_lines.iter().enumerate().map(|(k, l)| (k, squash(l))).filter(|(_, l)| !l.is_empty()).collect();
+    let Some((first_idx, target)) = wanted.first() else {
+        return REREAD.to_owned();
+    };
+    let squashed: Vec<String> = file_lines.iter().map(|l| squash(l)).collect();
+    // How many lines of old_string the file has where they would be if it started at `base`.
+    // Bounded work: with very many places to compare, their first lines decide.
+    let score = |base: isize, places: usize| {
+        let most = (2_000_000 / places.max(1)).max(8);
+        wanted.iter().take(most).filter(|(k, w)| usize::try_from(base + *k as isize).ok().and_then(|i| squashed.get(i)) == Some(w)).count()
+    };
+    let candidates: Vec<usize> = squashed
         .iter()
         .enumerate()
-        .filter(|(_, l)| {
-            let s = squash(l);
-            s == target || (target.chars().count() >= 12 && s.contains(&target))
-        })
+        .filter(|(_, s)| *s == target || (target.chars().count() >= 12 && s.contains(target.as_str())))
         .map(|(i, _)| i)
-        .take(50)
         .collect();
-    let Some(&best) = candidates.first() else {
-        return " No line resembling the first line of old_string was found (even ignoring whitespace).".to_owned();
-    };
     let mut hint = String::new();
-    let shown: Vec<String> = candidates.iter().take(3).map(|i| (i + 1).to_string()).collect();
-    let _ = write!(
-        hint,
-        " The first line of old_string matches line {} of the file when whitespace is ignored, so the \
-         indentation or spacing differs.",
-        shown.join(", ")
-    );
-    // Compare following lines of the best candidate to find the first real difference.
-    let base = best as isize - first_idx as isize;
-    for (k, ol) in old_lines.iter().enumerate().skip(first_idx + 1) {
-        let fi = base + k as isize;
-        let file_line = if fi >= 0 { file_lines.get(fi as usize).copied() } else { None };
-        match file_line {
-            Some(fl) if squash(fl) == squash(ol) => {}
-            Some(fl) => {
-                let _ = write!(
-                    hint,
-                    " Starting there, old_string line {} differs from file line {}: file has `{}`, old_string has `{}`.",
-                    k + 1,
-                    fi + 1,
-                    crate::text::cut_line(fl.trim(), 120),
-                    crate::text::cut_line(ol.trim(), 120)
-                );
+    let scored: Vec<(usize, isize)> = candidates
+        .iter()
+        .map(|&i| i as isize - *first_idx as isize)
+        .map(|b| (score(b, candidates.len()), b))
+        .collect();
+    // The candidate with the most lines in common, the first one on a tie.
+    let base = match scored.iter().rev().max_by_key(|(n, _)| *n) {
+        Some(&(best, base)) => {
+            let ties = scored.iter().filter(|(n, _)| *n == best).count();
+            if ties > 1 {
+                let _ = write!(hint, " {ties} places in the file look equally close to old_string.");
+                hint.push_str(REREAD);
+                return hint;
+            }
+            let exact = file_lines.get((base + *first_idx as isize) as usize) == old_lines.get(*first_idx);
+            let _ = write!(
+                hint,
+                " The first line of old_string matches line {} of the file{}.",
+                base + *first_idx as isize + 1,
+                if exact { "" } else { " only when whitespace is ignored: its indentation or spacing differs" }
+            );
+            base
+        }
+        None => {
+            hint.push_str(" No line resembling the first line of old_string was found (even ignoring whitespace).");
+            // The place that has the most of its other lines, if that is a good part of them.
+            let mut bases: Vec<isize> = wanted
+                .iter()
+                .filter(|(_, w)| w.chars().count() >= 8)
+                .take(50)
+                .flat_map(|(k, w)| {
+                    squashed.iter().enumerate().filter(move |(_, s)| *s == w).take(20).map(move |(i, _)| i as isize - *k as isize)
+                })
+                .collect();
+            bases.sort_unstable();
+            bases.dedup();
+            let places = bases.len();
+            match bases.into_iter().rev().map(|b| (score(b, places), b)).max_by_key(|&(n, _)| n) {
+                Some((n, base)) if n * 3 >= wanted.len() => base,
+                _ => {
+                    hint.push_str(REREAD);
+                    return hint;
+                }
+            }
+        }
+    };
+    // The first real difference there, else the first one in whitespace only. What follows a final
+    // newline is not a line.
+    let last = old_lines.len() - usize::from(old_lines.len() > 1 && old_lines.last() == Some(&""));
+    let mut differs: Option<(usize, bool)> = None;
+    for (k, ol) in old_lines.iter().enumerate().take(last) {
+        let Ok(fi) = usize::try_from(base + k as isize) else { continue };
+        match (file_lines.get(fi), squashed.get(fi)) {
+            (Some(fl), Some(s)) if *s == squash(ol) => {
+                if differs.is_none() && fl != ol {
+                    differs = Some((k, true));
+                }
+            }
+            (Some(_), _) => {
+                differs = Some((k, false));
                 break;
             }
-            None => {
+            _ => {
                 hint.push_str(" old_string continues past the end of the file there.");
                 break;
             }
         }
     }
+    if let Some((k, only_space)) = differs {
+        let fi = (base + k as isize) as usize;
+        let _ = if only_space {
+            write!(hint, " old_string line {} differs from file line {} in whitespace only (tabs, spaces or indentation).", k + 1, fi + 1)
+        } else {
+            write!(
+                hint,
+                " Starting there, old_string line {} differs from file line {}: file has `{}`, old_string has `{}`.",
+                k + 1,
+                fi + 1,
+                crate::text::cut_line(file_lines[fi].trim(), 120),
+                crate::text::cut_line(old_lines[k].trim(), 120)
+            )
+        };
+    }
+    const SHOWN: usize = 40;
+    let first = usize::try_from(base).unwrap_or(0);
+    let end = usize::try_from(base + last as isize + 2).unwrap_or(0).min(file_lines.len());
+    // A long old_string: the lines around the difference.
+    let at = differs.map_or(0, |(k, _)| k);
+    let start = if end.saturating_sub(first) > SHOWN { usize::try_from(base + at as isize - SHOWN as isize / 2).unwrap_or(0).max(first) } else { first };
+    let stop = end.min(start + SHOWN);
+    let mut cut = start > first || stop < end;
+    hint.push_str(" The file has this there now (copy old_string from it, without the line numbers):\n");
+    for (i, l) in file_lines.iter().enumerate().take(stop).skip(start) {
+        let shown = crate::text::cut_line(l, 400);
+        cut |= shown != *l;
+        let _ = writeln!(hint, "{:>6}\t{}", i + 1, shown);
+    }
+    if cut {
+        hint.push_str("This is only a part of it.");
+        hint.push_str(REREAD);
+    }
+    hint.truncate(hint.trim_end().len());
     hint
 }
 
@@ -860,6 +929,43 @@ mod tests {
         }
         let (out, _) = apply("x\ny\nx\n", "x", "z", true);
         assert_eq!(out, "z\ny\nz\n");
+    }
+
+    #[test]
+    fn not_found_shows_the_current_lines() {
+        let hint = |text: &str, old: &str| match plan_edit(text, old, "x", false) {
+            Err(PlanError::NotFound { hint }) => hint,
+            _ => panic!(),
+        };
+        // The second place has more of the lines: it is the one shown, with its indentation.
+        let text = "fn a() {\n    one();\n}\n\nfn a() {\n    two();\n    three();\n}\n";
+        let h = hint(text, "fn a() {\n    two();\n    four();\n}\n");
+        assert!(h.contains("     7\t    three();") && !h.contains("one();") && !h.contains("spacing differs"), "{h}");
+        // A wrong first line, the rest right.
+        let h = hint(text, "fn b() {\n    two();\n    three();\n}\n");
+        assert!(h.contains("No line resembling") && h.contains("     5\tfn a() {"), "{h}");
+        assert!(hint(text, "nothing like it at all\n").contains("Re-read the file"));
+    }
+
+    #[test]
+    fn the_hint_finds_the_right_one_of_many_similar_places() {
+        let hint = |text: &str, old: &str| match plan_edit(text, old, "x", false) {
+            Err(PlanError::NotFound { hint }) => hint,
+            other => panic!("{:?}", other.is_ok()),
+        };
+        let file: String = (0..80).map(|i| format!("#[test]\nfn t{i}() {{\n    check({i});\n}}\n\n")).collect();
+        let h = hint(&file, "#[test]\nfn t70() {\n    check(wrong);\n}\n");
+        assert!(h.contains("file has `check(70);`") && h.contains("fn t70()") && !h.contains("fn t0()"), "{h}");
+        // Nothing but the common first line fits: no place is named.
+        let h = hint(&file, "#[test]\nfn other() {\n");
+        assert!(h.contains("80 places") && h.contains("Re-read the file") && !h.contains("fn t0()"), "{h}");
+        // Whitespace is the only difference.
+        let h = hint("a\n\tb\nc\nd", "a\n    b\nc\n");
+        assert!(h.contains("line 2 differs from file line 2 in whitespace only"), "{h}");
+        // A long one shows the lines around the difference.
+        let long: String = (0..100).map(|i| format!("line number {i}\n")).collect();
+        let h = hint(&long, &long.replace("number 61\n", "number x\n"));
+        assert!(h.contains("    62\tline number 61") && h.contains("only a part") && h.contains("Re-read the file"), "{h}");
     }
 
     #[test]

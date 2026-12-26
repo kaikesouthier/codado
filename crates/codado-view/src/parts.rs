@@ -138,7 +138,7 @@ pub(crate) fn render_user(msg: &Message, theme: &Theme, width: usize, highlight:
                 lines.push(wrap::fit_line(Line::from(spans), width));
                 last_was_text = false;
             }
-            Part::Reasoning { .. } | Part::ToolCall(_) => i += 1,
+            Part::Reasoning { .. } | Part::ToolCall(_) | Part::Note { .. } => i += 1,
         }
     }
     if lines.is_empty() {

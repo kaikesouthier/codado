@@ -96,6 +96,24 @@ pub fn trusted_root(dir: &Path, config: &GitConfig) -> Option<PathBuf> {
         .min_by_key(|t| t.components().count())
 }
 
+/// The folder `status` and `diff` may use in `Auto` without a `trusted_dirs` entry: the repository
+/// `dir` lies in (in `Auto` the shell runs the same commands, and the repository's builds, unasked;
+/// read-only agents of such a session get it too).
+/// `None` for the home folder, anything above it, and network paths.
+pub fn auto_root(dir: &Path) -> Option<PathBuf> {
+    if crate::is_network_path(dir) {
+        return None;
+    }
+    let real = crate::real_path(dir);
+    // A mapped drive or a link to a share.
+    if crate::is_network_path(&real) {
+        return None;
+    }
+    let project = |d: &&Path| !is_home_or_above(d);
+    let top = real.ancestors().take_while(project).find(|d| d.join(".git").exists());
+    top.or_else(|| Some(real.as_path()).filter(project)).map(Path::to_path_buf)
+}
+
 /// Keeps git's repository discovery inside the trusted folder `root` (see [`trusted_root`]): trust
 /// is judged on the folder git starts in, but git looks for the repository upward, and a
 /// repository above `root` (with its own configuration and filters) was never vouched for.

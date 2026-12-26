@@ -5,6 +5,51 @@ and versions follow [Semantic Versioning](https://semver.org/) (see [docs/VERSIO
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-26
+
+### Added
+
+- **The agent knows the time and how full its context is.** Each message you send carries the time, how
+  long you were away, how full the context is, and what changed meanwhile: the permission mode, the git
+  branch, the project's instructions, or that you stopped the last answer. During long work it is told
+  again. It also knows that compaction is automatic, so it no longer cuts its thinking short to save room.
+- **Work goes on through outages.** When a provider that worked stops answering (network down, server
+  errors, rate limits), the session waits and asks again by itself, for up to 12 hours
+  (`[limits] outage_wait_secs`; 0 ends it at once). A message from you makes it try right away. Wrong
+  keys, empty balances and refused requests still stop at once.
+- **Cut-off and empty answers continue by themselves**, up to three times in a row.
+- **The agent hears when it goes in circles**: the third identical call with the same result says so.
+  Nothing is blocked.
+- **codado stays in the tray when you close the window**, so it can still notify you, and **the computer
+  stays awake while a session runs** (not on battery). Both have a switch in Settings › Notifications.
+- **"Since you left" says what each chat did**: its last answer and the files it changed.
+- **The first start helps you connect a model**: add a key, or use Ollama, LM Studio or another service. An
+  answer that failed because a key is missing has an "Add a key" button.
+- **Report a problem** in Settings › Daemon & about opens the bug form on GitHub, filled in. Text that
+  looks like a key, an email address or your name is taken out, and you see the result before it opens.
+
+### Changed
+
+- **`git` status and diff work in Auto** without adding the folder to `[git] trusted_dirs`. Never in the
+  home folder or above it. The other modes are as before.
+- **Slow commands are no longer killed after two minutes.** They move to a background job and keep running,
+  unless the model set a time limit itself.
+- **A failed edit shows the file's real lines** at the place that looks most like the text it wanted.
+- **Compaction reads more of the conversation** on models with a large window, drops old tool output before
+  anything said, tries once more when the provider fails, and keeps the whole previous summary if it
+  has to do without the model.
+- **Finished notifications say what the session answered**, how many files it changed and its cost.
+- The agent is told which background jobs a restart, or switching to read-only, stopped.
+- `codado run` says when a command it started is still running in the background (`running_jobs` with
+  `--json`).
+- An agent's worktree is not merged or discarded while its background jobs still run there.
+
+### Fixed
+
+- **A key you replace in codado stays replaced.** When the system also had a variable of that name
+  (such as `DEEPSEEK_API_KEY`), the old key came back the next time codado's service started. The key
+  saved in codado now always wins.
+
 ## [0.6.3] - 2026-12-23
 
 ### Changed

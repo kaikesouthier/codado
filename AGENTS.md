@@ -51,7 +51,7 @@ Codado provides 25 first-class tools available during agent turns:
 
 ### Execution & System
 9. **`shell`**:
-   - Run system commands with timeout and cancellation protection.
+   - Run system commands with cancellation protection. Without `timeout_ms`, a command still running after `limits.shell_timeout_ms` (2 min) moves to a background job; with it, the command is killed at that time.
    - On Windows: Runs inside a Job Object with `KILL_ON_JOB_CLOSE`, ensuring entire process trees are cleaned up.
    - Supports `background: true` for long-running processes (dev servers, watchers).
    - **codado's own data:** a command that reaches codado's data or settings directories (the database, blobs, configuration, keys: by path, by `%LOCALAPPDATA%`/`$env:`/XDG spelling, or by working there) asks in the ask modes, allow-once only, and is refused in `Auto` unless `[safety] auto_waits` is on (then it asks); no rule allows it. Sessions are tidied with `agent_manage`/`agent_delete`, never by editing the database.
@@ -65,7 +65,7 @@ Codado provides 25 first-class tools available during agent turns:
 12. **`git`**:
     - Dedicated read-only Git operations: `action: "status" | "diff" | "log" | "branch"`.
     - Protected by `GIT_TERMINAL_PROMPT=0` and timeout guards. Bypasses shell execution overhead.
-    - `status` and `diff` run only in folders listed under `[git] trusted_dirs` in config.toml.
+    - `status` and `diff` run only in folders listed under `[git] trusted_dirs` in config.toml; in `Auto`, also in the session's own repository (never the home folder or above).
 
 ### Search & Network
 13. **`web_search`**:

@@ -811,9 +811,12 @@ placeholder until then.
 Shown for "New session" and on launch when no session was open.
 
 1. **Since you left** (only after ≥ 60 min without interaction, dismissible): history icon · "Since
-   23:40" · ✓ 3 finished · ● 1 needs you · ⓘ 1 error (each a link) · "$8.42 spent".
+   23:40" · ✓ 3 finished · ● 1 needs you · ⓘ 1 error (each a link) · "$8.42 spent". Below it, up to four sessions, those that need the person first:
+   glyph · title · what it answered · files changed.
 2. **Greeting** (serif 30 px): mark · "Good evening, Alice." + "What are we building?" in text-3.
-   The name comes from the OS account; time-of-day aware.
+   The name comes from the OS account; time-of-day aware. While no provider can answer (the first
+   start), a card follows: "First, connect a model" with Add an API key (primary) and Use a local
+   model or another service.
 3. **Start in**: project cards (3 columns; name, branch + dirty state "· 3 changed" in warn or
    "· clean" in ok, SSH chip for remote; the path is the tooltip) + "Open folder…" ghost button. The
    selected card is accent-soft with a check.
@@ -842,7 +845,8 @@ focus between panes.
   requests.
 - **Tray icon**: monochrome mark with a badge for "needs you" count (amber) or running count; menu:
   Show codado, sessions that need you, New session, Quit. Quit asks: "Sessions keep running in the
-  daemon. Quit the app only / Stop the daemon too".
+  daemon. Quit the app only / Stop the daemon too". Closing the window only hides it (Settings ›
+  Notifications › Stay in the tray), said once in a notification.
 
 ### 6.23 Daemon connection banner
 

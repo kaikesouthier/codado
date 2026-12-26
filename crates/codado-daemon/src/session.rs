@@ -418,6 +418,7 @@ pub(crate) fn merge_meta(old: &Value, new: Value) -> Result<Value, String> {
     for key in [
         AGENT_META_KEY,
         META_AGENT_WAKES,
+        crate::situation::META_SITUATION,
         FORK_META_KEY,
         PROMPT_HELPER_META_KEY,
         codado_core::mcp::MCP_META_KEY,

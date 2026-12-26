@@ -67,7 +67,7 @@ export interface NativeContext {
 }
 
 export function windowState(win: BrowserWindow): WindowState {
-  return { maximized: win.isMaximized(), focused: win.isFocused(), fullscreen: win.isFullScreen() };
+  return { maximized: win.isMaximized(), focused: win.isFocused(), fullscreen: win.isFullScreen(), hidden: !win.isVisible() || win.isMinimized() };
 }
 
 // ---------------------------------------------------------------------------------------------

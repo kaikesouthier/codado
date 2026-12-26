@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
-import { useAppSettings, useServerEvents, useSessionCounts, useSessions } from '@/lib/api';
+import { fetchSessionOutcome, useAppSettings, useServerEvents, useSessionCounts, useSessions, type SessionOutcome } from '@/lib/api';
+import { isHiddenSession } from '@/lib/agents';
 import type { AppSettings } from '@/lib/bridge';
 import { getBridge } from '@/lib/bridge';
 import { formatCost } from '@/lib/format';
@@ -42,12 +43,20 @@ export function safetyNotification(report: SafetyReport, sessionTitle: string): 
   return { title: `${sessionTitle}: a safety limit stopped a step`, body: `${first.summary}${more}. The session goes on without it; open it to allow it.` };
 }
 
+/** The body for a finished session: what it answered, then the files it changed and its cost. */
+export function finishedBody(outcome: SessionOutcome | null, costUsd: number): string {
+  const facts = [outcome?.files ? `${outcome.files} ${outcome.files === 1 ? 'file' : 'files'} changed` : null, `session cost ${formatCost(costUsd)}`];
+  const line = facts.filter(Boolean).join(' · ');
+  return outcome?.answer ? `${outcome.answer}\n${line}` : line;
+}
+
 export function NotificationBridge() {
   const settings = useAppSettings();
   const counts = useSessionCounts();
   const sessions = useSessions();
   const byId = useRef(new Map<SessionId, Session>());
   const prev = useRef(new Map<SessionId, Session['status']>());
+  const startedAt = useRef(new Map<SessionId, number>());
   byId.current = new Map(sessions.map((s) => [s.id, s]));
   const lastNotice = useRef(new Map<SessionId, number>());
   const lastSafety = useRef(new Map<SessionId, number>());
@@ -85,6 +94,8 @@ export function NotificationBridge() {
 
   useServerEvents((ev) => {
     const p = prefs.current;
+    const about = 'session_id' in ev && ev.session_id ? byId.current.get(ev.session_id) : undefined;
+    if (about && isHiddenSession(about)) return;
     const notify = (sid: SessionId, title: string, body: string) => void getBridge().notify(title, body, sid).catch(() => {});
     const relevant = (sid: SessionId) => windowAway() || !isOnScreen(sid);
     if (ev.type === 'permission_requested') {
@@ -96,10 +107,21 @@ export function NotificationBridge() {
     if (ev.type === 'session_status') {
       const was = prev.current.get(ev.session_id) ?? byId.current.get(ev.session_id)?.status;
       prev.current.set(ev.session_id, ev.status);
+      if (ev.status === 'running' && was !== 'running' && was !== 'awaiting_permission') startedAt.current.set(ev.session_id, Date.now());
       if (!relevant(ev.session_id) || inQuietHours(p.quietHours)) return;
       const s = byId.current.get(ev.session_id);
       if (ev.status === 'error' && p.errors) notify(ev.session_id, `${s?.title || 'A session'} stopped with an error`, 'Open it to see what happened.');
-      else if (ev.status === 'idle' && was === 'running' && p.sessionFinished) notify(ev.session_id, `${s?.title || 'A session'} finished`, s ? `Session cost ${formatCost(s.usage.cost_usd)}` : 'Done');
+      else if (ev.status === 'idle' && was === 'running' && p.sessionFinished) {
+        const sid = ev.session_id;
+        // A little slack: the daemon stamps the messages, this clock the start.
+        const since = (startedAt.current.get(sid) ?? s?.last_user_at ?? Date.now()) - 2_000;
+        // A long history takes the daemon a while: the news matters more than the details.
+        const late = new Promise<null>((resolve) => setTimeout(() => resolve(null), 3_000));
+        void Promise.race([fetchSessionOutcome(sid, since), late]).then((o) => {
+          const now = byId.current.get(sid);
+          notify(sid, `${now?.title || 'A session'} finished`, now ? finishedBody(o, now.usage.cost_usd) : 'Done');
+        });
+      }
       return;
     }
     if (ev.type === 'watch_status') {

@@ -6,7 +6,7 @@ import { formatClock, providerTile } from '@/lib/format';
 import type { ProviderConfigView, ProviderPreset, ProviderStatus, TestProviderResult } from '@/lib/protocol/types';
 import { useUiValue } from '@/lib/uiState';
 import { Button, ConfirmDialog, IconButton, Menu, ProviderTile, Spinner, Tag, cx, type MenuItem } from '../common';
-import { SETTINGS_REQUEST_KEY, type SettingsRequest } from '../app/route';
+import { ADD_PROVIDER_KEY, SETTINGS_REQUEST_KEY, type SettingsRequest } from '../app/route';
 import { pushToast } from '../app/toastStore';
 import { formatLatency, keyRejected, needsAttention, providerHealth, providerHost } from '../models/catalog';
 import { AddProviderDialog, EditProviderDialog } from './AddProviderDialog';
@@ -50,6 +50,18 @@ export function providerEntries(config: Record<string, ProviderConfigView> | nul
 function isKeyless({ config: c, status: s }: ProviderEntry, preset: ProviderPreset | undefined): boolean {
   if (c?.has_api_key ?? s?.has_api_key ?? false) return false;
   return preset ? !preset.requires_key : c?.profile === 'openai_compat' && !c.api_key_env;
+}
+
+/**
+ * Pure: some provider can answer: it has a key, needs none, or answered already. A server the person
+ * added by its address counts, since only they know whether it needs a key.
+ */
+export function anyProviderSetUp(entries: readonly ProviderEntry[], presets: readonly ProviderPreset[] = []): boolean {
+  return entries.some((e) => {
+    if ((e.config?.has_api_key ?? e.status?.has_api_key ?? false) || e.status?.connected === true) return true;
+    const preset = presets.find((p) => p.id === e.config?.preset);
+    return preset ? !preset.requires_key : e.config?.profile === 'openai_compat';
+  });
 }
 
 type ProviderGroupId = 'attention' | 'ready' | 'unset';
@@ -108,6 +120,12 @@ export function ProvidersSection() {
       live = false;
     };
   }, [connected]);
+  const [addRequested, setAddRequested] = useUiValue(ADD_PROVIDER_KEY, false);
+  useEffect(() => {
+    if (!addRequested || presets === undefined) return;
+    setAddRequested(false);
+    setAdding(presets !== null);
+  }, [addRequested, presets, setAddRequested]);
   const presetById = useMemo(() => new Map((presets ?? []).map((p) => [p.id, p])), [presets]);
   const takenIds = useMemo(() => new Set(entries.map((e) => e.id)), [entries]);
   const [req] = useUiValue<SettingsRequest | null>(SETTINGS_REQUEST_KEY, null);

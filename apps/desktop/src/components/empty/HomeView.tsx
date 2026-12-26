@@ -8,6 +8,7 @@ import { Composer, focusComposer } from '../composer/Composer';
 import { draftKey } from '../composer/send';
 import { HOME_COMPOSER, useComposerTarget } from '../composer/target';
 import { useAwaySince } from './away';
+import { ConnectModel, useNeedsProvider } from './ConnectModel';
 import { Greeting } from './Greeting';
 import { ProjectCards, recentProjects } from './ProjectCards';
 import { RecentSessions } from './RecentSessions';
@@ -23,7 +24,7 @@ const HINTS: Array<[string, string]> = [
 
 /**
  * Home / empty state (DESIGN.md §6.20), shown for "New session" and on launch with nothing open:
- * since-you-left digest · serif greeting · Start in (project cards) · large composer (creates the
+ * since-you-left digest · serif greeting · on the first start, "connect a model" · Start in (project cards) · large composer (creates the
  * session on send) · one row of suggestions · the latest sessions of the project. The
  * column is centered from --stage-w exactly like the transcript.
  */
@@ -34,6 +35,7 @@ export function HomeView() {
   const sessions = useSessions();
   const groups = useSessionList({});
   const away = useAwaySince();
+  const needsProvider = useNeedsProvider();
   const cwd = target.cwd;
   const ws = useWorkspaceInfo(cwd);
   const projects = useMemo(() => recentProjects(sessions, cwd && !sessions.some((s) => s.cwd === cwd) ? cwd : null), [sessions, cwd]);
@@ -53,6 +55,7 @@ export function HomeView() {
       <div className="col pt-8 pb-12">
         {away !== null ? <SinceYouLeft since={away} /> : null}
         <Greeting />
+        {needsProvider ? <ConnectModel /> : null}
         <ProjectCards projects={projects} selected={cwd} />
         <Composer sessionId={null} variant="home" />
         <div className="flex h-7 items-center gap-4 overflow-hidden px-4 pt-2 text-2xs whitespace-nowrap text-fg-3">

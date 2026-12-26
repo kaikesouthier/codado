@@ -1021,6 +1021,10 @@ function longTranscript(sid: SessionId, now: number, count: number): Message[] {
 // ---------------------------------------------------------------------------------------------
 // world
 
+function withoutKeys(c: ConfigView): ConfigView {
+  return { ...c, providers: Object.fromEntries(Object.entries(c.providers).map(([id, p]) => [id, { ...p, has_api_key: false, api_key_hint: null }])) };
+}
+
 export function buildWorld(scenario: Scenario = 'main', now: number = Date.now()): MockWorld {
   const models = mockModels();
   const sessions = new Map<SessionId, MockSessionState>();
@@ -1200,8 +1204,9 @@ export function buildWorld(scenario: Scenario = 'main', now: number = Date.now()
     now,
     sessions,
     models,
-    config: mockConfig(models),
-    providers: mockProviders(now),
+    config: scenario === 'fresh' ? withoutKeys(mockConfig(models)) : mockConfig(models),
+    // The first start: no provider has a key yet.
+    providers: scenario === 'fresh' ? mockProviders(now).map((p) => ({ ...p, has_api_key: false, connected: null, latency_ms: null, rate_limited_until: null, last_error: null })) : mockProviders(now),
     jobs:
       scenario === 'fresh'
         ? []

@@ -6,6 +6,7 @@
  */
 import { Menu, nativeImage, nativeTheme, Tray, type BrowserWindow, type NativeImage } from 'electron';
 import type { AppCommand } from '../src/lib/ipc-contract';
+import { execFile } from 'node:child_process';
 import { ACCENT, AMBER, INK, WHITE, badgePng, badgeText, markPng, type MarkStyle } from './icons';
 
 export interface BadgeCounts {
@@ -43,11 +44,20 @@ function badgeStyle(counts: BadgeCounts): MarkStyle['badge'] {
   return null;
 }
 
+/** Whether the Linux desktop shows tray icons; false when it cannot be told. */
+function linuxTrayHost(): Promise<boolean> {
+  const name = 'org.kde.StatusNotifierWatcher';
+  const args = ['--session', '--print-reply', '--reply-timeout=3000', `--dest=${name}`, '/StatusNotifierWatcher', 'org.freedesktop.DBus.Properties.Get', `string:${name}`, 'string:IsStatusNotifierHostRegistered'];
+  return new Promise((resolve) => execFile('dbus-send', args, { timeout: 5_000 }, (e, out) => resolve(!e && /boolean true/.test(out))));
+}
+
 export class AppTray {
   private tray: Tray | null = null;
   private counts: BadgeCounts = { needsYou: 0, running: 0 };
   private readonly images = new Map<string, NativeImage>();
   private lastKey = '';
+  /** Something shows the icon. On Linux that depends on the desktop: stock GNOME shows none. */
+  private hosted = process.platform !== 'linux';
 
   constructor(
     private readonly actions: TrayActions,
@@ -62,6 +72,7 @@ export class AppTray {
       console.warn('[codado] no tray available:', (e as Error).message);
       return;
     }
+    if (process.platform === 'linux') void linuxTrayHost().then((yes) => (this.hosted = yes));
     this.tray.setToolTip('codado');
     this.tray.on('click', () => this.actions.show());
     this.render(true);
@@ -76,6 +87,16 @@ export class AppTray {
 
   get current(): BadgeCounts {
     return this.counts;
+  }
+
+  /** There is an icon to come back from. */
+  get available(): boolean {
+    return this.tray !== null && this.hosted;
+  }
+
+  /** Draws the badge again. */
+  refresh(): void {
+    this.render(true);
   }
 
   destroy(): void {

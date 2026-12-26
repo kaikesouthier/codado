@@ -22,7 +22,7 @@ body:
     attributes:
       label: codado version
       description: "`codado version`, or Settings › Daemon & about in the desktop app."
-      placeholder: codado 0.6.3 (...)
+      placeholder: codado 0.7.0 (...)
     validations:
       required: true
   - type: input

@@ -92,7 +92,7 @@ import { compareSessions, orderProjectGroups, recencyTime, type SessionSort } fr
 import { getUiValue, setUiValue, useUiValue } from './uiState';
 import { agentOptionsFromMeta, compactionFromMeta, fileRewindsFromMeta, forkFromMeta, ProtocolError, watchFromMeta } from './protocol/schemas';
 import { isCopyOf, messagesOf, store, type CompactingState, type HistoryState, type LocalQueued, type Notice, type StoreKey } from './store/store';
-import type { ChangedFile } from './tools';
+import { changedFiles, type ChangedFile } from './tools';
 
 export type { Line2, StatusGlyphKind } from './derive';
 export type { CompactingState, HistoryState, Notice } from './store/store';
@@ -1198,6 +1198,52 @@ export async function refreshUsageSummary(since: number): Promise<UsageSummary |
   const r = await client.callOptional({ type: 'usage_summary', since });
   if (r) store.setUsageSummary(r);
   return r;
+}
+
+/** What a session did since `since`, for a notification or the "since you left" digest. */
+export interface SessionOutcome {
+  /** The start of its last answer, on one line; empty when it ended without one. */
+  answer: string;
+  files: number;
+}
+
+const OUTCOME_CHARS = 240;
+
+/** Pure: see [`SessionOutcome`]. Markdown marks that only make sense rendered are left out. */
+export function outcomeOf(messages: readonly Message[], since: number): SessionOutcome {
+  const recent = messages.filter((m) => m.created_at >= since || (m.finished_at ?? 0) >= since);
+  let answer = '';
+  for (let i = recent.length - 1; i >= 0 && !answer; i--) {
+    const m = recent[i]!;
+    if (m.role !== 'assistant') continue;
+    const text = m.parts.map((p) => (p.type === 'text' ? p.text : '')).join('\n');
+    answer = text
+      .replace(/```[\s\S]*?(```|$)/g, ' ')
+      .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+      .replace(/^\s*(#{1,6}|[-*>]|\d+\.)\s+/gm, '')
+      .replace(/[*`]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+  return { answer: answer.length > OUTCOME_CHARS ? `${answer.slice(0, OUTCOME_CHARS - 1).trimEnd()}…` : answer, files: changedFiles(recent).length };
+}
+
+/** From the loaded history, else from the daemon. Null when that cannot say. */
+export async function fetchSessionOutcome(sid: SessionId, since: number): Promise<SessionOutcome | null> {
+  if (store.sessions.get(sid)?.history === 'full') return outcomeOf(getMessages(sid), since);
+  try {
+    const { result, ord } = await client.callOrdered({ type: 'get_session', session_id: sid }, laneOptions(sid));
+    // The daemon does not send the events this answer covers any more: its state must be taken over.
+    if (store.sessions.get(sid)?.history !== 'full') store.applySummary(result, ord);
+    return outcomeOf(result.messages, since);
+  } catch {
+    return null;
+  }
+}
+
+/** Spend since `since`, without touching the status bar's "today" total. */
+export async function fetchSpentSince(since: number): Promise<UsageSummary | null> {
+  return client.callOptional({ type: 'usage_summary', since }).catch(() => null);
 }
 
 const workspaceCache = new Map<string, { at: number; value: WorkspaceInfo | null; inflight?: Promise<WorkspaceInfo | null> }>();

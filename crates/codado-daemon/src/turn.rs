@@ -76,6 +76,8 @@ pub(crate) struct TurnCtl {
     /// Counts the messages (from the user, or from an agent's parent) that arrived while the turn
     /// runs: an `agent_wait` returns at the first one, so the session can answer it.
     pub input: tokio::sync::watch::Sender<u64>,
+    /// The session's model or effort changed: a step waiting for its provider asks at once.
+    pub model_changed: tokio::sync::Notify,
     /// Deliver every queued message at the next step boundary, not only steering ones (set by an
     /// `agent_wait` that a message ended: a queued message must not wait behind it).
     deliver_all: std::sync::atomic::AtomicBool,
@@ -92,6 +94,7 @@ impl TurnCtl {
             boundary: CancellationToken::new(),
             park: CancellationToken::new(),
             input: tokio::sync::watch::Sender::new(0),
+            model_changed: tokio::sync::Notify::new(),
             deliver_all: std::sync::atomic::AtomicBool::new(false),
             detach: Mutex::new(CancellationToken::new()),
             reason: Mutex::new(StopReason::None),
@@ -234,6 +237,8 @@ pub(crate) async fn run(
         media,
         profile: Mutex::new(profile),
         proactive_failed: Default::default(),
+        unfinished: Default::default(),
+        recent_calls: Default::default(),
         output_budget: Mutex::new(None),
         untrusted: inherited.into(),
     };
@@ -354,11 +359,22 @@ pub(crate) fn retry_plan(messages: &[Message]) -> Result<Vec<usize>, String> {
     }
     discard.reverse();
     let k = &messages[kept];
-    let needs_reply = k.role == Role::User || k.parts.iter().any(|p| matches!(p, Part::ToolCall(_)));
+    let needs_reply = k.role == Role::User || k.parts.iter().any(|p| matches!(p, Part::ToolCall(_) | Part::Note { .. }));
     if !needs_reply {
         return Err("nothing to retry: the last turn completed".to_owned());
     }
     Ok(discard)
+}
+
+/// Which project instructions the session's context block gave the model, as `Announced` keeps them:
+/// for a session from before the notes, a fork, or one whose notes left the context.
+fn told_instructions(g: &session::Guard<'_>, now: Option<&prompt::Instructions>) -> Option<String> {
+    let told = g.context_text()?;
+    Some(match now {
+        Some(i) if told.contains(i.text.trim_end()) => crate::situation::instructions_hash(Some(i)),
+        None if !told.contains("\n<instructions source=") => String::new(),
+        _ => "older".to_owned(),
+    })
 }
 
 struct Turn {
@@ -371,7 +387,14 @@ struct Turn {
     /// A proactive compaction's summarizer failed this turn: the later steps do not ask (and pay
     /// for) it again while the context still fits the model's window. Past the window it compacts
     /// anyway (with the fallback checkpoint if need be), and a context overflow still compacts.
-    proactive_failed: std::sync::atomic::AtomicBool,
+    /// Holds the context's size at that failure (it is tried again once the context grew a good
+    /// deal), `u64::MAX` when compacting cannot help this turn, 0 when nothing failed.
+    proactive_failed: std::sync::atomic::AtomicU64,
+    /// Answers in a row that ended without finishing the task (cut off, or empty) and were asked to
+    /// go on (see `go_on`).
+    unfinished: std::sync::atomic::AtomicU32,
+    /// The latest tool calls of this turn and their results, as hashes (see `repeated`).
+    recent_calls: Mutex<std::collections::VecDeque<(u64, u64)>>,
     /// What the tool outputs of the step running now may still add to the context (`fit_output`).
     output_budget: Mutex<Option<OutputBudget>>,
     /// Safety limits, phase 2: this turn has used untrusted content (a web page, search results,
@@ -451,10 +474,12 @@ impl Turn {
     async fn run(&self, kind: TurnKind) -> TurnOutcome {
         match kind {
             TurnKind::Fresh => {
-                if self.deliver(|_| true).await == 0 && !self.history_needs_reply() {
+                let delivered = self.deliver(|_| true).await;
+                if delivered == 0 && !self.history_needs_reply() {
                     // What was queued is already in the history (delivered before a crash).
                     return TurnOutcome::Completed;
                 }
+                self.note_turn_start(delivered).await;
             }
             TurnKind::Resume { note } => {
                 let ran_calls = match self.finish_interrupted_step().await {
@@ -495,6 +520,7 @@ impl Turn {
             if let Some(o) = self.check_stop() {
                 return o;
             }
+            self.note_step().await;
             if self.ctl.take_deliver_all() {
                 self.deliver(|_| true).await;
             } else {
@@ -511,7 +537,7 @@ impl Turn {
         match g.messages.iter().rev().find(|m| !m.discarded) {
             None => false,
             Some(m) if m.role == Role::User => true,
-            Some(m) => m.parts.iter().any(|p| matches!(p, Part::ToolCall(_))),
+            Some(m) => m.parts.iter().any(|p| matches!(p, Part::ToolCall(_) | Part::Note { .. })),
         }
     }
 
@@ -539,6 +565,132 @@ impl Turn {
     /// Turns queued messages selected by `pick` into user messages, in order; returns how many.
     async fn deliver(&self, pick: impl Fn(&QueuedMessage) -> bool) -> usize {
         deliver_queued(&self.shared, pick).await
+    }
+
+    /// The context's size now, against the model's window (see [`crate::situation`]).
+    fn context_use(&self) -> crate::situation::ContextUse {
+        let g = self.shared.lock();
+        let registry = self.hub.providers();
+        let info = registry.model_info(&g.session.model);
+        let window = crate::compact::effective_context_window(info.as_ref());
+        let roundtrip =
+            registry.get(&g.session.model.provider).map_or(ReasoningRoundtrip::Always, |p| p.reasoning_roundtrip());
+        let tools_sent = info.as_ref().is_none_or(|i| i.supports_tools);
+        let cache = self.media.lock().unwrap_or_else(|e| e.into_inner());
+        let (estimate, _) =
+            crate::compact::estimate_session_context(&g, &cache, self.profile().context_base, tools_sent, roundtrip, None);
+        crate::situation::ContextUse {
+            tokens: g.session.usage.last_context_tokens.max(estimate),
+            window: u64::from(window),
+            ceiling: crate::compact::auto_compact_ceiling(window),
+        }
+    }
+
+    /// Adds the note on the model's situation to the message that started this turn, one of the
+    /// last `delivered`. After the delivery, so looking at the project never delays the message.
+    async fn note_turn_start(&self, delivered: usize) {
+        let cwd = {
+            let g = self.shared.lock();
+            // A prompt helper answers one question about a text: nothing of this concerns it.
+            if delivered == 0 || g.session.meta.get(codado_core::protocol::PROMPT_HELPER_META_KEY).is_some() {
+                return;
+            }
+            PathBuf::from(&g.session.cwd)
+        };
+        let looked = async { tokio::join!(prompt::read_instructions(&cwd), prompt::git_branch(&cwd)) };
+        let (instructions, branch) = tokio::select! {
+            r = looked => r,
+            _ = self.ctl.cancel.cancelled() => return,
+        };
+        let context = self.context_use();
+        let (id, index, part) = {
+            let mut g = self.shared.lock();
+            let mut before = crate::situation::Announced::of(&g.session.meta);
+            if before.instructions.is_none() {
+                before.instructions = told_instructions(&g, instructions.as_ref());
+            }
+            let first = g.messages.len().saturating_sub(delivered);
+            let (text, announced) = crate::situation::turn_start_note(
+                &before,
+                &crate::situation::TurnStart {
+                    now: now_ms(),
+                    context,
+                    messages: &g.messages[..first],
+                    mode: g.session.permission_mode,
+                    branch,
+                    instructions: instructions.as_ref(),
+                },
+            );
+            // With what the user sent, rather than with codado's own notes beside it.
+            let at = g.messages[first..].iter().rposition(|m| m.origin == MessageOrigin::User).map_or(g.messages.len() - 1, |i| first + i);
+            let part = Part::Note { text };
+            let m = &mut g.messages[at];
+            m.parts.push(part.clone());
+            let (id, index) = (m.id.clone(), m.parts.len() as u32 - 1);
+            self.announce_note(&mut g, &id, index, &part, &announced);
+            (id, index, part)
+        };
+        self.store_note(&id, index, &part).await;
+    }
+
+    async fn store_note(&self, id: &MessageId, index: u32, part: &Part) {
+        if let Err(e) = self.shared.store.upsert_part(id, index, part).await {
+            tracing::error!(session = %self.shared.id, "cannot persist note: {e}");
+        }
+    }
+
+    /// Tells clients about a note (their copy of the message stays the stored one) and remembers
+    /// what it announced.
+    fn announce_note(
+        &self,
+        g: &mut session::Guard<'_>,
+        id: &MessageId,
+        index: u32,
+        part: &Part,
+        announced: &crate::situation::Announced,
+    ) {
+        g.emit(Event::PartStarted { session_id: self.shared.id.clone(), message_id: id.clone(), index, part: part.clone() });
+        session::ensure_object(&mut g.session.meta).insert(crate::situation::META_SITUATION.to_owned(), json!(announced));
+        // The meta is part of the session every client holds.
+        g.upserted();
+    }
+
+    /// Between two steps: tells the model the time and its context again once enough changed. The
+    /// note joins the step that just ran, after its tool results.
+    async fn note_step(&self) {
+        let context = self.context_use();
+        // What the model was told of the project's instructions may have left the context.
+        let unsure = {
+            let g = self.shared.lock();
+            let told = crate::situation::Announced::of(&g.session.meta);
+            (told.at > 0 && told.instructions.is_none()).then(|| PathBuf::from(&g.session.cwd))
+        };
+        let instructions = match unsure {
+            Some(cwd) => tokio::select! {
+                i = prompt::read_instructions(&cwd) => Some(i),
+                _ = self.ctl.cancel.cancelled() => return,
+            },
+            None => None,
+        };
+        let (id, index, part) = {
+            let mut g = self.shared.lock();
+            let mut before = crate::situation::Announced::of(&g.session.meta);
+            if let Some(i) = &instructions {
+                before.instructions = told_instructions(&g, i.as_ref());
+            }
+            let note = crate::situation::step_note(&before, now_ms(), context, g.session.permission_mode, instructions.as_ref().map(Option::as_ref));
+            let Some((text, announced)) = note else { return };
+            let Some(m) = g.messages.iter_mut().rev().find(|m| !m.discarded) else { return };
+            if m.role != Role::Assistant || !m.parts.iter().any(|p| matches!(p, Part::ToolCall(_))) {
+                return;
+            }
+            let part = Part::Note { text };
+            m.parts.push(part.clone());
+            let at = (m.id.clone(), m.parts.len() as u32 - 1);
+            self.announce_note(&mut g, &at.0, at.1, &part, &announced);
+            (at.0, at.1, part)
+        };
+        self.store_note(&id, index, &part).await;
     }
 
     async fn append_note(&self, text: &str) {
@@ -600,8 +752,8 @@ impl Turn {
         if self.ctl.cancel.is_cancelled() || self.ctl.boundary.is_cancelled() {
             return None;
         }
-        let failed_before = self.proactive_failed.load(std::sync::atomic::Ordering::Relaxed);
-        let (should_compact, keep_budget, ceiling, over_window) = {
+        let failed_at = self.proactive_failed.load(std::sync::atomic::Ordering::Relaxed);
+        let (should_compact, keep_budget, ceiling, over_window, current_tokens) = {
             let g = self.shared.lock();
             let prev_first_kept_seq = g.compaction().map_or(0, |c| c.first_kept_seq);
             let active_count = g
@@ -610,7 +762,7 @@ impl Turn {
                 .filter(|m| !m.discarded && m.seq >= prev_first_kept_seq && !(m.role == Role::Assistant && m.parts.is_empty()))
                 .count();
             if active_count < 2 {
-                (false, 0, 0, false)
+                (false, 0, 0, false, 0)
             } else {
                 let registry = self.hub.providers();
                 let info = registry.model_info(&g.session.model);
@@ -634,12 +786,13 @@ impl Turn {
                 let over_ceiling = current_tokens >= ceiling;
                 let can_split = over_ceiling
                     && crate::compact::choose_split_point(&g.messages, prev_first_kept_seq, keep_budget, true, true).is_some();
-                (can_split, keep_budget, ceiling, current_tokens >= u64::from(window))
+                (can_split, keep_budget, ceiling, current_tokens >= u64::from(window), current_tokens)
             }
         };
         // Past the model's window the request would not fit (or a provider that takes more would
         // get a context the model is lost in): compact even after a failure this turn.
-        if !should_compact || (failed_before && !over_window) {
+        let try_again_at = if failed_at == 0 { 0 } else { failed_at.saturating_add(ceiling / 30) };
+        if !should_compact || (current_tokens < try_again_at && !over_window) {
             return None;
         }
         let params = crate::compact::CompactParams {
@@ -659,15 +812,15 @@ impl Turn {
                 // What stays (system prompt, tools, checkpoint, the kept turn) still fills the
                 // window: compacting again before every step would only pay for more summaries.
                 if done.result.tokens_after >= ceiling {
-                    self.proactive_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    self.proactive_failed.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
                 }
                 done.usage
             }
             Err(e) => {
                 if !self.ctl.cancel.is_cancelled() {
-                    self.proactive_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    self.proactive_failed.store(current_tokens, std::sync::atomic::Ordering::Relaxed);
                 }
-                tracing::debug!(session = %self.shared.id, "proactive auto-compaction skipped: {e}");
+                tracing::warn!(session = %self.shared.id, "proactive auto-compaction skipped: {e}");
                 None
             }
         }
@@ -686,6 +839,7 @@ impl Turn {
         let mut withheld: Vec<AttachmentId> = Vec::new();
         let mut overflow_attempts = 0u8;
         let mut garbled_compacted = false;
+        let mut outage = Outage::default();
         let mut current: Option<(usize, MessageId)> = None;
         let (mi, mid, end, info, meta) = loop {
             let built = match self.build_request(effort_override, send_images).await {
@@ -696,12 +850,26 @@ impl Turn {
                 }
             };
             let (mi, mid) = match current.take() {
-                Some(m) => m,
+                Some(m) => {
+                    self.set_model(m.0, &built.model).await;
+                    m
+                }
                 None => self.start_assistant_message(built.model.clone()).await,
             };
             let end = self.stream(built.provider.as_ref(), built.req, mi, &mid).await;
             if end.aborted {
                 break (mi, mid, end, built.info, built.meta);
+            }
+            // An error the step has its own answer to is no outage, whatever its status.
+            let recoverable = end.context_overflow || (end.request_rejected && send_images && !built.image_ids.is_empty());
+            if !recoverable && let Some(wait) = self.outage_wait(&mut outage, &end, &built.model, mi) {
+                retried.extend(priced(self.request_usage(&end, true, mi, &built.meta), built.info.as_ref()));
+                self.reset_message(mi).await;
+                if self.wait_for_provider(&built.model.provider, &end, wait).await {
+                    current = Some((mi, mid));
+                    continue;
+                }
+                break (mi, mid, end.after_recovery_failed(true), built.info, built.meta);
             }
             if end.context_overflow && overflow_attempts < 2 {
                 overflow_attempts += 1;
@@ -824,7 +992,13 @@ impl Turn {
             let g = self.shared.lock();
             g.messages[mi].parts.iter().any(|p| matches!(p, Part::ToolCall(tc) if tc.state == ToolState::Pending))
         };
+        if has_calls {
+            self.unfinished.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
         if !has_calls {
+            if self.go_on(mi, finish).await {
+                return Flow::Continue;
+            }
             match finish {
                 FinishReason::Length => self.notice(
                     NoticeLevel::Warn,
@@ -954,6 +1128,138 @@ impl Turn {
         (mi, message.id)
     }
 
+    /// Message `mi` is asked for again, maybe from another model than before (the user switched
+    /// while the step waited for its provider).
+    async fn set_model(&self, mi: usize, model: &ModelRef) {
+        if self.shared.lock().messages[mi].model.as_ref() == Some(model) {
+            return;
+        }
+        self.shared.lock().messages[mi].model = Some(model.clone());
+        self.reset_message(mi).await;
+    }
+
+    /// How long to wait before asking again after `end`: the provider is unavailable for now, and
+    /// it has answered in this session before (else a wrong address or a local server that is off
+    /// would look like an outage). `None`: the step ends with its error.
+    fn outage_wait(&self, outage: &mut Outage, end: &StreamEnd, model: &ModelRef, mi: usize) -> Option<Duration> {
+        let gave_up = match (&end.error, end.finish) {
+            // The provider ended the answer itself with an error it did not explain, or the stream
+            // just stopped. An explained one is judged by what it says (`end.outage`).
+            (None, Some(FinishReason::Error) | None) => !end.aborted,
+            _ => false,
+        };
+        let retry_after = end.outage.or(gave_up.then_some(Duration::ZERO))?;
+        let limit = Duration::from_secs(self.hub.config().limits.outage_wait_secs);
+        if end.finish.is_some_and(|f| f != FinishReason::Error) {
+            return None;
+        }
+        let answered = self.shared.lock().messages[..mi].iter().any(|m| {
+            m.model.as_ref().is_some_and(|x| x.provider == model.provider)
+                && matches!(m.finish, Some(FinishReason::Stop | FinishReason::ToolCalls | FinishReason::Length))
+        });
+        if !answered {
+            return None;
+        }
+        outage.next(retry_after, end.started, limit)
+    }
+
+    /// Waits, telling the user, until it is time to ask the provider again: after `wait`, or as
+    /// soon as a message arrives. `false` when the turn was stopped meanwhile.
+    async fn wait_for_provider(&self, provider: &str, end: &StreamEnd, wait: Duration) -> bool {
+        let reason = end.error.as_deref().unwrap_or("no answer");
+        let secs = wait.as_secs();
+        let human = if secs < 120 { format!("{secs}s") } else { format!("{} min", secs / 60) };
+        // Before the notice: a message sent in answer to it must count.
+        let mut input = self.ctl.input.subscribe();
+        let model_changed = self.ctl.model_changed.notified();
+        tokio::pin!(model_changed);
+        model_changed.as_mut().enable();
+        self.notice(NoticeLevel::Warn, format!("{provider} is unavailable ({reason}); the task waits and continues by itself, retrying in {human}"));
+        tokio::select! {
+            biased;
+            _ = self.ctl.cancel.cancelled() => false,
+            _ = self.ctl.boundary.cancelled() => false,
+            _ = self.ctl.park.cancelled() => {
+                // The daemon stops once running turns end, and this one may wait for hours: it ends
+                // here and goes on with the next daemon.
+                self.ctl.boundary.cancel();
+                false
+            }
+            _ = input.changed() => true,
+            _ = model_changed => true,
+            _ = tokio::time::sleep(wait) => true,
+        }
+    }
+
+    /// After an answer without tool calls: `true` when it did not finish the task (cut off at the
+    /// output limit, or nothing but thinking) and the model was asked to go on. A few times in a
+    /// row at most.
+    async fn go_on(&self, mi: usize, finish: FinishReason) -> bool {
+        const MOST: u32 = 3;
+        let (id, index, part, what) = {
+            let mut g = self.shared.lock();
+            let helper = g.session.meta.get(codado_core::protocol::PROMPT_HELPER_META_KEY).is_some();
+            let m = &mut g.messages[mi];
+            let said = m.parts.iter().any(|p| matches!(p, Part::Text { text } if !text.trim().is_empty()));
+            let (text, what) = match finish {
+                FinishReason::Length => (
+                    "Your answer was cut off by the output token limit. Continue from where it stopped, without repeating it, in smaller pieces (several smaller tool calls instead of one large one).",
+                    "The response was cut off by the output token limit; continuing",
+                ),
+                FinishReason::Stop | FinishReason::Unknown if !said => (
+                    "Your last response had neither text nor a tool call. Continue with the task, or give your final answer if it is done.",
+                    "The model returned an empty response; asking it to continue",
+                ),
+                _ => return false,
+            };
+            if helper || self.ctl.cancel.is_cancelled() {
+                return false;
+            }
+            let n = self.unfinished.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n >= MOST {
+                return false;
+            }
+            let part = Part::Note { text: text.to_owned() };
+            m.parts.push(part.clone());
+            let (id, index) = (m.id.clone(), m.parts.len() as u32 - 1);
+            g.emit(Event::PartStarted { session_id: self.shared.id.clone(), message_id: id.clone(), index, part: part.clone() });
+            (id, index, part, format!("{what} ({}/{MOST}).", n + 1))
+        };
+        self.notice(NoticeLevel::Info, what);
+        self.store_note(&id, index, &part).await;
+        true
+    }
+
+    /// A line for the result of a call the model already made with the same result several times
+    /// this turn: nothing is blocked, but a loop is named. Waiting on something is not a loop.
+    fn repeated(&self, name: &str, input: &str, output: &str) -> Option<String> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let name = canonical_tool_name(name);
+        if name.starts_with("agent_") || matches!(name, "job_output" | "browser" | "desktop" | "ask_user" | "todo" | "task") {
+            return None;
+        }
+        let hash = |s: &str| {
+            let mut h = DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish()
+        };
+        let entry = (hash(&format!("{name}\0{input}")), hash(output));
+        let times = {
+            let mut recent = self.recent_calls.lock().unwrap_or_else(|e| e.into_inner());
+            recent.push_back(entry);
+            if recent.len() > 24 {
+                recent.pop_front();
+            }
+            recent.iter().filter(|e| **e == entry).count()
+        };
+        if times == 8 {
+            self.notice(NoticeLevel::Warn, format!("The model has made the same {name} call {times} times with the same result; it may be stuck."));
+        }
+        (times >= 3).then(|| {
+            format!("\n\n[codado: you made this same call {times} times recently and got the same result each time. Repeating it will not change that: try a different approach, or tell the user what blocks you.]")
+        })
+    }
+
     /// Discards everything streamed into message `mi` (before a retry of the same step).
     async fn reset_message(&self, mi: usize) {
         let message = {
@@ -997,6 +1303,7 @@ impl Turn {
             None => return s.end(None, true),
             Some(Err(e)) => {
                 self.provider_failed(provider.id(), &e);
+                s.outage = outage_of(&e);
                 s.context_overflow = e.is_context_overflow();
                 s.garbled_output = e.is_garbled_output();
                 s.garbled_repetition = e.is_garbled_repetition();
@@ -1019,6 +1326,7 @@ impl Turn {
                         if !cancel.is_cancelled() {
                             self.provider_failed(provider.id(), &e);
                         }
+                        s.outage = outage_of(&e);
                         s.context_overflow = e.is_context_overflow();
                         s.garbled_output = e.is_garbled_output();
                         s.garbled_repetition = e.is_garbled_repetition();
@@ -1372,7 +1680,16 @@ impl Turn {
     }
 
     fn finish_call(&self, mi: usize, index: u32, state: ToolState, output: ToolOutput) {
-        let output = self.fit_output(output);
+        let mut output = self.fit_output(output);
+        if matches!(state, ToolState::Completed | ToolState::Error) {
+            let call = match self.shared.lock().messages[mi].parts.get(index as usize) {
+                Some(Part::ToolCall(tc)) => Some((tc.name.clone(), tc.input.clone())),
+                _ => None,
+            };
+            if let Some(line) = call.and_then(|(name, input)| self.repeated(&name, &input, &output.content)) {
+                output.content.push_str(&line);
+            }
+        }
         let todos = output
             .metadata
             .get("todos")
@@ -2486,6 +2803,37 @@ struct StreamEnd {
     request_rejected: bool,
     /// The provider rejected the request because the prompt/context exceeded the model's limit.
     context_overflow: bool,
+    /// The provider is unavailable for now (see `ProviderError::is_outage`), with the wait it
+    /// asked for (zero when it named none).
+    outage: Option<Duration>,
+}
+
+fn outage_of(e: &ProviderError) -> Option<Duration> {
+    let asked = if let ProviderError::Http { retry_after, .. } = e { *retry_after } else { None };
+    e.is_outage().then(|| asked.unwrap_or_default())
+}
+
+/// The waits of one step for a provider that is unavailable.
+#[derive(Default)]
+struct Outage {
+    tries: u32,
+    /// Tries that failed after the answer had begun: each is paid for, so there are fewer.
+    begun: u32,
+    since: Option<Instant>,
+}
+
+impl Outage {
+    /// The next wait: 15 s, doubling up to 10 minutes (a little random, so waiting agents do not
+    /// all ask at once), or what the provider asked for. `None` once `limit` is used up.
+    fn next(&mut self, asked: Duration, begun: bool, limit: Duration) -> Option<Duration> {
+        const MOST_BEGUN: u32 = 6;
+        self.begun += u32::from(begun);
+        let waited = self.since.get_or_insert_with(Instant::now).elapsed();
+        let own = Duration::from_secs(15).saturating_mul(1 << self.tries.min(6)).min(Duration::from_secs(600));
+        let wait = own.mul_f64(rand::random_range(0.8..1.2)).max(asked);
+        self.tries += 1;
+        (self.begun <= MOST_BEGUN && waited + wait <= limit).then_some(wait)
+    }
 }
 
 impl StreamEnd {
@@ -2505,6 +2853,7 @@ impl StreamEnd {
                 garbled_repetition: false,
                 request_rejected: false,
                 context_overflow: false,
+                outage: None,
             }
         } else {
             StreamEnd { usage: None, started: false, ..self }
@@ -2545,6 +2894,7 @@ struct Streamer<'a> {
     garbled_repetition: bool,
     request_rejected: bool,
     context_overflow: bool,
+    outage: Option<Duration>,
     /// The provider, and when the request went out (for its health: latency to the first byte).
     provider_id: String,
     started: Instant,
@@ -2568,6 +2918,7 @@ impl<'a> Streamer<'a> {
             garbled_repetition: false,
             request_rejected: false,
             context_overflow: false,
+            outage: None,
             provider_id: provider_id.to_owned(),
             started: Instant::now(),
             answered: false,
@@ -2734,6 +3085,7 @@ impl<'a> Streamer<'a> {
             garbled_repetition: self.garbled_repetition,
             request_rejected: self.request_rejected,
             context_overflow: self.context_overflow,
+            outage: self.outage,
         }
     }
 }
@@ -3110,6 +3462,9 @@ mod tests {
             assert!(retry_plan(&[user(), answer(done)]).unwrap_err().contains("completed"), "{done:?}");
         }
         assert!(retry_plan(&[user(), earlier, answer(FinishReason::Stop)]).is_err());
+        // An answer that was asked to go on is not done.
+        let cut = msg(Role::Assistant, Some(FinishReason::Length), vec![Part::Text { text: "a".into() }, Part::Note { text: "go on".into() }]);
+        assert_eq!(retry_plan(&[user(), cut, answer(FinishReason::Error)]), Ok(vec![2]));
         // Only the last user turn counts: a failure in an earlier turn is history.
         assert!(retry_plan(&[user(), answer(FinishReason::Error), user(), answer(FinishReason::Stop)]).is_err());
     }

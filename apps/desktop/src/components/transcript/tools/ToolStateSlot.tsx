@@ -75,7 +75,7 @@ function RunningToolSpinner({ part }: { part: ToolCallPart }) {
   const now = useNow(1000);
   const config = useConfig();
   const elapsed = toolDurationMs(part, now);
-  const timeout = toolTimeoutMs(part, config?.limits.shell_timeout_ms, config?.limits.shell_max_timeout_ms);
+  const timeout = toolTimeoutMs(part, config?.limits.shell_max_timeout_ms);
   const progress = elapsed != null && timeout != null && timeout > 0 ? elapsed / timeout : null;
   return <Spinner size={12} label="Running" progress={progress} />;
 }

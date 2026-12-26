@@ -201,7 +201,7 @@ treat each as optional), implemented in `codado-daemon` (see `docs/handoff/codad
   needs one, OpenRouter included).
 - `list_providers` → `{ providers: [ProviderStatus] }`, `get_workspace_info { cwd }` → `{ cwd,
   is_git, branch, dirty_count, ahead, behind, remote_host, dirty_known, upstream }` (the hardened
-  git invocation of the session context; `git status` only in `[git] trusted_dirs`, so
+  git invocation of the session context; here `git status` runs only in `[git] trusted_dirs`, so
   `dirty_known` is false elsewhere; the remote's host only, never its user name or token),
   `list_allow_rules { session_id }` → `{ rules: [{ id, tool, pattern, created_at }] }` with ids
   stable for a rule's content, `remove_allow_rule`, `list_jobs { session_id | null }` → `{ jobs:
@@ -334,7 +334,8 @@ font_size = 14
 notifications = true
 ```
 The daemon also loads a `.env` file from the config dir (and `CODADO_ENV_FILE` if set) into its
-own environment at startup. A `.env` value with a NUL byte or over 32 767 UTF-16 units is skipped
+own environment at startup. A key or token in `.env` replaces a variable of that name that is already
+set (what the user saved in codado wins); other variables there do not. A `.env` value with a NUL byte or over 32 767 UTF-16 units is skipped
 with a warning that names only the variable; a `config.toml` parse error names the line and
 column, never the offending text. The daemon resolves each provider's key when it builds the
 provider (a key set with `set_api_key` while it runs, else `api_key`, else the variable
@@ -386,12 +387,33 @@ Keeping the context inside the window (`turn.rs`, `compact.rs`):
   (`Turn::fit_output`). An output over its share keeps its head and tail with a note: what was
   left out, and to ask for less. The calls still running keep at least 4 000 characters each.
 - **Proactive compaction** runs before a step at the ceiling. A summarizer failure leaves the
-  history as it is and is not asked again that turn. The exception is past the model's window:
+  history as it is; it is asked again that turn only once the context grew by a thirtieth of the
+  ceiling. The exception is past the model's window:
   there it compacts anyway, with the fallback checkpoint if need be. A provider that accepts
   more than the window it lists would otherwise get a context the model is lost in.
 - **The summary.** It is asked to stay under about 3,000 words, condensing finished work, so it
   does not grow with every compaction. Its output limit is 16 384 tokens (less if the model
-  allows less). One cut off at the limit is asked for once more, shorter, before falling back.
+  allows less). One cut off at the limit is asked for once more, shorter, before falling back; one
+  that failed on an outage is asked for once more after 3 s. It reads up to 180 000 characters of
+  history, or as many characters as the model's window has tokens when that is more; when the history
+  is longer, tool outputs are cut further first (`TOOL_OUTPUT_CAPS`).
+
+What the model is told besides the conversation (`situation.rs`): `Part::Note`s, rendered as
+`<system-reminder>` text and never rewritten, so the prefix cache holds. One goes with the user's
+message (time, time away, context use, a stopped or failed last turn, a changed mode, branch or
+instructions file); during a turn another follows after 30 minutes, 20 % more context, a compaction or
+a mode change. What was last announced is in `Session.meta.situation`.
+
+Unattended turns (`turn.rs`):
+- **Outages.** A step that fails because the provider is unavailable (`ProviderError::is_outage`, or an
+  answer the provider broke off) waits 15 s, doubling to 10 minutes, or as long as `Retry-After` says,
+  and asks again, within `limits.outage_wait_secs` (default 12 h). Only when the provider has answered in
+  this session before; at most 6 times after an answer had begun (each was paid for). A stop ends
+  the wait, a message ends it by asking at once.
+- **Unfinished answers.** One cut off at the output limit, or with neither text nor a call, gets a note
+  asking it to go on (`Turn::go_on`), at most 3 times in a row.
+- **Repeated calls.** From the third identical call with an identical result on, the result says so
+  (`Turn::repeated`); waiting tools (`job_output`, `agent_*`, `browser`, `desktop`) do not count.
 
 Permissions (`permissions.rs`, the real trust boundary: the model can be steered by anything it
 reads, so every decision is made by the daemon on what a call will actually do):
@@ -478,7 +500,10 @@ reads, so every decision is made by the daemon on what a call will actually do):
   from an empty environment (no provider key), without system configuration or optional locks, and
   with every program-running setting (`core.fsmonitor`, pager, hooks path, `diff.external`, ssh and
   credential helpers) overridden on the command line. `git status` (which runs content filters named
-  in the repository's own configuration) runs only for folders listed in `[git] trusted_dirs`.
+  in the repository's own configuration) runs only for folders listed in `[git] trusted_dirs`. The
+  `git` tool's `status` and `diff` follow the same rule, except in `auto`, where they also run in the
+  session's own repository (`gitcmd::auto_root`: never the home folder or above; the shell could
+  run the same commands there unasked).
 - Background jobs. Switching a session to `read_only` stops its running jobs (their output stays
   readable with `job_output`) and says so; stopping a turn names the jobs that keep running; on Unix
   the job registry journals each job's process group in `<data_dir>/jobs.json` so the next daemon
@@ -520,8 +545,9 @@ so no crate creates a private directory with a plain `create_dir_all`).
 - `shell { command, timeout_ms?, workdir?, background? }` — command is written to a temp script file
   and executed by the configured shell (`bash <file>` / `pwsh -NoProfile -File <file>`), so there is
   NO command-line quoting layer at all. Output (stdout+stderr merged, ANSI stripped) streams live; cap
-  30 000 chars to the model (head + tail with a marker), full output kept as a blob. Timeout default
-  120 s, max 600 s; kills the whole process tree (Windows Job Object). `background: true` returns a
+  30 000 chars to the model (head + tail with a marker), full output kept as a blob. A command
+  without `timeout_ms` that takes 120 s goes on as a background job; with one (max 600 s) its whole
+  process tree is killed then (Windows Job Object). `background: true` returns a
   `job_id`; `job_output { job_id }` and `job_kill { job_id }` manage it. The script lives in a
   private scratch directory (Unix: `$XDG_RUNTIME_DIR/codado`, else `<data_dir>/tmp`, mode 0700,
   refused unless owned by the current user; files are created exclusively with mode 0600 and

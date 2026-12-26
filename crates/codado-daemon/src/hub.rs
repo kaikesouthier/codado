@@ -524,7 +524,8 @@ impl HubInner {
     /// lock, so no command can be lost between the check and the removal.
     pub fn try_remove_idle(&self, shared: &Arc<SessionShared>, rx: &mpsc::UnboundedReceiver<ActorCmd>) -> bool {
         let mut actors = lock(&self.actors);
-        if !rx.is_empty() {
+        // One with background jobs stays: it is the one to tell its model when they end or are stopped.
+        if !rx.is_empty() || !self.jobs.running(&shared.id).is_empty() {
             return false;
         }
         if actors.get(&shared.id).is_some_and(|h| Arc::ptr_eq(&h.shared, shared)) {
@@ -1218,6 +1219,7 @@ impl SessionHub {
                 | COMPACTION_META_KEY
                 | AGENT_META_KEY
                 | session::META_AGENT_WAKES
+                | crate::situation::META_SITUATION
                 | codado_core::protocol::AGENT_OPTIONS_META_KEY
                 | crate::worktree::GUARD_META_KEY
         ) {

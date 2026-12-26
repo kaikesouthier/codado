@@ -175,6 +175,8 @@ struct Tracked {
 
 pub struct Headless<O: Write, E: Write> {
     style: OutputStyle,
+    /// Background jobs of the session that outlive the run.
+    running_jobs: Vec<String>,
     out: Sink<O>,
     err: Sink<E>,
     last: Option<Stream>,
@@ -240,6 +242,7 @@ impl<O: Write, E: Write> Headless<O, E> {
     ) -> io::Result<Self> {
         let mut h = Self {
             style,
+            running_jobs: Vec::new(),
             out: Sink::new(out),
             err: Sink::new(err),
             last: None,
@@ -634,7 +637,7 @@ impl<O: Write, E: Write> Headless<O, E> {
             Part::Text { text } => self.catch_up(key, text, Kind::Text),
             Part::Reasoning { text, .. } => self.catch_up(key, text, Kind::Reasoning),
             Part::ToolCall(tc) => self.on_tool(key, tc),
-            Part::Attachment { .. } | Part::Unknown => Ok(()),
+            Part::Attachment { .. } | Part::Note { .. } | Part::Unknown => Ok(()),
         }
     }
 
@@ -1036,12 +1039,18 @@ impl<O: Write, E: Write> Headless<O, E> {
                 "usage": usage,
                 "cost_usd": cost,
                 "elapsed_ms": elapsed.as_millis() as u64,
+                "running_jobs": self.running_jobs,
             }));
         }
         if self.out.written && !self.out.at_line_start {
             self.out.write("\n")?;
             self.out.flush()?;
             self.last = Some(Stream::Out);
+        }
+        if !self.running_jobs.is_empty() {
+            let text = format!("warning: still running in the background: {}. They go on until they end or the daemon stops (`codado stop`).", self.running_jobs.join(", "));
+            let line = self.paint(YELLOW, &text);
+            self.info_line(&line)?;
         }
         match outcome {
             Outcome::Completed => {}
@@ -1552,6 +1561,13 @@ pub async fn run(args: RunArgs) -> anyhow::Result<ExitCode> {
                     Err(e) => queue.extend(resync.failed(&session.id, e)),
                 },
                 Action::Finish(outcome) => {
+                    // A slow command moves to the background: whoever reads the result must know that
+                    // it is still at work.
+                    if outcome == Outcome::Completed
+                        && let Ok(Ok(jobs)) = tokio::time::timeout(Duration::from_secs(3), client.list_jobs(Some(&session.id))).await
+                    {
+                        h.running_jobs = jobs.into_iter().filter(|j| j.status == codado_core::protocol::JobStatus::Running).map(|j| j.job_id.to_string()).collect();
+                    }
                     h.finish(&outcome, started.elapsed())?;
                     return Ok(outcome.exit_code());
                 }

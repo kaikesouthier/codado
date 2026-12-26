@@ -279,6 +279,8 @@ export class AppStore {
   private pendingPrune: StoreKey[] = [];
   /** False while Home or Settings replaces the session panes (then they are not on screen). */
   private sessionViewShown = true;
+  /** The app's window is hidden in the tray or minimized. */
+  private windowHidden = false;
   private readonly eventTaps = new Set<(ev: Event) => void>();
   private readonly internals = new Map<SessionId, Internals>();
   private queue: Event[] = [];
@@ -860,6 +862,12 @@ export class AppStore {
     this.sessionViewShown = shown;
   }
 
+  setWindowHidden(hidden: boolean): void {
+    if (this.windowHidden === hidden) return;
+    this.windowHidden = hidden;
+    if (!hidden) this.markOnScreenRead();
+  }
+
   /** Mark the main and split sessions read, but only if they are actually on screen. */
   markOnScreenRead(): void {
     const { activeSessionId: a, splitSessionId: s } = this.ui;
@@ -1333,7 +1341,7 @@ export class AppStore {
 
   private isOnScreen(sid: SessionId): boolean {
     const visible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
-    return visible && this.sessionViewShown && (this.ui.activeSessionId === sid || this.ui.splitSessionId === sid);
+    return visible && !this.windowHidden && this.sessionViewShown && (this.ui.activeSessionId === sid || this.ui.splitSessionId === sid);
   }
 
   private inner(sid: SessionId): Internals {

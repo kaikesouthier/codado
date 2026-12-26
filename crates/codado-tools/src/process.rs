@@ -324,7 +324,7 @@ impl Running {
         cancel: &CancellationToken,
         on_chunk: impl FnMut(CleanChunk),
     ) -> PumpResult {
-        self.pump_detachable(timeout, cancel, &CancellationToken::new(), Duration::ZERO, on_chunk).await
+        self.pump_detachable(timeout, false, cancel, &CancellationToken::new(), Duration::ZERO, on_chunk).await
     }
 
     /// [`Running::pump`], and when `detach` fires the process gets `detach_grace` more to finish;
@@ -334,6 +334,7 @@ impl Running {
     pub(crate) async fn pump_detachable(
         &mut self,
         timeout: Option<Duration>,
+        detach_on_timeout: bool,
         cancel: &CancellationToken,
         detach: &CancellationToken,
         detach_grace: Duration,
@@ -368,11 +369,18 @@ impl Running {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break Ended::Cancelled,
-                _ = timeout_fut => break Ended::TimedOut,
+                _ = timeout_fut, if !detach_on_timeout || self.status.is_none() => {
+                    break if detach_on_timeout { Ended::Detached } else { Ended::TimedOut };
+                }
                 _ = detach.cancelled(), if detach_at.is_none() => {
                     detach_at = Some(tokio::time::Instant::now() + detach_grace);
                 }
                 _ = detach_fut, if self.status.is_none() => break Ended::Detached,
+                // Before the output: a leftover process that never stops printing must not hold it up.
+                _ = grace_fut => {
+                    killed_leftovers = true;
+                    break Ended::Exited;
+                }
                 chunk = self.rx.recv(), if self.rx_open => match chunk {
                     Some(c) => on_chunk(c),
                     None => self.rx_open = false,
@@ -385,10 +393,6 @@ impl Running {
                     if self.rx_open {
                         grace = Some(tokio::time::Instant::now() + EXIT_GRACE);
                     }
-                }
-                _ = grace_fut => {
-                    killed_leftovers = true;
-                    break Ended::Exited;
                 }
             }
         };

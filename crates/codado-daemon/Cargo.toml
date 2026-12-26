@@ -39,6 +39,9 @@ image = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Time"] }
+
 [dev-dependencies]
 codado-mcp = { workspace = true, features = ["testserver"] }
 tempfile = { workspace = true }

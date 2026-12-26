@@ -80,7 +80,7 @@ fn schema() -> Value {
         "type": "object",
         "properties": {
             "command": {"type": "string", "description": "The command or multi-line script to run, exactly as you would type it in the shell"},
-            "timeout_ms": {"type": "integer", "minimum": 1000, "maximum": 600000, "description": "Timeout in milliseconds for foreground commands (default 120000, max 600000)"},
+            "timeout_ms": {"type": "integer", "minimum": 1000, "maximum": 600000, "description": "Kill the command after this many milliseconds (max 600000). Leave it out for builds and tests: after 120000 ms they move to a background job instead"},
             "workdir": {"type": "string", "description": "Directory to run in (default: the session working directory)"},
             "background": {"type": "boolean", "default": false, "description": "Start as a background job and return its job_id immediately (for servers, watchers, long builds)"}
         },
@@ -687,8 +687,9 @@ impl Tool for ShellTool {
              interactive prompts fail: use non-interactive flags (-y, --yes, --no-pager). stdout and stderr \
              are merged and ANSI colors removed; output longer than 30000 characters keeps its beginning and \
              end, and the full output is saved to a file you can read or grep. A non-zero exit code is \
-             reported at the end as [exit code N]. Default timeout 120000 ms (max 600000); on timeout the \
-             whole process tree is killed. Processes a command leaves running in the background (`&`) are \
+             reported at the end as [exit code N]. A command still running after 120000 ms moves to a \
+             background job and keeps running; with timeout_ms set (max 600000) its whole process tree is \
+             killed at that time instead. Processes a command leaves running in the background (`&`) are \
              stopped when it finishes: for servers, watchers and other long-running processes set \
              background=true, which returns a job_id at once; read its output with job_output and stop it \
              with job_kill. Prefer the read, grep, glob, list, edit and write tools over cat, grep, find, \
@@ -816,7 +817,9 @@ impl Tool for ShellTool {
             _ => ctx.limits.shell_timeout_ms,
         }
         .clamp(1000, ctx.limits.shell_max_timeout_ms.max(1000));
-        run_foreground(&ctx, &shell, &id, &args.command, running, timeout_ms, &workdir).await
+        // A limit the model chose ends the command; the default one only ends the waiting.
+        let keep = !args.timeout_ms.is_some_and(|t| t > 0);
+        run_foreground(&ctx, &shell, &id, &args.command, running, timeout_ms, keep, &workdir).await
     }
 }
 
@@ -832,6 +835,7 @@ async fn run_foreground(
     command: &str,
     mut running: crate::process::Running,
     timeout_ms: u64,
+    keep: bool,
     workdir: &Path,
 ) -> ToolOutput {
     let started = Instant::now();
@@ -840,7 +844,7 @@ async fn run_foreground(
     let mut collector = Collector::new(cap);
     let mut ui = UiThrottle::new(ctx.output.is_active());
     let result = running
-        .pump_detachable(Some(Duration::from_millis(timeout_ms)), &ctx.cancel, &ctx.detach, DETACH_GRACE, |chunk| {
+        .pump_detachable(Some(Duration::from_millis(timeout_ms)), keep, &ctx.cancel, &ctx.detach, DETACH_GRACE, |chunk| {
             ui.send(&ctx.output, chunk.ui);
             if !chunk.model.is_empty() {
                 collector.push(&chunk.model);
@@ -849,43 +853,13 @@ async fn run_foreground(
         .await;
     let duration_ms = started.elapsed().as_millis() as u64;
     if result.ended == Ended::Detached {
-        return moved_to_background(ctx, shell, command, running, collector, cap, started_at, duration_ms, workdir);
+        return moved_to_background(ctx, shell, id, command, running, collector, cap, started_at, duration_ms, workdir).await;
     }
-    let output_path = output_file_path(ctx, id);
     let total_chars = collector.total_chars;
-    let note = format!("full output saved to {}; read or grep it for the omitted part", output_path.display());
+    let output_path = output_file_path(ctx, id);
+    let note = saved_note(&output_path);
     let (mut content, truncated, full) = collector.finish(cap, &note);
-    let mut blob = None;
-    if let Some(full) = full {
-        match ctx.blobs.put(full.as_bytes()).await {
-            Ok(sha) => blob = Some(sha),
-            Err(e) => tracing::warn!("could not store full shell output: {e}"),
-        }
-        let path = output_path.clone();
-        // Under the data directory when the path above is (a session whose id is a plain name).
-        let session_dir = ctx
-            .policy
-            .saved_outputs
-            .clone()
-            .filter(|root| path.starts_with(root))
-            .map(|root| (root, ctx.session_id.as_str().to_owned()));
-        let saved = tokio::task::spawn_blocking(move || {
-            // The private output directory is verified first; the file is created exclusively.
-            match &session_dir {
-                Some((root, session)) => {
-                    crate::privdir::ensure_session_outputs_dir(root, session)?;
-                }
-                None => {
-                    output_dir()?;
-                }
-            }
-            create_private_file(&path, full.as_bytes())
-        })
-        .await;
-        if !matches!(saved, Ok(Ok(()))) {
-            content = content.replace(&note, "the full output could not be saved");
-        }
-    }
+    let blob = save_full_output(ctx, &output_path, full, &note, &mut content).await;
     if content.trim().is_empty() {
         content = "(no output)".to_owned();
     }
@@ -942,12 +916,55 @@ async fn run_foreground(
     out
 }
 
-/// The user steered the session while the command ran: it goes on as a background job, and the
-/// call returns what it printed so far.
+fn saved_note(path: &Path) -> String {
+    format!("full output saved to {}; read or grep it for the omitted part", path.display())
+}
+
+/// Keeps the whole output of a command whose result was shortened, as a blob and as a file the model
+/// can read (`note`, in `content`, names it). Returns the blob.
+async fn save_full_output(ctx: &ToolCtx, path: &Path, full: Option<String>, note: &str, content: &mut String) -> Option<String> {
+    let full = full?;
+    let blob = match ctx.blobs.put(full.as_bytes()).await {
+        Ok(sha) => Some(sha),
+        Err(e) => {
+            tracing::warn!("could not store full shell output: {e}");
+            None
+        }
+    };
+    let path = path.to_path_buf();
+    // Under the data directory when the path above is (a session whose id is a plain name).
+    let session_dir = ctx
+        .policy
+        .saved_outputs
+        .clone()
+        .filter(|root| path.starts_with(root))
+        .map(|root| (root, ctx.session_id.as_str().to_owned()));
+    let saved = tokio::task::spawn_blocking(move || {
+        // The private output directory is verified first; the file is created exclusively.
+        match &session_dir {
+            Some((root, session)) => {
+                crate::privdir::ensure_session_outputs_dir(root, session)?;
+            }
+            None => {
+                output_dir()?;
+            }
+        }
+        create_private_file(&path, full.as_bytes())
+    })
+    .await;
+    if !matches!(saved, Ok(Ok(()))) {
+        *content = content.replace(note, "the full output could not be saved");
+    }
+    blob
+}
+
+/// The user steered the session while the command ran, or it reached the default time limit: it
+/// goes on as a background job, and the call returns what it printed so far.
 #[allow(clippy::too_many_arguments)]
-fn moved_to_background(
+async fn moved_to_background(
     ctx: &ToolCtx,
     shell: &ShellSpec,
+    id: &str,
     command: &str,
     running: crate::process::Running,
     collector: Collector,
@@ -958,15 +975,19 @@ fn moved_to_background(
 ) -> ToolOutput {
     let pid = running.tree.pid();
     let total_chars = collector.total_chars;
-    let (mut content, truncated, _) = collector.finish(cap, "the middle of the output so far was omitted");
+    let output_path = output_file_path(ctx, id);
+    let note = saved_note(&output_path);
+    let (mut content, truncated, full) = collector.finish(cap, &note);
     let job = ctx.jobs.adopt(ctx.session_id.clone(), command.to_owned(), shell.label.clone(), running, started_at);
+    let blob = save_full_output(ctx, &output_path, full, &note, &mut content).await;
     if content.trim().is_empty() {
         content = "(no output yet)".to_owned();
     }
+    let why = if ctx.detach.is_cancelled() { "the user sent a message" } else { "it is taking long" };
     let content = format!(
-        "{}\n[the user sent a message, so after {:.1}s this command moved to background job {job} (pid {pid}); it keeps \
+        "{}\n[{why}, so after {:.1}s this command moved to background job {job} (pid {pid}); it keeps \
          running, with no timeout. job_output with job_id={job} reads its output from here on (wait_ms waits for it to \
-         finish); job_kill stops it]",
+         finish: do that before you finish your answer if the task depends on it); job_kill stops it]",
         content.trim_end_matches('\n'),
         duration_ms as f64 / 1000.0
     );
@@ -983,6 +1004,10 @@ fn moved_to_background(
         "output_chars": total_chars,
     }));
     out.truncated = truncated;
+    out.full_output_blob = blob;
+    if truncated {
+        out.metadata["full_output_path"] = json!(output_path.display().to_string());
+    }
     out
 }
 
@@ -1024,7 +1049,8 @@ async fn start_background(
     } else {
         format!(
             "Started background job {id} (pid {pid}) in {}.\n{status_and_output}\nUse job_output with \
-             job_id={id} to read new output (wait_ms waits for it to finish) and job_kill to stop it.",
+             job_id={id} to read new output (wait_ms waits for it to finish) and job_kill to stop it. When it ends you get a note, but only while \
+             you are working: if the task depends on it, wait for it before you finish your answer.",
             shell.label
         )
     };

@@ -540,6 +540,10 @@ pub struct Limits {
     /// above the few turns a small task takes, so agents finishing one after another do not leave
     /// the parent asleep until the user writes again.
     pub agent_wakes: u32,
+    /// How long a running task waits for a provider that stopped answering (network down, server
+    /// errors, rate limits), asking again now and then, before it ends with the error; 0 ends it
+    /// at once.
+    pub outage_wait_secs: u64,
 }
 
 impl Default for Limits {
@@ -560,6 +564,7 @@ impl Default for Limits {
             max_subagents: 4,
             max_agent_depth: 3,
             agent_wakes: 64,
+            outage_wait_secs: 12 * 60 * 60,
         }
     }
 }

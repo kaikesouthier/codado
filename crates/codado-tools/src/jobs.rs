@@ -312,7 +312,7 @@ impl JobRegistry {
                     map.values().filter(|j| &j.info.session_id == session).map(|j| &j.info.id).collect();
                 mine.sort();
                 if mine.is_empty() {
-                    Err(format!("Error: no background job {id}. This session has no background jobs."))
+                    Err(format!("Error: no background job {id}. This session has no background jobs (a restart of codado stops them and forgets them)."))
                 } else {
                     let list: Vec<String> = mine.iter().map(|i| i.to_string()).collect();
                     Err(format!("Error: no background job {id}. This session's jobs: {}.", list.join(", ")))
@@ -425,7 +425,7 @@ fn job_output_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "job_id": {"type": "string", "description": "Id returned by shell with background=true"},
+            "job_id": {"type": "string", "description": "Job id the shell result gave"},
             "wait_ms": {"type": "integer", "minimum": 0, "maximum": 600000, "description": "Wait up to this many milliseconds for the job to exit before returning (returns early when it exits). Default 0"}
         },
         "required": ["job_id"],
@@ -441,7 +441,7 @@ impl Tool for JobOutputTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "job_output".to_owned(),
-            description: "Get the output a background job (started with shell background=true) produced since \
+            description: "Get the output a background job (a shell command started with background=true, or moved there because it took long) produced since \
                 the last job_output call, plus whether it is still running or its exit code. Set wait_ms to \
                 block until the job exits (or the wait elapses), e.g. to wait for a build. Do not call it in \
                 a tight loop; do other work in between."
@@ -524,7 +524,7 @@ fn job_kill_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "job_id": {"type": "string", "description": "Id returned by shell with background=true"}
+            "job_id": {"type": "string", "description": "Job id the shell result gave"}
         },
         "required": ["job_id"],
         "additionalProperties": false
@@ -536,7 +536,7 @@ impl Tool for JobKillTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "job_kill".to_owned(),
-            description: "Stop a background job started with shell background=true, killing its whole process \
+            description: "Stop a background job of the shell tool, killing its whole process \
                 tree. Returns any output it produced since the last job_output call."
                 .to_owned(),
             parameters: job_kill_schema(),

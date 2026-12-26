@@ -69,6 +69,9 @@ export function sanitizeSettings(raw: unknown, base: AppSettings = DEFAULT_APP_S
       d.lastSessionId === null ? null : typeof d.lastSessionId === 'string' && SESSION_ID.test(d.lastSessionId) ? d.lastSessionId : base.lastSessionId,
     browserPane: oneOf(d.browserPane, ['app', 'window'] as const, base.browserPane),
     checkForUpdates: bool(d.checkForUpdates, base.checkForUpdates),
+    keepInTray: bool(d.keepInTray, base.keepInTray),
+    keepAwake: bool(d.keepAwake, base.keepAwake),
+    trayHintShown: bool(d.trayHintShown, base.trayHintShown),
   };
 }
 

@@ -34,7 +34,9 @@ import {
   MessageChannelMain,
   nativeTheme,
   net,
+  Notification,
   powerMonitor,
+  powerSaveBlocker,
   protocol,
   screen,
   session,
@@ -54,6 +56,7 @@ import type { DaemonPublicInfo } from '../src/lib/protocol/types';
 import { parseCliBuildInfo, planDaemonRestart as planRestart, shouldUpgradeDaemon } from './build-info';
 import { dataDir, discover, ensureDaemon, inspectInstalledCli, resolveCodadoBinary, restartWithHandoff, runCodado, stopDaemonNow } from './daemon';
 import { openExternalLimited } from './external';
+import { KeepAwake } from './keep-awake';
 import { registerNativeHandlers, windowState } from './native';
 import { decideWindowChrome, isTrustedSender, overlayColors, parseArgvCommand, resolveDevSwitches, safeExternalUrl, windowBackground, type ChromeDecision } from './platform';
 import { SettingsStore } from './settings';
@@ -320,8 +323,30 @@ function start(): void {
     getWindow,
   );
 
+  const awake = new KeepAwake({
+    start: () => powerSaveBlocker.start('prevent-app-suspension'),
+    stop: (id) => void powerSaveBlocker.stop(id),
+  });
+  function updateAwake(): void {
+    awake.update({ enabled: settings.get().keepAwake, running: tray.current.running, onBattery: powerMonitor.isOnBatteryPower() });
+  }
+
+  /** The window was closed into the tray for the first time: say where the app went. */
+  function tellAboutTray(): void {
+    if (settings.get().trayHintShown || !Notification.isSupported()) return;
+    settings.update({ trayHintShown: true });
+    const n = new Notification({
+      title: 'codado is still here',
+      body: 'It stays in the tray to notify you about your sessions. Settings › Notifications turns that off.',
+      icon: process.platform === 'win32' ? undefined : appIcon(128),
+    });
+    n.on('click', showWindow);
+    n.show();
+  }
+
   function onBadge(counts: BadgeCounts): void {
     tray.update(counts);
+    updateAwake();
     if (process.platform === 'linux') app.setBadgeCount(counts.needsYou);
     const win = getWindow();
     if (win && counts.needsYou > lastNeedsYou && !win.isFocused()) win.flashFrame(true);
@@ -343,7 +368,8 @@ function start(): void {
       cancelId: connected ? 2 : 1,
       noLink: true,
     };
-    const r = await (win ? dialog.showMessageBox(win, opts) : dialog.showMessageBox(opts));
+    // A dialog of a hidden window would be hidden too.
+    const r = await (win?.isVisible() ? dialog.showMessageBox(win, opts) : dialog.showMessageBox(opts));
     if (r.response === opts.cancelId) return;
     if (connected && r.response === 1) {
       const ok = await link.shutdownDaemon('graceful');
@@ -361,6 +387,7 @@ function start(): void {
   async function offerRecovery(win: BrowserWindow, kind: 'crash' | 'hang', reason: string, resetBudget: () => void): Promise<void> {
     if (recoveryOpen || quitting || win.isDestroyed()) return;
     recoveryOpen = true;
+    if (!win.isVisible()) win.show(); // closed into the tray: a dialog needs its window
     const crash = kind === 'crash';
     const buttons = crash ? ['Reload', 'Reload without reopening the last session', 'Quit'] : ['Wait', 'Reload', 'Quit'];
     const quitIndex = buttons.length - 1;
@@ -417,6 +444,7 @@ function start(): void {
       win?.setBackgroundColor(windowBackground(nativeTheme.shouldUseDarkColors));
     }
     if (next.browserPane !== previous.browserPane) link.updateBrowserClient();
+    if (next.keepAwake !== previous.keepAwake) updateAwake();
     for (const w of BrowserWindow.getAllWindows()) if (!w.isDestroyed()) w.webContents.send(IPC.settingsChanged, next);
   }
 
@@ -517,7 +545,8 @@ function start(): void {
     const sendState = () => {
       if (!win.isDestroyed()) win.webContents.send(IPC.windowState, windowState(win));
     };
-    for (const ev of ['maximize', 'unmaximize', 'focus', 'blur', 'enter-full-screen', 'leave-full-screen', 'restore'] as const) win.on(ev as 'maximize', sendState);
+    for (const ev of ['maximize', 'unmaximize', 'focus', 'blur', 'enter-full-screen', 'leave-full-screen', 'restore', 'minimize', 'show', 'hide'] as const) win.on(ev as 'maximize', sendState);
+    win.on('show', () => tray.refresh()); // Windows makes a new taskbar button, without the badge
     win.on('focus', () => win.flashFrame(false));
     // The browser's own window opens on the app's monitor: tell the daemon when the app settles on
     // another one (and once the window exists: a handshake before it had no point to send).
@@ -588,6 +617,18 @@ function start(): void {
     });
     wc.on('responsive', cancelHang);
     wc.on('destroyed', cancelHang);
+    // The page raises the notifications, so closing the window only hides it (Settings ›
+    // Notifications). Quit in the tray menu, an update and the end of the OS session do quit.
+    win.on('close', (e) => {
+      if (quitting || recoveryOpen || !settings.get().keepInTray || !tray.available || wc.isCrashed()) return;
+      e.preventDefault();
+      win.hide();
+      tellAboutTray();
+    });
+    win.on('session-end', () => {
+      quitting = true;
+      settings.flush();
+    });
     win.on('closed', () => {
       cancelHang();
       display.dispose();
@@ -783,6 +824,8 @@ function start(): void {
       ]);
     }
     powerMonitor.on('resume', () => link.retryNow());
+    powerMonitor.on('on-battery', updateAwake);
+    powerMonitor.on('on-ac', updateAwake);
     app.on('activate', () => {
       if (!getWindow()) mainWindow = createWindow();
     });
@@ -794,10 +837,12 @@ function start(): void {
     settings.flush();
   });
   app.on('window-all-closed', () => {
-    // Sessions keep running in the daemon; the app itself quits.
+    // Sessions keep running in the daemon; the app itself quits (a window closed into the tray is
+    // only hidden and does not get here).
     app.quit();
   });
   app.on('will-quit', () => {
+    awake.stop();
     link.stop();
     tray.destroy();
   });

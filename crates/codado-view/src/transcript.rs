@@ -294,6 +294,8 @@ fn ensure_block(
             let lines = parts::chip_lines(std::slice::from_ref(attachment), w, &gutter(), theme);
             block.render = Some(make(Rendered { lines, spinner: None, has_code: false }, GapKind::Attachment));
         }
+        // codado's note to the model: nothing to show.
+        Part::Note { .. } => {}
         Part::Unknown => {
             let mut spans = gutter();
             spans.push(Span::styled(wrap::truncate("unsupported item", w.saturating_sub(2)).into_owned(), theme.dim));

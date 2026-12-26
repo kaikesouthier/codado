@@ -196,6 +196,7 @@ export class Client {
       document.addEventListener('visibilitychange', onVisible);
       this.offs.push(() => document.removeEventListener('visibilitychange', onVisible));
     }
+    if (bridge.window) this.offs.push(bridge.window.onStateChange((w) => this.s.setWindowHidden(w.hidden === true)));
     const conn = bridge.connect();
     this.conn = conn;
     this.offs.push(
