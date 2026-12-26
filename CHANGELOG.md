@@ -5,6 +5,22 @@ and versions follow [Semantic Versioning](https://semver.org/) (see [docs/VERSIO
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-26
+
+### Added
+
+- **Web search works without any key.** Codado Search is a free search server run for codado. It answers
+  when you have no search key, and steps in when your own engines are out of credit, fail or find nothing
+  useful. It keeps no record of searches. You can turn it off in Settings › Web search. In the modes that
+  ask, codado asks once before the first search that may use it.
+- **LangSearch, a free search engine made for AI agents.** Its key is free: Settings › Web search, "Get a
+  key".
+
+### Fixed
+
+- **A web search answer cut off by a dropped connection is asked for again.** It used to fail with
+  "the DeepSeek answer is not JSON". If it keeps breaking, the error now says so.
+
 ## [0.7.1] - 2026-12-26
 
 ### Fixed

@@ -323,6 +323,7 @@ impl SearchRuntime {
                     role: match e.tier() {
                         super::engines::Tier::Api => "api",
                         super::engines::Tier::NamedOnly => "named_only",
+                        super::engines::Tier::Backup => "backup",
                         super::engines::Tier::LastResort => "last_resort",
                     }
                     .to_owned(),
@@ -473,6 +474,7 @@ mod tests {
         assert_eq!(get("duckduckgo").state, "off", "off by default");
         assert_eq!(get("bing").state, "ready");
         assert_eq!(get("bing").role, "last_resort");
+        assert_eq!((get("codado").state.as_str(), get("codado").role.as_str(), get("codado").host.as_str()), ("ready", "backup", "search.proxycore.io"));
         assert_eq!(get("github").role, "named_only");
         assert_eq!(get("serper").host, "google.serper.dev");
         assert!(!serde_json::to_string(&list).unwrap().contains("secret"));

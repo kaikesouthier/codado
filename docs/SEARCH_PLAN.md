@@ -325,3 +325,33 @@ server for the fourth. A key's first "Save and test" in Settings is the real che
 
 **Later, if wanted:** Stack Exchange as a named engine; a key editor in the terminal UI; removing the
 scrapers altogether once nobody runs without a key.
+
+## LangSearch (2026-12-26)
+
+An API engine, `langsearch`, with the user's own key (free, a daily token allowance, 5 requests a second).
+It is tested against a stand-in built from its documentation; nobody has run it with a real key yet. It is
+not on our server: its terms do not say results may be passed on.
+
+## Codado Search (2026-12-26)
+
+Our own server (`https://search.proxycore.io`, its own repository) is a tenth engine, `codado`, with a tier
+of its own: `Tier::Backup`. It needs no key. It is asked when nothing above it gave a useful result: the
+keys are missing, rejected or out of credit, or the engines found nothing. The scrapers run only if it
+fails as well.
+
+- **Not asked at the same time as the user's engines.** Queries those can answer stay with them, and the
+  server keeps its capacity for people without keys.
+- **The prompt names it** like any host, so a rule saved before this version asks once more.
+- **On by default**, off with `[search] disabled`. Settings says where the searches go.
+- If the user's engines found nothing and the server is unreachable, the answer is "found nothing", not an
+  error.
+
+Measured alone with the 23 queries (`web_search_live::codados_own_server_answers_without_a_key`), one run:
+
+| | Codado Search | Serper and DeepSeek | Scraped Bing |
+|---|---|---|---|
+| Right source in the top 5, specific | 8 of 10 | 10 of 10 | 7 of 20 |
+| Right source in the top 5, long | 6 of 6 | 6 of 6 | 2 of 12 |
+| Searches that failed | 0 | 0 | |
+
+Median 1.2 s, slowest 2.7 s.

@@ -34,8 +34,11 @@ pub enum Engine {
     Brave,
     Tavily,
     Exa,
+    LangSearch,
     SearxNg,
     GitHub,
+    /// Codado's own public search server (<https://search.proxycore.io>).
+    Codado,
     Bing,
     DuckDuckGo,
 }
@@ -47,13 +50,15 @@ pub(super) enum Tier {
     Api,
     /// Only when the model names it (it searches one site, not the web).
     NamedOnly,
-    /// A page meant for browsers: only when no API could answer.
+    /// Codado's own server, which needs no key: when no API gave anything useful, or none is set up.
+    Backup,
+    /// A page meant for browsers: only when nothing above could answer.
     LastResort,
 }
 
 impl Engine {
-    pub const ALL: [Engine; 9] =
-        [Engine::Serper, Engine::DeepSeek, Engine::Brave, Engine::Tavily, Engine::Exa, Engine::SearxNg, Engine::GitHub, Engine::Bing, Engine::DuckDuckGo];
+    pub const ALL: [Engine; 11] =
+        [Engine::Serper, Engine::DeepSeek, Engine::Brave, Engine::Tavily, Engine::Exa, Engine::LangSearch, Engine::SearxNg, Engine::GitHub, Engine::Codado, Engine::Bing, Engine::DuckDuckGo];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -62,8 +67,10 @@ impl Engine {
             Engine::Brave => "brave",
             Engine::Tavily => "tavily",
             Engine::Exa => "exa",
+            Engine::LangSearch => "langsearch",
             Engine::SearxNg => "searxng",
             Engine::GitHub => "github",
+            Engine::Codado => "codado",
             Engine::Bing => "bing",
             Engine::DuckDuckGo => "duckduckgo",
         }
@@ -76,8 +83,10 @@ impl Engine {
             Engine::Brave => "Brave Search",
             Engine::Tavily => "Tavily",
             Engine::Exa => "Exa",
+            Engine::LangSearch => "LangSearch",
             Engine::SearxNg => "SearXNG",
             Engine::GitHub => "GitHub",
+            Engine::Codado => "Codado Search",
             Engine::Bing => "Bing",
             Engine::DuckDuckGo => "DuckDuckGo",
         }
@@ -91,8 +100,10 @@ impl Engine {
             "brave" => Some(Engine::Brave),
             "tavily" => Some(Engine::Tavily),
             "exa" => Some(Engine::Exa),
+            "langsearch" | "lang_search" => Some(Engine::LangSearch),
             "searxng" | "searx" => Some(Engine::SearxNg),
             "github" | "gh" => Some(Engine::GitHub),
+            "codado" | "codado_search" => Some(Engine::Codado),
             "bing" => Some(Engine::Bing),
             "duckduckgo" | "ddg" | "duck" | "duck_duck_go" => Some(Engine::DuckDuckGo),
             _ => None,
@@ -103,6 +114,7 @@ impl Engine {
         match self {
             Engine::Bing | Engine::DuckDuckGo => Tier::LastResort,
             Engine::GitHub => Tier::NamedOnly,
+            Engine::Codado => Tier::Backup,
             _ => Tier::Api,
         }
     }
@@ -115,14 +127,15 @@ impl Engine {
             Engine::Brave => Some("BRAVE_API_KEY"),
             Engine::Tavily => Some("TAVILY_API_KEY"),
             Engine::Exa => Some("EXA_API_KEY"),
+            Engine::LangSearch => Some("LANGSEARCH_API_KEY"),
             Engine::GitHub => Some("GITHUB_SEARCH_TOKEN"),
-            Engine::SearxNg | Engine::Bing | Engine::DuckDuckGo => None,
+            Engine::SearxNg | Engine::Codado | Engine::Bing | Engine::DuckDuckGo => None,
         }
     }
 
     /// Whether it cannot run without a key.
     pub(super) fn needs_key(self) -> bool {
-        !matches!(self, Engine::GitHub | Engine::SearxNg | Engine::Bing | Engine::DuckDuckGo)
+        !matches!(self, Engine::GitHub | Engine::SearxNg | Engine::Codado | Engine::Bing | Engine::DuckDuckGo)
     }
 
     /// Dollars per 1,000 searches at the entry price, for the estimate in Settings; 0 for free.
@@ -133,7 +146,7 @@ impl Engine {
             Engine::Brave => 5.0,
             Engine::Tavily => 8.0,
             Engine::Exa => 7.0,
-            Engine::SearxNg | Engine::GitHub | Engine::Bing | Engine::DuckDuckGo => 0.0,
+            Engine::LangSearch | Engine::SearxNg | Engine::GitHub | Engine::Codado | Engine::Bing | Engine::DuckDuckGo => 0.0,
         }
     }
 
@@ -146,8 +159,10 @@ impl Engine {
             Engine::Brave => "Own index. Monthly free credit; a card is reported to be needed.",
             Engine::Tavily => "1,000 free searches a month, no card.",
             Engine::Exa => "Semantic search. $10 free credit a month, no card.",
+            Engine::LangSearch => "Made for AI agents. Free, with a daily allowance; the key is free too.",
             Engine::SearxNg => "Your own server. Free.",
             Engine::GitHub => "GitHub issues and pull requests, when the agent asks for them. 10 searches a minute, 30 with a token.",
+            Engine::Codado => "Free, no key. Used when the engines above cannot answer. Searches go through codado's own server, which keeps no record of them, to Bing, GitHub, Stack Overflow and others.",
             Engine::Bing => "No key. Only when nothing else could answer: Bing often answers scripts with unrelated pages.",
             Engine::DuckDuckGo => "No key. Off by default: it refused every automated request when measured.",
         }
@@ -160,8 +175,9 @@ impl Engine {
             Engine::Brave => Some("https://api-dashboard.search.brave.com/app/keys"),
             Engine::Tavily => Some("https://app.tavily.com/home"),
             Engine::Exa => Some("https://dashboard.exa.ai/api-keys"),
+            Engine::LangSearch => Some("https://langsearch.com/dashboard"),
             Engine::GitHub => Some("https://github.com/settings/tokens"),
-            Engine::SearxNg | Engine::Bing | Engine::DuckDuckGo => None,
+            Engine::SearxNg | Engine::Codado | Engine::Bing | Engine::DuckDuckGo => None,
         }
     }
 
@@ -174,7 +190,7 @@ impl Engine {
             Engine::Serper => QueryLimit { chars: 300, words: 32 },
             Engine::GitHub => QueryLimit { chars: 200, words: 30 },
             Engine::Exa => QueryLimit { chars: 500, words: 80 },
-            Engine::Brave | Engine::Tavily | Engine::SearxNg | Engine::Bing | Engine::DuckDuckGo => QueryLimit { chars: 400, words: 50 },
+            Engine::Brave | Engine::Tavily | Engine::LangSearch | Engine::SearxNg | Engine::Codado | Engine::Bing | Engine::DuckDuckGo => QueryLimit { chars: 400, words: 50 },
         }
     }
 
@@ -206,8 +222,12 @@ pub struct SearchEndpoints {
     pub tavily: String,
     /// Exa's search API.
     pub exa: String,
+    /// LangSearch's search API.
+    pub langsearch: String,
     /// GitHub's issue search.
     pub github: String,
+    /// Codado's own search server.
+    pub codado: String,
 }
 
 impl Default for SearchEndpoints {
@@ -220,7 +240,9 @@ impl Default for SearchEndpoints {
             serper: "https://google.serper.dev/search".to_owned(),
             tavily: "https://api.tavily.com/search".to_owned(),
             exa: "https://api.exa.ai/search".to_owned(),
+            langsearch: "https://api.langsearch.com/v1/web-search".to_owned(),
             github: "https://api.github.com/search/issues".to_owned(),
+            codado: "https://search.proxycore.io/search".to_owned(),
         }
     }
 }
@@ -237,7 +259,9 @@ impl SearchEndpoints {
             Engine::Serper => &self.serper,
             Engine::Tavily => &self.tavily,
             Engine::Exa => &self.exa,
+            Engine::LangSearch => &self.langsearch,
             Engine::GitHub => &self.github,
+            Engine::Codado => &self.codado,
             Engine::SearxNg => {
                 let url = searxng_url.trim();
                 if url.is_empty() {
@@ -324,10 +348,13 @@ pub(super) fn request_url(a: &Ask<'_>) -> Result<Url, String> {
             }
             url.query_pairs_mut().append_pair("q", a.query).append_pair("format", "json");
         }
+        Engine::Codado => {
+            url.query_pairs_mut().append_pair("q", a.query).append_pair("format", "json").append_pair("count", &a.count.clamp(1, 30).to_string());
+        }
         Engine::GitHub => {
             url.query_pairs_mut().append_pair("q", &format!("{} is:issue", a.query)).append_pair("per_page", &a.count.clamp(1, 30).to_string());
         }
-        Engine::Serper | Engine::DeepSeek | Engine::Tavily | Engine::Exa => {}
+        Engine::Serper | Engine::DeepSeek | Engine::Tavily | Engine::Exa | Engine::LangSearch => {}
     }
     Ok(url)
 }
@@ -367,7 +394,12 @@ fn build(client: &reqwest::Client, a: &Ask<'_>) -> Result<reqwest::RequestBuilde
             "type": "auto",
             "contents": { "highlights": { "maxCharacters": MAX_SNIPPET_CHARS } },
         })),
-        Engine::SearxNg => client.get(url).header(ACCEPT, "application/json"),
+        Engine::LangSearch => client.post(url).header(auth, bearer(key()?)?).json(&json!({
+            "query": a.query,
+            "count": a.count.clamp(1, 50),
+            "contents": { "highlights": true },
+        })),
+        Engine::SearxNg | Engine::Codado => client.get(url).header(ACCEPT, "application/json"),
         Engine::GitHub => {
             let mut req = client.get(url).header(ACCEPT, "application/vnd.github+json").header("X-GitHub-Api-Version", "2022-11-28");
             if let Some(k) = a.key {
@@ -434,8 +466,9 @@ async fn ask_uncapped(client: &reqwest::Client, a: &Ask<'_>) -> Result<Vec<Hit>,
                 }
             }
             Ok(None) => break,
-            Err(e) if body.is_empty() => return Err(Failure::Transient(format!("reading the answer failed ({})", describe(&e)))),
-            Err(_) => break,
+            // The scrapers' pages can be read from their first part; half a JSON answer cannot.
+            Err(_) if !body.is_empty() && a.engine.tier() == Tier::LastResort => break,
+            Err(e) => return Err(Failure::Transient(format!("the connection broke while reading the answer ({})", describe(&e)))),
         }
     }
     let text = String::from_utf8_lossy(&body);
@@ -448,7 +481,9 @@ async fn ask_uncapped(client: &reqwest::Client, a: &Ask<'_>) -> Result<Vec<Hit>,
         Engine::Brave => parse_brave(&body),
         Engine::Tavily => parse_results_content(&body, "Tavily"),
         Engine::SearxNg => parse_results_content(&body, "SearXNG"),
+        Engine::Codado => parse_results_content(&body, "Codado Search"),
         Engine::Exa => parse_exa(&body),
+        Engine::LangSearch => parse_langsearch(&body),
         Engine::GitHub => parse_github(&body),
         Engine::Bing => {
             let results = parse_bing_html(&text);
@@ -495,7 +530,7 @@ pub(super) fn classify(engine: Engine, status: u16, wait: Option<Duration>, body
         400 if engine == Engine::Serper && body.to_ascii_lowercase().contains("credits") => Some(Failure::OutOfCredit),
         403 => Some(match engine {
             Engine::GitHub if wait.is_some() => Failure::RateLimited(wait),
-            Engine::Bing | Engine::DuckDuckGo | Engine::GitHub => Failure::Refused(format!("refused the automated request (HTTP {status})")),
+            Engine::Bing | Engine::DuckDuckGo | Engine::GitHub | Engine::Codado => Failure::Refused(format!("refused the automated request (HTTP {status})")),
             Engine::SearxNg => Failure::Failed("refused JSON output (HTTP 403): add `json` to search.formats in its settings.yml".to_owned()),
             _ => Failure::BadKey,
         }),
@@ -637,6 +672,24 @@ pub(super) fn parse_exa(body: &[u8]) -> Result<Vec<Hit>, Failure> {
                 highlights.join(" … ")
             };
             hit(str_of(it, "title"), str_of(it, "url"), &text)
+        })
+        .collect())
+}
+
+/// Its own `code` repeats the HTTP status, and stays the only sign of trouble should it answer 200.
+pub(super) fn parse_langsearch(body: &[u8]) -> Result<Vec<Hit>, Failure> {
+    let val = json_of(body, "LangSearch")?;
+    let Some(items) = val.pointer("/data/webPages/value").and_then(Value::as_array) else {
+        let code = val.get("code").and_then(Value::as_u64).and_then(|c| u16::try_from(c).ok()).filter(|c| *c != 200);
+        let failure = code.and_then(|c| classify(Engine::LangSearch, c, None, ""));
+        return Err(failure.unwrap_or_else(|| Failure::Failed("the LangSearch answer has no results list".to_owned())));
+    };
+    Ok(items
+        .iter()
+        .filter_map(|it| {
+            let highlights: Vec<&str> = it.get("highlights").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+            let text = if highlights.is_empty() { str_of(it, "snippet").unwrap_or_default().to_owned() } else { highlights.join(" … ") };
+            hit(str_of(it, "name"), str_of(it, "url"), &text)
         })
         .collect())
 }
@@ -1016,8 +1069,11 @@ mod tests {
         assert!(matches!(f(Engine::DuckDuckGo, 202, ""), Some(Refused(_))), "202 is its bot check");
         assert_eq!(classify(Engine::GitHub, 403, Some(Duration::from_secs(9)), ""), Some(RateLimited(Some(Duration::from_secs(9)))));
         assert!(matches!(f(Engine::GitHub, 403, ""), Some(Refused(_))));
+        assert!(matches!(f(Engine::Codado, 403, ""), Some(Refused(_))), "it has no key to reject");
         assert!(matches!(f(Engine::SearxNg, 403, ""), Some(Failed(w)) if w.contains("search.formats")));
         assert!(matches!(f(Engine::Bing, 503, ""), Some(Transient(w)) if w.contains("HTTP 503")));
+        assert!(matches!(parse_langsearch(br#"{"code":429,"msg":"slow down"}"#), Err(RateLimited(None))));
+        assert!(matches!(parse_langsearch(br#"{"code":200}"#), Err(Failed(_))));
         assert!(matches!(f(Engine::Exa, 404, ""), Some(Failed(_))));
     }
 
@@ -1041,7 +1097,8 @@ mod tests {
         for e in Engine::ALL {
             assert_eq!(Engine::from_id(e.id()), Some(e));
             assert!(!e.free_note().is_empty());
-            assert_eq!(e.needs_key(), e.price_per_1000() > 0.0, "{e:?}");
+            assert_eq!(e.needs_key(), e.price_per_1000() > 0.0 || e == Engine::LangSearch, "{e:?}: only LangSearch is free with a key");
+            assert!(!e.needs_key() || (e.key_var().is_some() && e.key_url().is_some()), "{e:?}: says where its key goes and comes from");
         }
         assert_eq!(Engine::from_id(" GOOGLE "), Some(Engine::Serper));
         assert_eq!(Engine::from_id("ddg"), Some(Engine::DuckDuckGo));

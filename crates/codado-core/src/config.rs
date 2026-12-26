@@ -339,8 +339,8 @@ pub enum SearchMode {
 pub struct SearchConfig {
     pub mode: SearchMode,
     /// Engines by priority; ties in a merged list go to the earlier one. Unknown names are ignored,
-    /// engines left out follow in codado's own order. The scrapers (`bing`, `duckduckgo`) are always
-    /// the last resort, whatever this says.
+    /// engines left out follow in codado's own order. Codado's own server (`codado`) always comes
+    /// after the others, and the scrapers (`bing`, `duckduckgo`) last, whatever this says.
     pub order: Vec<String>,
     /// Engines switched off. An engine runs when it is not listed here and has what it needs (a key,
     /// or `searxng_url`). DuckDuckGo starts here: it refused every automated request when measured.

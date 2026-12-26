@@ -864,12 +864,12 @@ export interface TestProviderResult {
 
 /** One `web_search` engine as Settings shows it. A key appears only as its hint. */
 export interface SearchEngineStatus {
-  /** `serper`, `deepseek`, `brave`, `tavily`, `exa`, `searxng`, `github`, `bing`, `duckduckgo`. */
+  /** `serper`, `deepseek`, `brave`, `tavily`, `exa`, `langsearch`, `searxng`, `github`, `codado`, `bing`, `duckduckgo`. */
   id: string;
   label: string;
   /** Where queries go ('' for a SearXNG server not set yet). */
   host: string;
-  /** `api`: searched whenever ready. `named_only`: only when the agent names it. `last_resort`: only when no API could answer. */
+  /** `api`: searched whenever ready. `named_only`: only when the agent names it. `backup`: codado's own server, when no API gave anything useful. `last_resort`: only when all of those failed. */
   role: string;
   /** The user's switch. */
   enabled: boolean;
@@ -880,7 +880,7 @@ export interface SearchEngineStatus {
   /** Ms since the epoch, for `resting`. */
   resting_until: number | null;
   needs_key: boolean;
-  /** It can use a key (GitHub's is optional; SearXNG, Bing and DuckDuckGo have none). */
+  /** It can use a key (GitHub's is optional; SearXNG, Codado Search, Bing and DuckDuckGo have none). */
   takes_key: boolean;
   has_api_key: boolean;
   api_key_hint: string | null;

@@ -134,7 +134,7 @@ If codado is useful to you, a star helps other people find it.
 </picture>
 
 An agent is only as good as what it reads. codado asks real search APIs, all at the same time, and pages
-that several engines agree on rise to the top. Several of them have a free allowance:
+that several engines agree on rise to the top. With no key at all, searches use codado's own free server. Several of them have a free allowance:
 [which keys to get](docs/GUIDE.md#search-engines).
 
 ## One service, every screen

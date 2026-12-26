@@ -901,13 +901,15 @@ pub struct UsageSummary {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SearchEngineStatus {
-    /// `serper`, `deepseek`, `brave`, `tavily`, `exa`, `searxng`, `github`, `bing`, `duckduckgo`.
+    /// `serper`, `deepseek`, `brave`, `tavily`, `exa`, `langsearch`, `searxng`, `github`,
+    /// `codado`, `bing`, `duckduckgo`.
     pub id: String,
     pub label: String,
     /// The host queries go to (empty: a SearXNG server not set yet).
     pub host: String,
-    /// `api` (searched whenever ready), `named_only` (only when the model names it) or `last_resort`
-    /// (only when no API could answer).
+    /// `api` (searched whenever ready), `named_only` (only when the model names it), `backup`
+    /// (codado's own server: when no API gave anything useful) or `last_resort` (only when all of those
+    /// failed).
     pub role: String,
     /// The user's switch (Settings, `[search] disabled`).
     pub enabled: bool,
@@ -919,7 +921,7 @@ pub struct SearchEngineStatus {
     pub resting_until: Option<i64>,
     /// It cannot run without a key.
     pub needs_key: bool,
-    /// It can use a key (GitHub's is optional; SearXNG, Bing and DuckDuckGo have none).
+    /// It can use a key (GitHub's is optional; SearXNG, Codado Search, Bing and DuckDuckGo have none).
     pub takes_key: bool,
     pub has_api_key: bool,
     pub api_key_hint: Option<String>,

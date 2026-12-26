@@ -70,9 +70,10 @@ Codado provides 25 first-class tools available during agent turns:
 ### Search & Network
 13. **`web_search`**:
     - Web search with rich results (title, snippet, clean destination URL). See [docs/SEARCH_PLAN.md](docs/SEARCH_PLAN.md).
-    - By default every engine with a key is asked at once and the results merged (reciprocal rank fusion, one entry per page, at most 8 results however many engines ran). `engine` names one instead (`serper`, `deepseek`, `brave`, `tavily`, `exa`, `searxng`, `github`, `bing`, `duckduckgo`), or `all` forces every engine. `[search] mode = "first"` asks one at a time with fallback.
-    - Keys: set in Settings › Web search (`set_search_key`) or in the environment (`SERPER_API_KEY`, `BRAVE_API_KEY`, `TAVILY_API_KEY`, `EXA_API_KEY`, optional `GITHUB_SEARCH_TOKEN`). DeepSeek search borrows the key of a provider on DeepSeek's own address. `github` runs only when named.
-    - Bing's and DuckDuckGo's pages are a last resort, used only when every API failed or none is set up. Results that fail the on-topic check are dropped, not shown. DuckDuckGo is off by default.
+    - By default every engine with a key is asked at once and the results merged (reciprocal rank fusion, one entry per page, at most 8 results however many engines ran). `engine` names one instead (`serper`, `deepseek`, `brave`, `tavily`, `exa`, `langsearch`, `searxng`, `github`, `codado`, `bing`, `duckduckgo`), or `all` forces every engine. `[search] mode = "first"` asks one at a time with fallback.
+    - Keys: set in Settings › Web search (`set_search_key`) or in the environment (`SERPER_API_KEY`, `BRAVE_API_KEY`, `TAVILY_API_KEY`, `EXA_API_KEY`, `LANGSEARCH_API_KEY`, optional `GITHUB_SEARCH_TOKEN`). DeepSeek search borrows the key of a provider on DeepSeek's own address. `github` runs only when named.
+    - `codado` (Codado Search, codado's own server at `search.proxycore.io`, no key, on unless switched off) is the backup: asked when no engine above gave anything useful, or none is set up.
+    - Bing's and DuckDuckGo's pages are a last resort, used only when all of that failed. Results that fail the on-topic check are dropped, not shown. DuckDuckGo is off by default.
     - Codado does not try to get past a bot check. A refusal rests that engine (30 minutes, doubling to 4 hours); HTTP 429 obeys `Retry-After`; a rejected key rests until the key changes. Answers are cached for 15 minutes. All of this is in memory.
     - A long query is shortened for each engine without a model call, and the output says how. A long query that finds nothing useful is tried once more with its key words.
     - One permission prompt names every host a search may reach; `allow_always` remembers them all (`NetworkTarget.host` is a space-separated list).

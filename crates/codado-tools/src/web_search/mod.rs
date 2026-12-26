@@ -2,9 +2,9 @@
 //!
 //! By default every engine the user set up is asked at the same moment and the answers are merged
 //! ([`SearchMode::All`]); the model can name one engine instead, and Settings can ask for one at a
-//! time with fallback ([`SearchMode::First`]). The engines that use an API come first. Bing's and
-//! DuckDuckGo's pages are a last resort, used only when every API failed (or none is set up), because
-//! Bing often answers scripts with unrelated pages and DuckDuckGo with a bot check.
+//! time with fallback ([`SearchMode::First`]). The engines that use an API come first. Codado's own
+//! server, which needs no key, is asked when they gave nothing useful (or none is set up). Bing's and
+//! DuckDuckGo's pages are a last resort, used only when everything else failed, because Bing often answers scripts with unrelated pages and DuckDuckGo with a bot check.
 //!
 //! Codado does not try to get past a bot check. A refusal rests that engine for a while (see
 //! [`runtime`]), and the search goes on with the others.
@@ -117,7 +117,7 @@ fn schema() -> Value {
             },
             "engine": {
                 "type": "string",
-                "enum": ["auto", "all", "serper", "deepseek", "brave", "tavily", "exa", "searxng", "github", "bing", "duckduckgo"],
+                "enum": ["auto", "all", "serper", "deepseek", "brave", "tavily", "exa", "langsearch", "searxng", "github", "codado", "bing", "duckduckgo"],
                 "description": "Leave out to use what the user set up (usually every engine at once, merged). Name one only for a reason: serper is Google (official docs), deepseek does well on long questions and error text, github searches GitHub issues and pull requests."
             }
         },
@@ -189,7 +189,9 @@ struct Plan {
     mode: SearchMode,
     /// Engines that use an API, by priority.
     front: Vec<Target>,
-    /// Used only when everything in `front` failed.
+    /// Used when nothing in `front` was useful: codado's own server.
+    backup: Vec<Target>,
+    /// Used only when everything above failed.
     last_resort: Vec<Target>,
     /// Engines that will not be contacted because of their address.
     refused: Vec<Refused>,
@@ -199,7 +201,7 @@ struct Plan {
 
 impl Plan {
     fn targets(&self) -> impl Iterator<Item = &Target> {
-        self.front.iter().chain(self.last_resort.iter())
+        self.front.iter().chain(&self.backup).chain(&self.last_resort)
     }
 
     /// Results to ask an engine for: its share of the list, and a full page at least, since the
@@ -284,7 +286,7 @@ fn plan(args: &SearchArgs, endpoints: &SearchEndpoints, policy: &ToolPolicy) -> 
         return Err(format!("Error: no search engine is available: every engine is off or missing its key; {SETTINGS_HINT}."));
     }
     let webfetch = search_policy(policy, &settings.searxng_url);
-    let (mut front, mut last_resort, mut refused) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut front, mut backup, mut last_resort, mut refused) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for engine in engines {
         let Some(raw) = endpoints.base(engine, &settings.searxng_url) else { continue };
         // A bad address, which only a hand-edited config.toml can hold, stops that engine, not the search.
@@ -305,10 +307,11 @@ fn plan(args: &SearchArgs, endpoints: &SearchEndpoints, policy: &ToolPolicy) -> 
         let Some(host) = host_key(&base) else { continue };
         let target = Target { engine, base, host, key: runtime.key(engine) };
         // A named engine is the whole plan, whatever kind it is.
-        if engine.tier() == Tier::LastResort && !matches!(choice, Choice::Named(_)) {
-            last_resort.push(target);
-        } else {
-            front.push(target);
+        match engine.tier() {
+            _ if matches!(choice, Choice::Named(_)) => front.push(target),
+            Tier::Backup => backup.push(target),
+            Tier::LastResort => last_resort.push(target),
+            Tier::Api | Tier::NamedOnly => front.push(target),
         }
     }
     let mode = match choice {
@@ -317,15 +320,15 @@ fn plan(args: &SearchArgs, endpoints: &SearchEndpoints, policy: &ToolPolicy) -> 
         Choice::Auto => settings.mode,
     };
     let named = if let Choice::Named(e) = choice { Some(e) } else { None };
-    Ok(Plan { query, max_results, named, mode, front, last_resort, refused, cache_minutes: settings.cache_minutes, webfetch })
+    Ok(Plan { query, max_results, named, mode, front, backup, last_resort, refused, cache_minutes: settings.cache_minutes, webfetch })
 }
 
 fn parsed(input: &Value) -> Option<SearchArgs> {
     parse_args::<SearchArgs>("web_search", input.clone(), &schema(), ALIASES).ok()
 }
 
-fn labelled(targets: &[Target]) -> String {
-    let names: Vec<String> = targets.iter().map(|t| format!("{} ({})", t.engine.label(), t.host)).collect();
+fn labelled<'a>(targets: impl IntoIterator<Item = &'a Target>) -> String {
+    let names: Vec<String> = targets.into_iter().map(|t| format!("{} ({})", t.engine.label(), t.host)).collect();
     names.join(", ")
 }
 
@@ -376,12 +379,19 @@ impl Tool for WebSearchTool {
         };
         let mut detail = match p.targets().next().map(|t| (t, shown_url(t, &p.query))) {
             Some((t, Some(url))) if p.named.is_some() => format!("{url}\n(the query is sent to {})", t.engine.label()),
-            _ if !p.front.is_empty() && !p.last_resort.is_empty() => {
-                format!("The query is sent to {}, and to {} only if those fail.", labelled(&p.front), labelled(&p.last_resort))
+            Some(_) => {
+                let steps = [(&p.front, ""), (&p.backup, "if those find nothing useful"), (&p.last_resort, "only if those fail")];
+                let mut sentence = String::new();
+                for (targets, when) in steps.into_iter().filter(|(t, _)| !t.is_empty()) {
+                    if sentence.is_empty() {
+                        sentence = format!("The query is sent to {}", labelled(targets));
+                    } else {
+                        sentence.push_str(&format!(", and to {} {when}", labelled(targets)));
+                    }
+                }
+                sentence + "."
             }
-            _ if !p.front.is_empty() => format!("The query is sent to {}.", labelled(&p.front)),
-            _ if !p.last_resort.is_empty() => format!("The query is sent to {}.", labelled(&p.last_resort)),
-            _ => String::new(),
+            None => String::new(),
         };
         for r in &p.refused {
             if !detail.is_empty() {
@@ -648,6 +658,12 @@ async fn execute(client: &reqwest::Client, p: &Plan, runtime: &SearchRuntime) ->
             }
         }
     }
+    // Codado's own server when that gave nothing to use: the engines failed, found nothing, or are not set up.
+    if !outcomes.iter().any(Outcome::usable) {
+        for t in &p.backup {
+            outcomes.push(ask_engine(client, p, t, runtime).await);
+        }
+    }
     // The scrapers only when nothing above could answer. An API that found nothing did answer.
     if outcomes.iter().all(Outcome::failed) {
         for t in &p.last_resort {
@@ -771,8 +787,11 @@ fn format_outcomes(p: &Plan, outcomes: &[Outcome], cap: usize) -> ToolOutput {
     let troubles: Vec<String> = outcomes.iter().filter_map(|o| why_not(o).map(|w| format!("{} {w}", o.engine.label()))).collect();
 
     if merged.is_empty() {
-        let asked: Vec<&str> = outcomes.iter().map(|o| o.engine.label()).collect();
-        let answered_nothing = outcomes.iter().all(|o| matches!(o.status, Status::Answered) && o.dropped == 0);
+        // The user's engines answered that there is nothing: the backup failing after them changes nothing.
+        let own_answered = outcomes.iter().any(|o| !o.failed() && o.engine.tier() == Tier::Api);
+        let counted: Vec<&Outcome> = outcomes.iter().filter(|o| !(own_answered && o.failed() && o.engine.tier() == Tier::Backup)).collect();
+        let asked: Vec<&str> = counted.iter().map(|o| o.engine.label()).collect();
+        let answered_nothing = counted.iter().all(|o| !o.failed() && o.dropped == 0);
         if answered_nothing {
             return ToolOutput::ok(format!("{} found no results for \"{}\". Try fewer or more distinctive words.", and_list(&asked), p.query)).with_metadata(json!({
                 "query": p.query,
@@ -806,7 +825,7 @@ fn format_outcomes(p: &Plan, outcomes: &[Outcome], cap: usize) -> ToolOutput {
     if !any_usable {
         text.push_str("(these results may not match the query; try more distinctive keywords)\n");
     }
-    if p.front.is_empty() && p.named.is_none() {
+    if p.named.is_none() && sources.iter().all(|s| s.engine.tier() == Tier::LastResort) && p.front.is_empty() {
         text.push_str(&format!("(no search API is set up, and scraped results are unreliable; {SETTINGS_HINT}. Serper gives 2,500 free searches without a card)\n"));
     }
     text.push('\n');
@@ -984,13 +1003,14 @@ mod tests {
         let endpoints = SearchEndpoints::default();
         let p = plan(&args("x", None), &endpoints, &policy).unwrap();
         assert!(p.front.is_empty());
-        assert_eq!(p.hosts(), "www.bing.com");
+        assert_eq!(p.backup.iter().map(|t| t.engine).collect::<Vec<_>>(), vec![Engine::Codado]);
+        assert_eq!(p.hosts(), "search.proxycore.io www.bing.com");
         policy.search.set_key(Engine::DeepSeek, SearchKey::Set("deepseek-key-1".into()));
         policy.search.set_key(Engine::Serper, SearchKey::Set("serper-key-1".into()));
         let p = plan(&args("x", None), &endpoints, &policy).unwrap();
         assert_eq!(p.front.iter().map(|t| t.engine).collect::<Vec<_>>(), vec![Engine::Serper, Engine::DeepSeek]);
         assert_eq!(p.last_resort.iter().map(|t| t.engine).collect::<Vec<_>>(), vec![Engine::Bing]);
-        assert_eq!(p.hosts(), "google.serper.dev api.deepseek.com www.bing.com");
+        assert_eq!(p.hosts(), "google.serper.dev api.deepseek.com search.proxycore.io www.bing.com");
         assert_eq!(p.mode, SearchMode::All);
     }
 

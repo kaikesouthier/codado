@@ -18,7 +18,10 @@ export function costPerSearch(engines: readonly SearchEngineStatus[], mode: Sear
 
 /** "About $0.0018 a search ($1.75 per 1,000)"; a line of its own when nothing is set up or all is free. */
 export function costText(engines: readonly SearchEngineStatus[], mode: SearchMode): string {
-  if (!engines.some((e) => e.role === 'api' && e.state === 'ready')) return 'No search API is set up. Searches use Bing as a last resort, which often answers scripts with unrelated pages.';
+  if (!engines.some((e) => e.role === 'api' && e.state === 'ready')) {
+    if (engines.some((e) => e.role === 'backup' && e.state === 'ready')) return 'Free: searches use Codado Search. Add a key below to search with more engines.';
+    return 'No search API is set up. Searches use Bing as a last resort, which often answers scripts with unrelated pages.';
+  }
   const cost = costPerSearch(engines, mode);
   if (cost === 0) return 'Free: the engines in use charge nothing.';
   const per1000 = (cost * 1000).toFixed(2).replace(/\.00$/, '');
@@ -231,6 +234,7 @@ function EngineRow({
         <span className="min-w-0">
           <span className="flex items-center gap-2 font-semibold text-fg">
             {e.label}
+            {e.role === 'backup' ? <Tag>Backup</Tag> : null}
             {e.role === 'last_resort' ? <Tag>Last resort</Tag> : null}
             {e.role === 'named_only' ? <Tag>On request</Tag> : null}
           </span>

@@ -23,8 +23,8 @@ keys, MCP servers, and where codado keeps things.
    folder). When you close the window, the app stays in the tray to notify you (Settings ›
    Notifications), and the daemon keeps your sessions running either way.
 3. In **Settings › Providers**, paste a key for DeepSeek, GLM or OpenRouter, or press **Add
-   provider** for any other service or a local model server. Add a search key in **Settings › Web
-   search**. Pick a project folder on Home and send a message.
+   provider** for any other service or a local model server. Web search works without a key;
+   more engines are in **Settings › Web search**. Pick a project folder on Home and send a message.
 
 The app tells you when a newer version is released (the status bar and **Settings › Daemon &
 about › Updates**) and installs it when you click: sessions keep running. Uninstalling keeps your
@@ -126,11 +126,16 @@ writing:
 | Brave Search | its own index | a monthly credit | `BRAVE_API_KEY` |
 | Tavily | search built for agents | 1,000 searches a month, no card | `TAVILY_API_KEY` |
 | Exa | semantic search | $10 of credit a month, no card | `EXA_API_KEY` |
+| LangSearch | search made for agents | free, a daily allowance | `LANGSEARCH_API_KEY` |
 | SearXNG | a metasearch server you run | free | its address, in Settings |
 | GitHub | issues and pull requests, when asked | 10 searches a minute, 30 with a token | `GITHUB_SEARCH_TOKEN`, optional |
+| Codado Search | codado's own public server | free | none |
 
-With no key at all, codado falls back to scraping, drops what fails the on-topic check, and tells the
-agent to ask you for a key. How results are merged: [SEARCH_PLAN.md](SEARCH_PLAN.md).
+**Codado Search** needs no setup. It is used when no key is set, or when your own engines fail or find
+nothing useful. Your search then goes through codado's server (`search.proxycore.io`, behind Cloudflare),
+which passes it to Bing, GitHub, Stack Overflow and others, and keeps no record of it. Turn it off in
+Settings if you do not want that; searches your own engines answer never reach it. Only if it fails too
+does codado read Bing's page, dropping what is not about your question. How results are merged: [SEARCH_PLAN.md](SEARCH_PLAN.md).
 
 ## MCP servers
 
