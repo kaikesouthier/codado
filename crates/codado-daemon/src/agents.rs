@@ -780,6 +780,7 @@ pub(crate) fn report_message(agent: &SessionId, text: String, delivery: Delivery
         origin: MessageOrigin::Other(format!("{SUBAGENT_ORIGIN_PREFIX}{agent}")),
         created_at: now_ms(),
         client_msg_id: None,
+        keep_tools: false,
     }
 }
 

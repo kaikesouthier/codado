@@ -34,10 +34,10 @@ export function pendingQuestion(perms: readonly PermissionRequest[]): Permission
 }
 
 /** Send the draft of a session composer. Clears the text first (restored on failure). */
-export async function sendFromComposer(sessionId: SessionId, text: string, delivery: Delivery): Promise<void> {
+export async function sendFromComposer(sessionId: SessionId, text: string, delivery: Delivery, keepTools = false): Promise<void> {
   setUiValue(draftKey(sessionId), '');
   try {
-    await sendComposer(sessionId, text, { delivery });
+    await sendComposer(sessionId, text, { delivery, keepTools });
   } catch (e) {
     const cur = getUiValue<string>(draftKey(sessionId), '');
     setUiValue(draftKey(sessionId), cur ? `${text}\n\n${cur}` : text);

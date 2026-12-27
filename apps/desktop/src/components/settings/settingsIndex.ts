@@ -29,7 +29,7 @@ export const SETTINGS_PAGES: readonly SettingsPageDef[] = [
   { id: 'daemon', label: 'Daemon & about', icon: Server, scope: 'shared', purpose: 'The background service that runs your sessions, and the versions installed.' },
   { id: 'appearance', label: 'Appearance', icon: Palette, scope: 'app', purpose: 'Theme, text and window.' },
   { id: 'notifications', label: 'Notifications', icon: Bell, scope: 'app', purpose: 'When codado notifies you while it is in the background.' },
-  { id: 'keyboard', label: 'Keyboard', icon: Keyboard, scope: 'app', purpose: "Every shortcut. They can't be changed yet." },
+  { id: 'keyboard', label: 'Keyboard', icon: Keyboard, scope: 'app', purpose: "Every shortcut, and what Enter does while codado works. The keys can't be changed yet." },
 ];
 
 export const SETTINGS_GROUPS: ReadonlyArray<{ scope: SettingsScope; label: string; pages: readonly SettingsPageDef[] }> = [
@@ -108,6 +108,7 @@ export const SETTINGS_ROWS: readonly SettingsRowEntry[] = [
   { section: 'notifications', row: 'keep-in-tray', label: 'Stay in the tray when the window is closed', help: 'So codado can still notify you', keywords: 'tray background close window quit minimize hide' },
   { section: 'notifications', row: 'keep-awake', label: 'Keep the computer awake', help: 'While a session is running, not on battery', keywords: 'sleep awake power standby away' },
   { section: 'notifications', row: 'quiet-hours', label: 'Quiet hours', help: 'Permission requests still notify', keywords: 'notifications quiet hours night do not disturb' },
+  { section: 'keyboard', row: 'enter-while-running', label: 'Enter while codado works', help: 'Into the running turn, or after it', keywords: 'steer queue message send mid turn interrupt wait' },
 ];
 
 /** Every word of the query appears in the text (case-insensitive); an empty query matches. */

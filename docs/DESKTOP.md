@@ -103,7 +103,8 @@ config.toml), `set_api_key {provider, key}` (writes the config-dir .env, never e
   overlay for files/images anywhere in the window, paste images from clipboard; attachment chips
   with thumbnails and remove; `/` command palette popover; `@` file mention popover (daemon
   `list_files`); model picker (searchable, curated list, ctx/price/vision/reasoning badges); effort
-  selector; Send ↔ Stop button; while running Enter queues and Ctrl+Enter steers.
+  selector; Send ↔ Stop button; while running Enter adds to the running turn
+  (Settings › Keyboard: or waits for its end) and Ctrl+Enter steers now.
 - **Right panel** (toggle): todo list, files changed this session, background jobs, session info.
 - **Command palette** (Ctrl+K): switch session, new session, change model, toggle theme, settings.
 - **Settings**: providers + API keys (masked; stored via daemon), default model/effort, permission

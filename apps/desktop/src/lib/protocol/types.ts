@@ -149,6 +149,8 @@ export interface QueuedMessage {
    * `client_msg_id` feature. Null when the send had none; always present after validation.
    */
   client_msg_id?: string | null;
+  /** With `steer`: running commands go on and the message waits for them ("Steer now" moves them to the background). */
+  keep_tools?: boolean;
 }
 
 export interface TodoItem {
@@ -1872,6 +1874,8 @@ export type Command =
        * answer then has `duplicate: true`); older daemons ignore it.
        */
       client_msg_id?: string;
+      /** See `QueuedMessage.keep_tools`; older daemons ignore it. */
+      keep_tools?: boolean;
     }
   | { type: 'abort'; session_id: SessionId; keep_agents?: boolean }
   /** `pattern`: one of the request's `always_options` (with `allow_always`); otherwise its own pattern is remembered. */

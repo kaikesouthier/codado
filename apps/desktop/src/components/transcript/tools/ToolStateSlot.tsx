@@ -31,7 +31,7 @@ import {
   TerminalSquare,
   type LucideIcon,
 } from 'lucide-react';
-import { useConfig, useNow } from '@/lib/api';
+import { useNow } from '@/lib/api';
 import { own } from '@/lib/own';
 import type { ToolCallPart, ToolState } from '@/lib/protocol/types';
 import { toolDurationMs, toolTimeoutMs } from '@/lib/tools';
@@ -73,9 +73,8 @@ export function toolIcon(name: string, image = false): LucideIcon {
 
 function RunningToolSpinner({ part }: { part: ToolCallPart }) {
   const now = useNow(1000);
-  const config = useConfig();
   const elapsed = toolDurationMs(part, now);
-  const timeout = toolTimeoutMs(part, config?.limits.shell_max_timeout_ms);
+  const timeout = toolTimeoutMs(part);
   const progress = elapsed != null && timeout != null && timeout > 0 ? elapsed / timeout : null;
   return <Spinner size={12} label="Running" progress={progress} />;
 }
@@ -83,7 +82,7 @@ function RunningToolSpinner({ part }: { part: ToolCallPart }) {
 /**
  * Left state slot (16 px): quiet success shows the tool icon in text-3; every other state replaces
  * it with a glyph so scanning the left edge finds what is not done (DESIGN.md §6.10). When `part`
- * is provided for a running tool with a timeout (e.g. `shell` or `webfetch`), the spinner ring
+ * is provided for a running tool with a timeout (`webfetch`), the spinner ring
  * dynamically fills with elapsed / timeout progress.
  */
 export function ToolStateSlot({ name, state, image = false, part }: { name: string; state: ToolState; image?: boolean; part?: ToolCallPart }) {

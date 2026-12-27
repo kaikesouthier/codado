@@ -103,6 +103,7 @@ export const QueuedMessageSchema: z.ZodType<T.QueuedMessage> = z.object({
   origin,
   created_at: num(),
   client_msg_id: nullableStr(),
+  keep_tools: z.boolean().optional().catch(undefined),
 });
 
 export const TodoItemSchema: z.ZodType<T.TodoItem> = z.object({
@@ -1300,6 +1301,7 @@ const COMMAND_SCHEMAS = {
     delivery: z.enum(['queue', 'steer', 'interrupt']).optional(),
     origin: nullable(z.string()),
     client_msg_id: z.string().min(1).max(128).optional(),
+    keep_tools: z.boolean().optional(),
   }),
   abort: z.object({ type: z.literal('abort'), session_id: sid, keep_agents: z.boolean().optional() }),
   respond_permission: z.object({

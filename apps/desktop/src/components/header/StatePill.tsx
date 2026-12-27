@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { getMessages, useActivity, useConfig, useMessageIds, useNow, usePendingPermissions } from '@/lib/api';
+import { getMessages, useActivity, useMessageIds, useNow, usePendingPermissions } from '@/lib/api';
 import { formatElapsed } from '@/lib/format';
 import type { Session, SessionId } from '@/lib/protocol/types';
 import { toolDurationMs, toolTimeoutMs } from '@/lib/tools';
@@ -26,7 +26,7 @@ export function useTurnStart(sid: SessionId | null | undefined): number | null {
   return first?.created_at ?? null;
 }
 
-function activeToolProgress(sid: SessionId, now: number, shellMaxTimeoutMs?: number): number | null {
+function activeToolProgress(sid: SessionId, now: number): number | null {
   const msgs = getMessages(sid);
   for (let i = msgs.length - 1; i >= 0; i--) {
     const m = msgs[i]!;
@@ -36,7 +36,7 @@ function activeToolProgress(sid: SessionId, now: number, shellMaxTimeoutMs?: num
       const p = m.parts[j]!;
       if (p.type === 'tool_call' && p.state === 'running') {
         const elapsed = toolDurationMs(p, now);
-        const timeout = toolTimeoutMs(p, shellMaxTimeoutMs);
+        const timeout = toolTimeoutMs(p);
         if (elapsed != null && timeout != null && timeout > 0) {
           return elapsed / timeout;
         }
@@ -55,7 +55,6 @@ function activeToolProgress(sid: SessionId, now: number, shellMaxTimeoutMs?: num
 export function StatePill({ session }: { session: Session }) {
   const perms = usePendingPermissions(session.id);
   const turnStart = useTurnStart(session.id);
-  const config = useConfig();
   const now = useNow(1000);
   const s = session.status;
   if (perms.length || s === 'awaiting_permission') {
@@ -68,7 +67,7 @@ export function StatePill({ session }: { session: Session }) {
     );
   }
   if (s === 'running') {
-    const progress = activeToolProgress(session.id, now, config?.limits.shell_max_timeout_ms);
+    const progress = activeToolProgress(session.id, now);
     return (
       <Pill tone="accent" glyph={<StatusGlyph kind="running" size={14} progress={progress} />}>
         Running

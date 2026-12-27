@@ -535,24 +535,11 @@ export function toolDurationMs(part: ToolCallPart, now?: number): number | null 
 }
 
 /**
- * Effective timeout in ms of a running tool call when known (only tools with a fixed budget):
- * - foreground `shell`: `timeout_ms` (aliases `timeout`, `timeout_millis`; values under 1000 are
- *   seconds, as the tool reads them), clamped to
- *   1 s ... `shell_max_timeout_ms` (shell.rs); without one it moves to the background instead;
- * - `webfetch`: its fixed 30 s (the input cannot change it).
- * Other tools: null.
+ * Effective timeout in ms of a running tool call when known: `webfetch` has a fixed 30 s. A `shell`
+ * command has none: its `timeout_ms` only says when it goes on in the background.
  */
-export function toolTimeoutMs(part: Pick<ToolCallPart, 'name' | 'input'>, maxShellTimeoutMs = 600_000): number | null {
-  if (part.name === 'webfetch') return 30_000;
-  if (part.name !== 'shell') return null;
-  const input = parseToolInput(part);
-  if (input?.background === true || input?.run_in_background === true || input?.is_background === true) return null;
-  const raw = input?.timeout_ms ?? input?.timeout ?? input?.timeout_millis;
-  // Without one the command moves to the background after a while; nothing ends it.
-  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return null;
-  const max = Math.max(1_000, maxShellTimeoutMs);
-  const ms = raw < 1000 ? raw * 1000 : raw;
-  return Math.min(max, Math.max(1_000, ms));
+export function toolTimeoutMs(part: Pick<ToolCallPart, 'name'>): number | null {
+  return part.name === 'webfetch' ? 30_000 : null;
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -456,7 +456,7 @@ export function PermissionCard({ request, variant, sessionTitle, agent = null, o
             {view.timeoutMs ? (
               <span className="tnum">
                 <Clock size={12} strokeWidth={1.75} aria-hidden />
-                timeout {Math.round(view.timeoutMs / 1000)}s
+                in the background after {Math.round(view.timeoutMs / 1000)}s
               </span>
             ) : null}
             {ws?.branch && request.tool === 'shell' ? (

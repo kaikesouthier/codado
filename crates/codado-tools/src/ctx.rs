@@ -216,10 +216,12 @@ pub struct ToolCtx {
     pub cwd: PathBuf,
     pub cancel: CancellationToken,
     /// Fires when the user steers the session while the call runs ("Steer now"): a call that can
-    /// go on without the turn (a shell command) moves to a background job and returns, and a wait
-    /// (`job_output` with `wait_ms`) ends, so the session answers the user now. Never fires
-    /// outside a turn.
+    /// go on without the turn (a shell command) moves to a background job and returns, so the
+    /// session answers the user now. Never fires outside a turn.
     pub detach: CancellationToken,
+    /// Fires when a message of the user joins the turn, "Steer now" or not: a call that only waits
+    /// (`job_output`) returns, as nothing is lost by it. A command is left alone.
+    pub wait_over: CancellationToken,
     /// Live output chunks (shell, task) shown in the UI while the tool runs.
     pub output: OutputSink,
     /// Per-session read timestamps for stale-write detection.

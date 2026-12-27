@@ -919,6 +919,7 @@ pub(crate) fn book(g: &mut Guard<'_>, anchor: &Anchor, rewind_id: &str, applied:
             origin: codado_core::MessageOrigin::System,
             created_at: now,
             client_msg_id: Some(format!("{REWIND_NOTE_PREFIX}{rewind_id}")),
+            keep_tools: false,
         });
     }
     g.touch();

@@ -9,6 +9,7 @@ import {
   removeQueued,
   respondPermission,
   retryAttachment,
+  useAppSettings,
   useAttachmentDrafts,
   useCompacting,
   useFeature,
@@ -74,7 +75,8 @@ export function composerAnswer(text: string, req: PermissionRequest): string | n
 /**
  * Composer (DESIGN.md §6.14): radius 18, raised, border, composer shadow, 10 px padding; attachment
  * chips · text-only warning · auto-growing textarea (14/1.6, 44 px → 40 % of the window) · toolbar.
- * Keys: Enter send/queue, Ctrl Enter steer (idle: send), Ctrl Shift Enter interrupt, Shift Enter
+ * Keys: Enter send (running: into the turn at its next step, or queued: Settings › Keyboard), Ctrl Enter
+ * steer now (idle: send; a long command moves to the background), Ctrl Shift Enter interrupt, Shift Enter
  * new line, Esc stop (double Esc after 60 s), ↑ on empty edits the last queued message, IME
  * composition never sends. Paste of images adds chips; `@` and `/` open caret-anchored popovers.
  * The draft lives in uiState (`draft:<session>`), so the composer re-renders only on its own input.
@@ -105,6 +107,7 @@ export function Composer({ sessionId, variant = 'dock', pane = 'main' }: Compose
   // answer. Same selector as the hint row (send.ts `pendingQuestion`).
   const question = pendingQuestion(usePendingPermissions(sessionId ?? ''));
   const canSteer = promoteFeature !== false || removeFeature !== false;
+  const joins = useAppSettings().enterWhileRunning === 'steer';
   const taRef = useRef<HTMLTextAreaElement>(null);
   const boxRef = useRef<HTMLDivElement>(null);
   const composing = useRef(false);
@@ -379,7 +382,9 @@ export function Composer({ sessionId, variant = 'dock', pane = 'main' }: Compose
     inFlight.current = true;
     if (sessionId) {
       if (uploading) setBusy(true);
-      void sendFromComposer(sessionId, text, delivery)
+      // Plain Enter while codado works: into the running turn, without disturbing its commands.
+      const join = running && joins && delivery === 'queue';
+      void sendFromComposer(sessionId, text, join ? 'steer' : delivery, join)
         .catch((e) => pushToast({ kind: 'error', title: "Couldn't send the message", body: errorText(e), ttl: 8000 }))
         .finally(() => {
           inFlight.current = false;
@@ -600,7 +605,9 @@ export function Composer({ sessionId, variant = 'dock', pane = 'main' }: Compose
     : question
       ? 'Type your answer to the question above…'
       : running
-        ? 'Reply, or queue a message for after this turn…'
+        ? joins
+          ? 'Add to this turn: read at the next step…'
+          : 'Reply, or queue a message for after this turn…'
         : 'Describe a task, paste a screenshot, or type / for commands…';
   const activeId = popoverOpen && itemCount ? `${listId}-${active}` : undefined;
 

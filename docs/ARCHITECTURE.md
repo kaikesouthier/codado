@@ -711,7 +711,8 @@ request offers no tools. State: `Session.meta.watchguard`. Details and wire shap
 - `queue` (default when idle it just starts) — runs after the current turn finishes;
 - `steer` — injected at the next step boundary of the running turn (after the current tool batch,
   before the next model call), so an orchestrator/watchguard/user can redirect a session mid-task
-  while it keeps its whole context and prompt cache;
+  while it keeps its whole context and prompt cache. A running command of the turn moves to the
+  background, unless the send has `keep_tools: true` (Enter while codado works): then the message waits for it;
 - `interrupt` — aborts the current step, then delivers.
 Every message carries `origin: user | orchestrator | watchguard | system | session:<id>` so the UI
 shows who said what and agents can be told about it. Updates are always **appended** (never

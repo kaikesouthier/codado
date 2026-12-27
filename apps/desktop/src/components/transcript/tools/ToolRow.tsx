@@ -1,6 +1,6 @@
 import { ChevronRight } from 'lucide-react';
 import { memo } from 'react';
-import { useConfig, useNow } from '@/lib/api';
+import { useNow } from '@/lib/api';
 import { formatCount, formatDuration, formatElapsed } from '@/lib/format';
 import type { TodoItem, ToolCallPart } from '@/lib/protocol/types';
 import { metadataOf, toolDurationMs, toolMeta, toolTimeoutMs } from '@/lib/tools';
@@ -19,9 +19,8 @@ function todoSummary(part: ToolCallPart): string {
 
 function RunningMeta({ part }: { part: ToolCallPart }) {
   const now = useNow(1000);
-  const config = useConfig();
   const ms = toolDurationMs(part, now);
-  const timeoutMs = toolTimeoutMs(part, config?.limits.shell_max_timeout_ms);
+  const timeoutMs = toolTimeoutMs(part);
   const ratio = ms != null && timeoutMs != null && timeoutMs > 0 ? ms / timeoutMs : null;
   const tone = ratio != null && ratio >= 0.95 ? 'text-danger' : ratio != null && ratio >= 0.8 ? 'text-warn' : undefined;
   return (

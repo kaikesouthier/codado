@@ -656,7 +656,7 @@ impl Client {
         delivery: Delivery,
         origin: Option<MessageOrigin>,
     ) -> Result<SendResult> {
-        let cmd = Command::SendMessage { session_id: id.clone(), text, attachments, delivery, origin, client_msg_id: None };
+        let cmd = Command::SendMessage { session_id: id.clone(), text, attachments, delivery, origin, client_msg_id: None, keep_tools: false };
         decode("send_message", "send_result", self.request(cmd).await?)
     }
 

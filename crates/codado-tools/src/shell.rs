@@ -80,7 +80,7 @@ fn schema() -> Value {
         "type": "object",
         "properties": {
             "command": {"type": "string", "description": "The command or multi-line script to run, exactly as you would type it in the shell"},
-            "timeout_ms": {"type": "integer", "minimum": 1000, "maximum": 600000, "description": "Kill the command after this many milliseconds (max 600000). Leave it out for builds and tests: after 120000 ms they move to a background job instead"},
+            "timeout_ms": {"type": "integer", "minimum": 1000, "description": "Normally leave this out. How long this call waits before the command goes on as a background job (default 120000). It never ends the command, so there is no need to guess high"},
             "workdir": {"type": "string", "description": "Directory to run in (default: the session working directory)"},
             "background": {"type": "boolean", "default": false, "description": "Start as a background job and return its job_id immediately (for servers, watchers, long builds)"}
         },
@@ -687,9 +687,9 @@ impl Tool for ShellTool {
              interactive prompts fail: use non-interactive flags (-y, --yes, --no-pager). stdout and stderr \
              are merged and ANSI colors removed; output longer than 30000 characters keeps its beginning and \
              end, and the full output is saved to a file you can read or grep. A non-zero exit code is \
-             reported at the end as [exit code N]. A command still running after 120000 ms moves to a \
-             background job and keeps running; with timeout_ms set (max 600000) its whole process tree is \
-             killed at that time instead. Processes a command leaves running in the background (`&`) are \
+             reported at the end as [exit code N]. The call returns as soon as the command ends; one still \
+             running after 120000 ms (or timeout_ms) is not stopped: it goes on as a background job, and you \
+             are told when it ends. Processes a command leaves running in the background (`&`) are \
              stopped when it finishes: for servers, watchers and other long-running processes set \
              background=true, which returns a job_id at once; read its output with job_output and stop it \
              with job_kill. Prefer the read, grep, glob, list, edit and write tools over cat, grep, find, \
@@ -817,9 +817,7 @@ impl Tool for ShellTool {
             _ => ctx.limits.shell_timeout_ms,
         }
         .clamp(1000, ctx.limits.shell_max_timeout_ms.max(1000));
-        // A limit the model chose ends the command; the default one only ends the waiting.
-        let keep = !args.timeout_ms.is_some_and(|t| t > 0);
-        run_foreground(&ctx, &shell, &id, &args.command, running, timeout_ms, keep, &workdir).await
+        run_foreground(&ctx, &shell, &id, &args.command, running, timeout_ms, &workdir).await
     }
 }
 
@@ -835,7 +833,6 @@ async fn run_foreground(
     command: &str,
     mut running: crate::process::Running,
     timeout_ms: u64,
-    keep: bool,
     workdir: &Path,
 ) -> ToolOutput {
     let started = Instant::now();
@@ -844,7 +841,7 @@ async fn run_foreground(
     let mut collector = Collector::new(cap);
     let mut ui = UiThrottle::new(ctx.output.is_active());
     let result = running
-        .pump_detachable(Some(Duration::from_millis(timeout_ms)), keep, &ctx.cancel, &ctx.detach, DETACH_GRACE, |chunk| {
+        .pump_detachable(Some(Duration::from_millis(timeout_ms)), true, &ctx.cancel, &ctx.detach, DETACH_GRACE, |chunk| {
             ui.send(&ctx.output, chunk.ui);
             if !chunk.model.is_empty() {
                 collector.push(&chunk.model);
@@ -870,19 +867,12 @@ async fn run_foreground(
     let exit_code = if result.ended == Ended::Exited { result.status.and_then(|s| s.code()) } else { None };
     let mut is_error = false;
     match result.ended {
-        Ended::TimedOut => {
-            is_error = true;
-            content.push_str(&format!(
-                "[command timed out after {timeout_ms} ms and its process tree was killed; use a larger \
-                 timeout_ms (max {}) or background=true for long-running commands]\n",
-                ctx.limits.shell_max_timeout_ms
-            ));
-        }
         Ended::Cancelled => {
             is_error = true;
             content.push_str("[cancelled by the user; the process tree was killed]\n");
         }
-        Ended::Detached => unreachable!("handled above"),
+        // Out of time means out of patience only: the command was let go of, never killed.
+        Ended::Detached | Ended::TimedOut => unreachable!("handled above"),
         Ended::Exited => {
             if result.killed_leftovers {
                 content.push_str(
@@ -985,9 +975,10 @@ async fn moved_to_background(
     }
     let why = if ctx.detach.is_cancelled() { "the user sent a message" } else { "it is taking long" };
     let content = format!(
-        "{}\n[{why}, so after {:.1}s this command moved to background job {job} (pid {pid}); it keeps \
-         running, with no timeout. job_output with job_id={job} reads its output from here on (wait_ms waits for it to \
-         finish: do that before you finish your answer if the task depends on it); job_kill stops it]",
+        "{}\n[{why}, so after {:.1}s this command moved to background job {job} (pid {pid}) and keeps running. \
+         You are told when it ends. Meanwhile do other work, or, if your answer depends on it, wait with job_output \
+         job_id={job} wait_ms=600000 (it returns as soon as the job ends). If it hangs or is not needed, stop it \
+         with job_kill]",
         content.trim_end_matches('\n'),
         duration_ms as f64 / 1000.0
     );
@@ -1035,7 +1026,7 @@ async fn start_background(
         &ctx.jobs,
         &ctx.session_id,
         id.as_str(),
-        BACKGROUND_STARTUP,
+        crate::jobs::Wait::End(BACKGROUND_STARTUP),
         &ctx.cancel,
         ctx.limits.tool_output_chars,
     )

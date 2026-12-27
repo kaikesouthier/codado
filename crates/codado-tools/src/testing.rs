@@ -105,6 +105,7 @@ pub fn test_ctx(cwd: &Path) -> ToolCtx {
         cwd: cwd.to_path_buf(),
         cancel: CancellationToken::new(),
         detach: CancellationToken::new(),
+        wait_over: CancellationToken::new(),
         output: OutputSink::none(),
         files: Arc::new(FileTimes::new()),
         blobs: Arc::new(MemoryBlobStore::new()),

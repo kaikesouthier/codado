@@ -181,6 +181,8 @@ export interface AppSettings {
   lastSessionId: SessionId | null;
   /** Settings › Browser › "Show the browser" (default `app`). */
   browserPane: BrowserPanePreference;
+  /** Settings › Keyboard: Enter while codado works joins the running turn (`steer`, default) or waits for its end (`queue`). */
+  enterWhileRunning: 'steer' | 'queue';
   /** Settings › Daemon & about › Updates: look for a newer release at start-up and every 6 hours. */
   checkForUpdates: boolean;
   /** Settings › Notifications: closing the window leaves the app in the tray, so it can still notify. */
@@ -210,6 +212,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   },
   lastSessionId: null,
   browserPane: 'app',
+  enterWhileRunning: 'steer',
   checkForUpdates: true,
   keepInTray: true,
   keepAwake: true,

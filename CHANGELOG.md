@@ -5,6 +5,24 @@ and versions follow [Semantic Versioning](https://semver.org/) (see [docs/VERSIO
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-27
+
+### Added
+
+- **Write while codado works, and it reads your message right away.** Enter now adds your message to the
+  running turn: codado sees it at its next step and carries on, without stopping a running command. Ctrl+Enter
+  still delivers it at once, by moving a long command to the background. If you want Enter to wait until the
+  turn ends, as before: Settings › Keyboard.
+- **A background command that finishes wakes codado.** Before, codado only heard about it when you wrote
+  again. After you press Stop it stays quiet.
+
+### Changed
+
+- **A time limit no longer kills a command.** Models guess limits badly: too short, and a good build was
+  killed; too long, and codado sat waiting. Now a command that runs over its limit goes on in the background.
+- **Waiting for a background command works better.** codado can wait up to 30 minutes for one (it was 10), stops
+  waiting as soon as you write, and no longer asks "is it done yet?" over and over.
+
 ## [0.8.0] - 2026-12-26
 
 ### Added

@@ -1513,6 +1513,8 @@ export async function sendMessage(
 
 export interface ComposerSendOptions {
   delivery?: Delivery;
+  /** With `steer`: leave running commands alone (`send_message.keep_tools`). */
+  keepTools?: boolean;
   /** Attachment drafts key (default: the session id). */
   draftKey?: string;
 }
@@ -1528,7 +1530,7 @@ export async function sendComposer(sid: SessionId, text: string, opts: ComposerS
   const batch = attachmentDrafts.localIds(key);
   await attachmentDrafts.settledIds(batch);
   const ids = attachmentDrafts.readyIdsOf(batch);
-  const r = await client.send(sid, text, ids, opts.delivery ?? 'queue');
+  const r = await client.send(sid, text, ids, opts.delivery ?? 'queue', opts.keepTools);
   attachmentDrafts.removeMany(batch, { deferRevoke: true });
   return r;
 }
@@ -1679,6 +1681,8 @@ export interface QueuedItem {
   text: string;
   attachments: AttachmentId[];
   delivery: Delivery;
+  /** Waits for the running command; "Steer now" does not. */
+  keepTools: boolean;
   origin: MessageOrigin;
   created_at: number;
   /** queued: in the daemon's queue · sending: on its way · offline: sent on reconnect · failed: see `error` (Retry / remove). */
@@ -1694,7 +1698,7 @@ function isDaemonNote(q: QueuedMessage): boolean {
 
 function mergeQueued(allDaemon: readonly QueuedMessage[], local: readonly LocalQueued[], exact: boolean): QueuedItem[] {
   const daemon = allDaemon.filter((q) => !isDaemonNote(q));
-  const out: QueuedItem[] = daemon.map((q) => ({ id: q.id, text: q.text, attachments: q.attachments, delivery: q.delivery, origin: q.origin, created_at: q.created_at, status: 'queued', local: false, error: null }));
+  const out: QueuedItem[] = daemon.map((q) => ({ id: q.id, text: q.text, attachments: q.attachments, delivery: q.delivery, keepTools: !!q.keep_tools, origin: q.origin, created_at: q.created_at, status: 'queued', local: false, error: null }));
   if (!local.length) return out;
   const ids = new Set(daemon.map((q) => q.id));
   // A send in flight (or whose outcome is unknown) whose daemon entry already arrived (the upsert
@@ -1716,6 +1720,7 @@ function mergeQueued(allDaemon: readonly QueuedMessage[], local: readonly LocalQ
       text: l.pendingText ?? l.text,
       attachments: l.attachments,
       delivery: l.delivery,
+      keepTools: !!l.keepTools,
       origin: 'user',
       created_at: l.createdAt,
       // `unconfirmed` (checking whether a dropped send arrived) reads as "sending…".
@@ -1804,7 +1809,7 @@ export async function removeQueued(sid: SessionId, messageId: MessageId): Promis
 export async function promoteQueued(sid: SessionId, messageId: MessageId): Promise<void> {
   const l = localFor(sid, messageId);
   if (l && (l.state === 'offline' || l.state === 'failed')) {
-    store.updateLocalQueued(l.localId, { delivery: 'steer' });
+    store.updateLocalQueued(l.localId, { delivery: 'steer', keepTools: false });
     return;
   }
   const id = l?.messageId ?? messageId;

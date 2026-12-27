@@ -9,9 +9,12 @@ import { pushToast } from '../app/toastStore';
 
 const warn = (what: string) => (e: unknown) => pushToast({ kind: 'error', title: `Couldn't ${what}`, body: e instanceof Error ? e.message : String(e), ttl: 6000 });
 
+/** Whether "Steer now" still changes something: a message that joins the turn may be waiting for a long command. */
+const canHurry = (q: Pick<QueuedItem, 'delivery' | 'keepTools'>) => q.delivery !== 'steer' || q.keepTools;
+
 /** The queued message Ctrl Enter (an empty composer, a running turn) steers: the first one that can be. */
-export function steerTarget<T extends Pick<QueuedItem, 'delivery' | 'status'>>(queued: readonly T[]): T | null {
-  return queued.find((q) => q.delivery !== 'steer' && q.status !== 'sending' && q.status !== 'failed') ?? null;
+export function steerTarget<T extends Pick<QueuedItem, 'delivery' | 'keepTools' | 'status'>>(queued: readonly T[]): T | null {
+  return queued.find((q) => canHurry(q) && q.status !== 'sending' && q.status !== 'failed') ?? null;
 }
 
 function whenText(q: QueuedItem): string {
@@ -51,7 +54,7 @@ export function QueuedTab({ sessionId }: { sessionId: SessionId }) {
     <div role="region" aria-label="Queued messages" className="mx-4 rounded-t-lg border border-b-0 border-border bg-sunken-2">
       <div className="flex min-h-8.5 items-center gap-2.5 py-1 pr-1 pl-3 text-xs text-fg-3">
         <Label count={queued.length} />
-        <span className="min-w-0 flex-1 truncate">{expanded ? 'Run in order after this turn' : queued[0]!.text}</span>
+        <span className="min-w-0 flex-1 truncate">{expanded ? (queued.every((q) => q.delivery === 'steer') ? 'Delivered at the next step' : 'Run in order after this turn') : queued[0]!.text}</span>
         <IconButton label={expanded ? 'Collapse queued list' : 'Expand queued list'} size={24} aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
           {expanded ? <ChevronDown size={14} strokeWidth={1.75} /> : <ChevronUp size={14} strokeWidth={1.75} />}
         </IconButton>
@@ -115,8 +118,8 @@ function QueuedRow({ item: q, label, sessionId, editing, setEditing, canEdit, ca
             <Button size="sm" variant="ghost" icon={<RotateCw size={13} strokeWidth={1.75} aria-hidden />} onClick={() => retryQueued(q.id)}>
               Retry
             </Button>
-          ) : canSteer && q.delivery !== 'steer' && !pending ? (
-            <Button size="sm" variant="ghost" title={keyTarget ? 'Deliver at the next step boundary (Ctrl Enter)' : 'Deliver at the next step boundary'} icon={<Zap size={13} strokeWidth={1.75} aria-hidden />} onClick={() => void promoteQueued(sessionId, q.id).catch(warn('steer the message'))}>
+          ) : canSteer && canHurry(q) && !pending ? (
+            <Button size="sm" variant="ghost" title={`Deliver now; a long command moves to the background${keyTarget ? ' (Ctrl Enter)' : ''}`} icon={<Zap size={13} strokeWidth={1.75} aria-hidden />} onClick={() => void promoteQueued(sessionId, q.id).catch(warn('steer the message'))}>
               Steer now
             </Button>
           ) : null}

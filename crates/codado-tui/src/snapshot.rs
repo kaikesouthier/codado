@@ -482,6 +482,7 @@ fn build(name: &str) -> Option<App> {
                 origin: MessageOrigin::User,
                 created_at: NOW,
                 client_msg_id: None,
+                keep_tools: false,
             }];
             s.todos = vec![
                 TodoItem { content: "Load .env from the config dir".into(), status: TodoStatus::Completed },

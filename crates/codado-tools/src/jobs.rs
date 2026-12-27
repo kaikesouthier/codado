@@ -105,6 +105,19 @@ impl Job {
         tokio::time::timeout(timeout, rx.wait_for(|e| *e)).await.is_ok_and(|r| r.is_ok())
     }
 
+    /// Resolves once there is output `take_new` has not given.
+    async fn wait_output(&self) {
+        loop {
+            {
+                let st = self.lock();
+                if st.ring.end() > st.cursor {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
     /// New output since the last call, and whether some was dropped from the ring meanwhile.
     fn take_new(&self) -> (String, u64) {
         let mut st = self.lock();
@@ -391,20 +404,34 @@ fn render_new_output(text: &str, dropped: u64, cap: usize) -> (String, bool) {
 }
 
 /// Shared by the shell tool: output produced so far plus status, after an optional wait.
+/// What a read waits for before it answers.
+pub(crate) enum Wait {
+    /// The job's end.
+    End(Duration),
+    /// Its end or output not read yet: a model asking "done yet?" in a loop pays for every answer.
+    News(Duration),
+}
+
 pub(crate) async fn read_job_output(
     registry: &JobRegistry,
     session: &SessionId,
     id: &str,
-    wait: Duration,
+    wait: Wait,
     cancel: &CancellationToken,
     cap: usize,
 ) -> Result<(String, JobInfo, bool), String> {
     let job = registry.get_owned(session, id)?;
-    if !wait.is_zero() {
-        tokio::select! {
-            _ = job.wait_exit(wait) => {}
+    match wait {
+        Wait::End(limit) if limit.is_zero() => {}
+        Wait::End(limit) => tokio::select! {
+            _ = job.wait_exit(limit) => {}
             _ = cancel.cancelled() => {}
-        }
+        },
+        Wait::News(limit) => tokio::select! {
+            _ = job.wait_exit(limit) => {}
+            _ = job.wait_output() => {}
+            _ = cancel.cancelled() => {}
+        },
     }
     let (text, dropped) = job.take_new();
     let info = job.snapshot();
@@ -413,6 +440,9 @@ pub(crate) async fn read_job_output(
 }
 
 pub struct JobOutputTool;
+
+const NEWS_WAIT: Duration = Duration::from_secs(60);
+const LONGEST_WAIT: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Deserialize)]
 struct JobOutputArgs {
@@ -426,7 +456,7 @@ fn job_output_schema() -> Value {
         "type": "object",
         "properties": {
             "job_id": {"type": "string", "description": "Job id the shell result gave"},
-            "wait_ms": {"type": "integer", "minimum": 0, "maximum": 600000, "description": "Wait up to this many milliseconds for the job to exit before returning (returns early when it exits). Default 0"}
+            "wait_ms": {"type": "integer", "minimum": 0, "maximum": 1800000, "description": "Wait up to this many milliseconds for the job to end (returns as soon as it does, or when the user writes). Use it instead of asking again and again. Left out: returns new output at once, or waits up to a minute for some"}
         },
         "required": ["job_id"],
         "additionalProperties": false
@@ -442,9 +472,9 @@ impl Tool for JobOutputTool {
         ToolSpec {
             name: "job_output".to_owned(),
             description: "Get the output a background job (a shell command started with background=true, or moved there because it took long) produced since \
-                the last job_output call, plus whether it is still running or its exit code. Set wait_ms to \
-                block until the job exits (or the wait elapses), e.g. to wait for a build. Do not call it in \
-                a tight loop; do other work in between."
+                the last job_output call, plus whether it is still running or its exit code. If the \
+                next step depends on the job (a build, a test run), set wait_ms, e.g. 600000: the call returns as \
+                soon as the job ends. Otherwise do other work: you are told when a job ends."
                 .to_owned(),
             parameters: job_output_schema(),
         }
@@ -472,9 +502,9 @@ impl Tool for JobOutputTool {
             Ok(a) => a,
             Err(e) => return ToolOutput::error(e),
         };
-        let wait = Duration::from_millis(args.wait_ms.unwrap_or(0).min(ctx.limits.shell_max_timeout_ms));
-        // The wait ends on a cancel, or when the user steers the session (`ToolCtx::detach`).
-        let wake = ctx.detach.child_token();
+        let wait = args.wait_ms.map_or(Wait::News(NEWS_WAIT), |ms| Wait::End(Duration::from_millis(ms).min(LONGEST_WAIT)));
+        // The wait ends on a cancel, or when a message of the user joins the turn.
+        let wake = ctx.wait_over.child_token();
         let forward = {
             let (cancel, wake) = (ctx.cancel.clone(), wake.clone());
             tokio::spawn(async move {
@@ -484,7 +514,7 @@ impl Tool for JobOutputTool {
         };
         let read = read_job_output(&ctx.jobs, &ctx.session_id, &args.job_id, wait, &wake, ctx.limits.tool_output_chars).await;
         forward.abort();
-        let steered = !wait.is_zero() && ctx.detach.is_cancelled();
+        let steered = args.wait_ms != Some(0) && ctx.wait_over.is_cancelled();
         match read {
             Ok((mut content, info, truncated)) => {
                 if steered && info.exit.is_none() {
@@ -623,7 +653,7 @@ mod tests {
     async fn unknown_job_lists_session_jobs() {
         let reg = JobRegistry::new();
         let s = SessionId::new();
-        let err = read_job_output(&reg, &s, "job_x", Duration::ZERO, &CancellationToken::new(), 100)
+        let err = read_job_output(&reg, &s, "job_x", Wait::End(Duration::ZERO), &CancellationToken::new(), 100)
             .await
             .unwrap_err();
         assert!(err.contains("no background jobs"), "{err}");

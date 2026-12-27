@@ -157,6 +157,9 @@ pub enum Command {
         /// a prompt twice. Optional; omitted, every send is new.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         client_msg_id: Option<String>,
+        /// `QueuedMessage::keep_tools`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_tools: bool,
     },
     Abort {
         session_id: SessionId,

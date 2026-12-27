@@ -1,4 +1,4 @@
-import { COMPACT_TIMEOUT_MS, useAllowRules, useCompacting, useNow, usePendingPermissions, useSession } from '@/lib/api';
+import { COMPACT_TIMEOUT_MS, useAllowRules, useAppSettings, useCompacting, useNow, usePendingPermissions, useSession } from '@/lib/api';
 import { formatElapsed } from '@/lib/format';
 import type { SessionId } from '@/lib/protocol/types';
 import { useUiValue } from '@/lib/uiState';
@@ -15,6 +15,7 @@ const RUNNING: Hint[] = [
   ['Shift+Enter', 'new line'],
   ['Esc', 'stop'],
 ];
+const RUNNING_JOIN: Hint[] = [['Enter', 'send into this turn'], ...RUNNING.slice(1)];
 const IDLE: Hint[] = [
   ['Enter', 'send'],
   ['Shift+Enter', 'new line'],
@@ -51,12 +52,12 @@ const QUESTION_DRAFT: Hint[] = [
 
 /**
  * `ownCard`: the live request is this session's own (inline) card, not another session's tray card.
- * `question`: that own card is an `ask_user` question.
+ * `question`: that own card is an `ask_user` question. `joins`: Enter sends into the running turn.
  */
-export function hintsFor(state: { running: boolean; permissionLive: boolean; composerEmpty: boolean; ownCard?: boolean; question?: boolean }): Hint[] {
+export function hintsFor(state: { running: boolean; permissionLive: boolean; composerEmpty: boolean; ownCard?: boolean; question?: boolean; joins?: boolean }): Hint[] {
   if (state.question && state.ownCard !== false) return state.composerEmpty ? QUESTION : QUESTION_DRAFT;
   if (state.permissionLive) return state.composerEmpty && state.ownCard !== false ? PERMISSION : PERMISSION_ALT;
-  return state.running ? RUNNING : IDLE;
+  return state.running ? (state.joins ? RUNNING_JOIN : RUNNING) : IDLE;
 }
 
 /**
@@ -77,11 +78,12 @@ export function HintRow({ sessionId }: { sessionId: SessionId }) {
   const [armed] = useUiValue<{ sid: SessionId; at: number } | null>(STOP_ARMED_KEY, null);
   const rules = useAllowRules(sessionId);
   const compacting = useCompacting(sessionId);
+  const joins = useAppSettings().enterWhileRunning === 'steer';
   const running = session?.status === 'running' || session?.status === 'awaiting_permission';
   const permissionLive = own.length > 0 || (trayOpen && all.length > own.length);
   // Keys go to the oldest own card (permissionKeys `primaryTarget`); the composer answers that same
   // request when it is a question (one selector for both: send.ts `pendingQuestion`).
-  const hints = hintsFor({ running, permissionLive, composerEmpty: !draft.trim(), ownCard: own.length > 0, question: pendingQuestion(own) !== null });
+  const hints = hintsFor({ running, permissionLive, composerEmpty: !draft.trim(), ownCard: own.length > 0, question: pendingQuestion(own) !== null, joins });
   const stopArmed = armed?.sid === sessionId;
 
   return (

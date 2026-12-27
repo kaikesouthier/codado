@@ -801,7 +801,7 @@ impl HubInner {
                     } else {
                         format!("Background job {job_id} (`{command}`) {how}. Use job_output to read its final output.")
                     };
-                    if let Err(e) = self.dispatch(&session_id, ActorCmd::Notify { text, origin: MessageOrigin::System }).await {
+                    if let Err(e) = self.dispatch(&session_id, ActorCmd::Notify { text, origin: MessageOrigin::System, wake: true }).await {
                         tracing::debug!(session = %session_id, "cannot deliver job notice: {e}");
                     }
                 }
@@ -1069,7 +1069,7 @@ impl SessionHub {
         delivery: Delivery,
         origin: MessageOrigin,
     ) -> HubResult<SendResult> {
-        self.dispatch_send(id, text, attachments, delivery, origin, None).await?.wait().await
+        self.dispatch_send(id, text, attachments, delivery, origin, None, false).await?.wait().await
     }
 
     /// `send_message` with the client's id for the send: a send whose `client_msg_id` the
@@ -1084,9 +1084,10 @@ impl SessionHub {
         origin: MessageOrigin,
         client_msg_id: String,
     ) -> HubResult<SendResult> {
-        self.dispatch_send(id, text, attachments, delivery, origin, Some(client_msg_id)).await?.wait().await
+        self.dispatch_send(id, text, attachments, delivery, origin, Some(client_msg_id), false).await?.wait().await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn dispatch_send(
         &self,
         id: &SessionId,
@@ -1095,6 +1096,7 @@ impl SessionHub {
         delivery: Delivery,
         origin: MessageOrigin,
         client_msg_id: Option<String>,
+        keep_tools: bool,
     ) -> HubResult<Reply<SendResult>> {
         if self.inner.is_shutting_down() {
             return Err(HubError::ShuttingDown);
@@ -1119,7 +1121,7 @@ impl SessionHub {
                 return Err(HubError::Invalid(format!("unknown attachment {a}")));
             }
         }
-        let msg = QueuedMessage { id: MessageId::new(), text, attachments, delivery, origin, created_at: now_ms(), client_msg_id };
+        let msg = QueuedMessage { id: MessageId::new(), text, attachments, delivery, origin, created_at: now_ms(), client_msg_id, keep_tools };
         self.inner.enqueue(id, |reply| ActorCmd::Send { msg, reply }).await
     }
 
@@ -1593,7 +1595,7 @@ impl SessionHub {
         self.inner.session_count.fetch_add(1, Ordering::Relaxed);
         self.inner.bus.emit(Event::SessionUpserted { session: plan.session.clone() });
         if let Some(text) = plan.note.take() {
-            self.inner.dispatch(&fork_id, ActorCmd::Notify { text, origin: MessageOrigin::System }).await?;
+            self.inner.dispatch(&fork_id, ActorCmd::Notify { text, origin: MessageOrigin::System, wake: false }).await?;
         }
         let inner = self.inner.clone();
         let session = self
@@ -1855,7 +1857,7 @@ impl SessionHub {
             } else {
                 format!("The user stopped background job {id} (`{command}`). Use job_output to read its final output.")
             };
-            if let Err(e) = self.inner.dispatch(&after.session_id, ActorCmd::Notify { text, origin: MessageOrigin::System }).await {
+            if let Err(e) = self.inner.dispatch(&after.session_id, ActorCmd::Notify { text, origin: MessageOrigin::System, wake: false }).await {
                 tracing::debug!(session = %after.session_id, "cannot deliver the job notice: {e}");
             }
         }

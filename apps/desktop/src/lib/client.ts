@@ -629,18 +629,18 @@ export class Client {
    * Other failures reject (the composer keeps its draft). A send and each re-send of it carry the
    * same `client_msg_id`.
    */
-  async send(sid: SessionId, text: string, attachments: readonly AttachmentId[] = [], delivery: Delivery = 'queue'): Promise<SendResult> {
+  async send(sid: SessionId, text: string, attachments: readonly AttachmentId[] = [], delivery: Delivery = 'queue', keepTools = false): Promise<SendResult> {
     const atts = [...attachments];
     const clientMsgId = newClientMsgId();
     if (!this.connected) {
-      const local = this.s.addLocalQueued({ sessionId: sid, messageId: null, text, attachments: atts, delivery, state: 'offline', error: null, clientMsgId });
+      const local = this.s.addLocalQueued({ sessionId: sid, messageId: null, text, attachments: atts, delivery, keepTools, state: 'offline', error: null, clientMsgId });
       return { message_id: local.localId, queued: true };
     }
     const e = this.s.sessions.get(sid);
     const optimistic = !!e && isActiveStatus(e.meta.status) && delivery !== 'interrupt';
-    const local = optimistic ? this.s.addLocalQueued({ sessionId: sid, messageId: null, text, attachments: atts, delivery, state: 'sending', error: null, clientMsgId }) : null;
+    const local = optimistic ? this.s.addLocalQueued({ sessionId: sid, messageId: null, text, attachments: atts, delivery, keepTools, state: 'sending', error: null, clientMsgId }) : null;
     try {
-      const r = await this.call({ type: 'send_message', session_id: sid, text, attachments: atts, delivery, client_msg_id: clientMsgId });
+      const r = await this.call({ type: 'send_message', session_id: sid, text, attachments: atts, delivery, client_msg_id: clientMsgId, ...(keepTools ? { keep_tools: true } : {}) });
       if (local) this.confirmed(local.localId, sid, r);
       return r;
     } catch (err) {
@@ -650,11 +650,11 @@ export class Client {
           this.toOutbox(local.localId);
           return { message_id: local.localId, queued: true };
         }
-        const entry = this.s.addLocalQueued({ sessionId: sid, messageId: null, text, attachments: atts, delivery, state: 'offline', error: null, clientMsgId });
+        const entry = this.s.addLocalQueued({ sessionId: sid, messageId: null, text, attachments: atts, delivery, keepTools, state: 'offline', error: null, clientMsgId });
         return { message_id: entry.localId, queued: true };
       }
       if (isOutcomeUnknown(err)) {
-        const id = local ? local.localId : this.s.addLocalQueued({ sessionId: sid, messageId: null, text, attachments: atts, delivery, state: 'sending', error: null, clientMsgId }).localId;
+        const id = local ? local.localId : this.s.addLocalQueued({ sessionId: sid, messageId: null, text, attachments: atts, delivery, keepTools, state: 'sending', error: null, clientMsgId }).localId;
         this.unconfirmed(id, sid, isTimeout(err));
         return { message_id: id, queued: true };
       }
@@ -828,6 +828,7 @@ export class Client {
             attachments: cur.attachments,
             delivery: cur.delivery,
             ...(cur.clientMsgId ? { client_msg_id: cur.clientMsgId } : {}),
+            ...(cur.keepTools ? { keep_tools: true } : {}),
           });
           this.confirmed(cur.localId, cur.sessionId, r);
         } catch (err) {

@@ -868,9 +868,9 @@ fn pending<T: Send + 'static>(
 async fn dispatch_ordered(hub: &SessionHub, cmd: Command) -> Ordered {
     let unit = |()| Ok(json!({}));
     match cmd {
-        Command::SendMessage { session_id, text, attachments, delivery, origin, client_msg_id } => {
+        Command::SendMessage { session_id, text, attachments, delivery, origin, client_msg_id, keep_tools } => {
             let origin = origin.unwrap_or(MessageOrigin::User);
-            pending(hub.dispatch_send(&session_id, text, attachments, delivery, origin, client_msg_id).await, to_value)
+            pending(hub.dispatch_send(&session_id, text, attachments, delivery, origin, client_msg_id, keep_tools).await, to_value)
         }
         Command::Abort { session_id, keep_agents } => pending(hub.dispatch_abort(&session_id, keep_agents).await, |returned| {
             Ok(json!({ "returned_queue": to_value(returned)? }))

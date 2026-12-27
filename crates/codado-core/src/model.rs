@@ -226,6 +226,10 @@ pub struct QueuedMessage {
     /// re-send of it is recognized. Serialized only when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_msg_id: Option<String>,
+    /// With `steer`: a command that is running goes on, and the message waits for it. Without it a long
+    /// command moves to the background so the message is read at once ("Steer now"). Serialized only when set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_tools: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

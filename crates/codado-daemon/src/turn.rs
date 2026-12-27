@@ -84,6 +84,8 @@ pub(crate) struct TurnCtl {
     /// Fired by the user's steer (`detach_tools`): the calls of this step that can go on without
     /// the turn move to background jobs (`ToolCtx::detach`). Renewed once the steer is delivered.
     detach: Mutex<CancellationToken>,
+    /// Fired by any message of the user that joins the turn (`end_waits`): `ToolCtx::wait_over`.
+    wait_over: Mutex<CancellationToken>,
     reason: Mutex<StopReason>,
 }
 
@@ -97,6 +99,7 @@ impl TurnCtl {
             model_changed: tokio::sync::Notify::new(),
             deliver_all: std::sync::atomic::AtomicBool::new(false),
             detach: Mutex::new(CancellationToken::new()),
+            wait_over: Mutex::new(CancellationToken::new()),
             reason: Mutex::new(StopReason::None),
         }
     }
@@ -113,6 +116,16 @@ impl TurnCtl {
         self.detach.lock().unwrap_or_else(|e| e.into_inner()).cancel();
     }
 
+    /// A message of the user joins the turn at its next step: calls that only wait return now.
+    pub fn end_waits(&self) {
+        self.wait_over.lock().unwrap_or_else(|e| e.into_inner()).cancel();
+    }
+
+    /// The token a call's `ToolCtx::wait_over` is.
+    pub fn wait_token(&self) -> CancellationToken {
+        self.wait_over.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// The token a call's `ToolCtx::detach` is.
     pub fn detach_token(&self) -> CancellationToken {
         self.detach.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -120,9 +133,11 @@ impl TurnCtl {
 
     /// After a step boundary delivered the steer: later calls run to their end again.
     fn renew_detach(&self) {
-        let mut d = self.detach.lock().unwrap_or_else(|e| e.into_inner());
-        if d.is_cancelled() {
-            *d = CancellationToken::new();
+        for token in [&self.detach, &self.wait_over] {
+            let mut t = token.lock().unwrap_or_else(|e| e.into_inner());
+            if t.is_cancelled() {
+                *t = CancellationToken::new();
+            }
         }
     }
 
@@ -1811,6 +1826,7 @@ impl Turn {
             cwd: cwd.clone(),
             cancel: self.ctl.cancel.child_token(),
             detach: self.ctl.detach_token(),
+            wait_over: self.ctl.wait_token(),
             output: OutputSink::none(),
             files: self.hub.file_times(&self.shared.id),
             blobs: self.hub.blobs.clone(),

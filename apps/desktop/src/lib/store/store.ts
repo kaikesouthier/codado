@@ -94,6 +94,8 @@ export interface LocalQueued {
   text: string;
   attachments: AttachmentId[];
   delivery: Delivery;
+  /** `send_message.keep_tools`. */
+  keepTools?: boolean;
   createdAt: number;
   /**
    * offline: waiting for the daemon connection (sent automatically on reconnect);

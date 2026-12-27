@@ -54,8 +54,9 @@ pub(crate) enum ActorCmd {
     /// Continue a turn that was interrupted by a daemon restart.
     Resume { note: bool },
     /// A note from the daemon (e.g. a background job ended: `system`): steered into a running
-    /// turn, or queued for the next turn when idle (never starts a turn by itself).
-    Notify { text: String, origin: MessageOrigin },
+    /// turn, or queued for the next turn when idle; with `wake` it starts one,
+    /// like an agent's report, unless the user pressed Stop and has not written since.
+    Notify { text: String, origin: MessageOrigin, wake: bool },
     /// The report of this session's agent `agent` (a note from `subagent:<id>`), queued like a
     /// daemon note. With `wake` it starts a turn of an idle session, within `limits.agent_wakes`
     /// turns per user message (see `Actor::try_wake`).
@@ -178,6 +179,7 @@ fn queue_jobs_note(shared: &SessionShared, jobs: &[codado_tools::JobInfo], why: 
         origin: MessageOrigin::System,
         created_at: codado_core::now_ms(),
         client_msg_id: None,
+        keep_tools: false,
     });
     g.upserted();
 }
@@ -202,6 +204,8 @@ pub(crate) struct Actor {
     last_activity: Instant,
     /// Agents' reports in the queue that may start a turn (see `try_wake`).
     wakeful: HashSet<MessageId>,
+    /// The user pressed Stop and has not written since: a background job that ends starts no turn.
+    stopped_by_user: bool,
 }
 
 enum Next {
@@ -222,6 +226,7 @@ impl Actor {
             media: Arc::new(Mutex::new(MediaCache::default())),
             last_activity: Instant::now(),
             wakeful: HashSet::new(),
+            stopped_by_user: false,
         }
     }
 
@@ -384,6 +389,7 @@ impl Actor {
         } else {
             crate::agents::stop_agents(self.hub.clone(), self.shared.id.clone()).await;
         }
+        self.stopped_by_user = true;
         self.wakeful.clear();
         let returned = self.take_user_queue();
         match (&self.turn, &self.compaction) {
@@ -425,7 +431,7 @@ impl Actor {
                 session_id: Some(self.shared.id.clone()),
                 level: NoticeLevel::Info,
                 message: format!(
-                    "An agent's report is waiting in this session: its agents already started {used} turn(s) since your last message (limits.agent_wakes = {budget}). Send a message to continue."
+                    "Something finished and is waiting in this session: agents and background jobs already started {used} turn(s) since your last message (limits.agent_wakes = {budget}). Send a message to continue."
                 ),
             });
             return false;
@@ -584,7 +590,10 @@ impl Actor {
             QueueEdit::Remove => {
                 g.session.queued.remove(pos);
             }
-            QueueEdit::Promote => g.session.queued[pos].delivery = Delivery::Steer,
+            QueueEdit::Promote => {
+                g.session.queued[pos].delivery = Delivery::Steer;
+                g.session.queued[pos].keep_tools = false;
+            }
         }
         g.touch();
         g.upserted();
@@ -592,6 +601,7 @@ impl Actor {
         // "Steer now" on a queued message: a long shell call of the running turn moves to the background.
         if promote && let Some(t) = &self.turn {
             t.ctl.detach_tools();
+            t.ctl.end_waits();
         }
         // A promoted message waiting while no turn runs (an older daemon could leave one) starts
         // a turn now; during a compaction it waits for the compaction to end.
@@ -939,6 +949,7 @@ impl Actor {
                 // A message from the user (or from this session's parent, for an agent) renews the
                 // budget of turns its agents' reports may start.
                 let from_user = matches!(msg.origin, MessageOrigin::User | MessageOrigin::Session(_));
+                self.stopped_by_user &= !from_user;
                 if from_user && session::agent_wakes_used(&g.session.meta) > 0 {
                     session::set_agent_wakes_used(&mut g.session.meta, 0);
                 }
@@ -949,7 +960,7 @@ impl Actor {
                     codado_tools::desktop::resume();
                 }
                 let note = session::is_daemon_note(&msg.origin);
-                let user_steer = delivery == Delivery::Steer && msg.origin == MessageOrigin::User;
+                let steer_now = delivery == Delivery::Steer && msg.origin == MessageOrigin::User && !msg.keep_tools;
                 g.session.queued.push(msg);
                 g.touch();
                 match &self.turn {
@@ -974,7 +985,10 @@ impl Actor {
                             // An `agent_wait` in the running turn returns so the turn can answer it.
                             t.ctl.user_input();
                         }
-                        if user_steer {
+                        if delivery == Delivery::Steer && from_user {
+                            t.ctl.end_waits();
+                        }
+                        if steer_now {
                             // "Steer now": a long shell call moves to the background.
                             t.ctl.detach_tools();
                         }
@@ -1132,7 +1146,7 @@ impl Actor {
                 let mut g = self.shared.lock();
                 f(&mut g);
             }
-            ActorCmd::Notify { text, origin } => {
+            ActorCmd::Notify { text, origin, wake } => {
                 if self.stopping.is_none() {
                     let delivery = if self.turn.is_some() { Delivery::Steer } else { Delivery::Queue };
                     let msg = QueuedMessage {
@@ -1143,11 +1157,21 @@ impl Actor {
                         origin,
                         created_at: codado_core::now_ms(),
                         client_msg_id: None,
+                        keep_tools: false,
                     };
                     let mut g = self.shared.lock();
+                    // An agent's session answers its parent once: it waits for its jobs itself.
+                    let wake = wake && !self.stopped_by_user && g.session.meta.get("agent").is_none();
+                    if wake {
+                        self.wakeful.insert(msg.id.clone());
+                    }
                     g.session.queued.push(msg);
                     g.touch();
                     g.upserted();
+                    drop(g);
+                    if wake {
+                        self.try_wake();
+                    }
                 }
             }
             ActorCmd::Resume { note } => {
@@ -1299,6 +1323,7 @@ mod tests {
             origin: MessageOrigin::User,
             created_at: 0,
             client_msg_id: None,
+            keep_tools: false,
         }
     }
 
