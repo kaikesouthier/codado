@@ -5,7 +5,9 @@ and versions follow [Semantic Versioning](https://semver.org/) (see [docs/VERSIO
 
 ## [Unreleased]
 
-## [0.8.1] - 2026-12-27
+## [0.8.2] - 2026-12-27
+
+There is no 0.8.1: a security fix came in before it was released.
 
 ### Added
 
