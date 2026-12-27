@@ -23,6 +23,11 @@ and versions follow [Semantic Versioning](https://semver.org/) (see [docs/VERSIO
 - **Waiting for a background command works better.** codado can wait up to 30 minutes for one (it was 10), stops
   waiting as soon as you write, and no longer asks "is it done yet?" over and over.
 
+### Security
+
+- **Linux: a library codado uses to operate apps (zbus) is updated.** A malformed message could cut the old one
+  off from the desktop's message bus (RUSTSEC-2026-0724).
+
 ## [0.8.0] - 2026-12-26
 
 ### Added

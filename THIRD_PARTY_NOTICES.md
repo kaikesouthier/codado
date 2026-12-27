@@ -14,7 +14,7 @@ Notes:
 - The desktop app is built on Electron (MIT), which bundles Chromium and Node.js; their notices ship
   with the app as `LICENSES.chromium.html` and `LICENSE` in the install folder.
 
-## Rust crates (394: 198 × MIT OR Apache-2.0, 97 × MIT, 15 × Unicode-3.0, 14 × Apache-2.0 OR MIT, 14 × MIT/Apache-2.0, 9 × Unlicense OR MIT, 7 × Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT, 6 × Zlib OR Apache-2.0 OR MIT, 3 × Apache-2.0, 3 × Apache-2.0 OR ISC OR MIT, 2 × BSL-1.0, 2 × MIT OR Zlib OR Apache-2.0, 2 × BSD-3-Clause OR Apache-2.0, 2 × MIT OR Apache-2.0 OR LGPL-2.1-or-later, 2 × ISC, 2 × Unlicense/MIT, 2 × MIT OR Apache-2.0 OR Zlib, 1 × 0BSD OR MIT OR Apache-2.0, 1 × ISC AND (Apache-2.0 OR ISC), 1 × ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0), 1 × (Apache-2.0 OR MIT) AND BSD-3-Clause, 1 × Apache-2.0 / MIT, 1 × Zlib, 1 × MIT AND BSD-3-Clause, 1 × Apache-2.0 OR BSL-1.0, 1 × Apache-2.0 OR GPL-2.0-only, 1 × Apache-2.0/MIT, 1 × BSD-3-Clause, 1 × (MIT OR Apache-2.0) AND Unicode-3.0, 1 × CDLA-Permissive-2.0, 1 × BSD-2-Clause OR Apache-2.0 OR MIT)
+## Rust crates (397: 200 × MIT OR Apache-2.0, 98 × MIT, 15 × Unicode-3.0, 14 × Apache-2.0 OR MIT, 14 × MIT/Apache-2.0, 9 × Unlicense OR MIT, 7 × Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT, 6 × Zlib OR Apache-2.0 OR MIT, 3 × Apache-2.0, 3 × Apache-2.0 OR ISC OR MIT, 2 × BSL-1.0, 2 × MIT OR Zlib OR Apache-2.0, 2 × BSD-3-Clause OR Apache-2.0, 2 × MIT OR Apache-2.0 OR LGPL-2.1-or-later, 2 × ISC, 2 × Unlicense/MIT, 2 × MIT OR Apache-2.0 OR Zlib, 1 × 0BSD OR MIT OR Apache-2.0, 1 × ISC AND (Apache-2.0 OR ISC), 1 × ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0), 1 × (Apache-2.0 OR MIT) AND BSD-3-Clause, 1 × Apache-2.0 / MIT, 1 × Zlib, 1 × MIT AND BSD-3-Clause, 1 × Apache-2.0 OR BSL-1.0, 1 × Apache-2.0 OR GPL-2.0-only, 1 × Apache-2.0/MIT, 1 × BSD-3-Clause, 1 × (MIT OR Apache-2.0) AND Unicode-3.0, 1 × CDLA-Permissive-2.0, 1 × BSD-2-Clause OR Apache-2.0 OR MIT)
 
 | Component | Version | License | Source |
 |---|---|---|---|
@@ -383,12 +383,14 @@ Notes:
 | windows_x86_64_gnullvm | 0.52.6 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows_x86_64_msvc | 0.52.6 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows-core | 0.58.0 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
+| windows-link | 0.101.0 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows-link | 0.2.1 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows-registry | 0.6.1 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows-result | 0.2.0 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs (*) |
 | windows-result | 0.4.1 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows-strings | 0.1.0 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows-strings | 0.5.1 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
+| windows-sys | 0.101.0 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows-sys | 0.59.0 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows-sys | 0.61.2 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs (*) |
 | windows-targets | 0.52.6 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs (*) |
@@ -400,7 +402,7 @@ Notes:
 | x11rb-protocol | 0.13.2 | MIT OR Apache-2.0 | https://github.com/psychon/x11rb |
 | yaml-rust | 0.4.5 | MIT/Apache-2.0 | https://github.com/chyh1990/yaml-rust |
 | yoke | 0.8.3 | Unicode-3.0 | https://github.com/unicode-org/icu4x (*) |
-| zbus | 6.6.0 | MIT | https://github.com/z-galaxy/zbus/ |
+| zbus | 6.9.0 | MIT | https://github.com/z-galaxy/zbus/ |
 | zbus_utils | 6.2.0 | MIT | https://github.com/z-galaxy/zbus/ |
 | zcheapstr | 1.4.0 | MIT | https://github.com/z-galaxy/zcheapstr/ |
 | zerocopy | 0.8.63 | BSD-2-Clause OR Apache-2.0 OR MIT | https://github.com/google/zerocopy (*) |
@@ -409,6 +411,7 @@ Notes:
 | zerotrie | 0.2.5 | Unicode-3.0 | https://github.com/unicode-org/icu4x (*) |
 | zerovec | 0.11.8 | Unicode-3.0 | https://github.com/unicode-org/icu4x (*) |
 | zmij | 1.0.23 | MIT | https://github.com/dtolnay/zmij |
+| zocket | 0.2.2 | MIT | https://github.com/z-galaxy/zocket |
 | zruntime | 0.2.5 | MIT | https://github.com/z-galaxy/zruntime |
 | zune-core | 0.5.3 | MIT OR Apache-2.0 OR Zlib | https://github.com/etemesi254/zune-image |
 | zune-jpeg | 0.5.15 | MIT OR Apache-2.0 OR Zlib | https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg (*) |
