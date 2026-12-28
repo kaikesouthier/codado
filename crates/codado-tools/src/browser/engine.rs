@@ -668,6 +668,8 @@ pub(crate) struct LaunchSpec {
     pub name: String,
     pub profile: PathBuf,
     pub headless: bool,
+    /// `[browser] insecure`.
+    pub insecure: bool,
     pub log: PathBuf,
     pub downloads: PathBuf,
     pub idle: Duration,
@@ -682,6 +684,7 @@ pub(crate) struct Browser {
     process: Mutex<launch::Process>,
     pub user_agent: String,
     pub headless: bool,
+    pub insecure: bool,
     pub exe: PathBuf,
     profile: PathBuf,
     /// Which start of the browser this is: tabs of an earlier one are gone.
@@ -723,6 +726,8 @@ impl Browser {
         let mut p = self.process.lock().unwrap_or_else(|e| e.into_inner());
         if !p.wait_exit(5000) {
             p.kill();
+            // Until it is gone it holds the profile, and a browser started on it ends at once.
+            p.wait_exit(10_000);
         }
     }
 }
@@ -780,13 +785,14 @@ pub fn running() -> bool {
     RUNNING.load(Ordering::SeqCst)
 }
 
-/// The running browser, started if needed. A browser whose window mode no longer matches the
-/// settings is restarted when no call is using it.
+/// The running browser, started if needed. A browser whose window mode (or `insecure`) no longer
+/// matches the settings is restarted when no call is using it.
 pub(crate) async fn get(spec: &LaunchSpec) -> Result<Arc<Browser>, String> {
     let mut slot = BROWSER.lock().await;
+    let mut replaces = false;
     if let Some(b) = slot.as_ref() {
         *b.hub.policy.lock().unwrap_or_else(|e| e.into_inner()) = spec.policy.clone();
-        let stale = b.headless != spec.headless || b.exe != spec.exe || b.profile != spec.profile;
+        let stale = b.headless != spec.headless || b.insecure != spec.insecure || b.exe != spec.exe || b.profile != spec.profile;
         if b.alive() && !(stale && b.busy.load(Ordering::SeqCst) == 0) {
             b.touch();
             return Ok(b.clone());
@@ -795,9 +801,18 @@ pub(crate) async fn get(spec: &LaunchSpec) -> Result<Arc<Browser>, String> {
         RUNNING.store(false, Ordering::SeqCst);
         if let Some(old) = old {
             old.close().await;
+            replaces = true;
         }
     }
-    let b = start(spec).await?;
+    let b = match start(spec).await {
+        // On a busy computer something of the old one may still hold the profile for a moment.
+        Err(e) if replaces => {
+            tracing::info!("the browser did not start right after the last one closed, trying once more: {e}");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            start(spec).await?
+        }
+        r => r?,
+    };
     *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&b);
     *slot = Some(b.clone());
     RUNNING.store(true, Ordering::SeqCst);
@@ -847,8 +862,8 @@ async fn start(spec: &LaunchSpec) -> Result<Arc<Browser>, String> {
     let exe = spec.exe.clone();
     let profile = spec.profile.clone();
     let log = spec.log.clone();
-    let (headless, offline) = (spec.headless, spec.offline);
-    let launched = tokio::task::spawn_blocking(move || launch::launch(&exe, &profile, headless, offline, &log, Arc::new(move |e| on_event(&h, e))))
+    let (headless, offline, insecure) = (spec.headless, spec.offline, spec.insecure);
+    let launched = tokio::task::spawn_blocking(move || launch::launch(&exe, &profile, headless, offline, insecure, &log, Arc::new(move |e| on_event(&h, e))))
         .await
         .map_err(|e| format!("Error: could not start the browser: {e}"))??;
     let _ = hub.conn.set(Arc::downgrade(&launched.conn));
@@ -891,6 +906,7 @@ async fn start(spec: &LaunchSpec) -> Result<Arc<Browser>, String> {
         process: Mutex::new(launched.process),
         user_agent: s(&version, "userAgent"),
         headless: spec.headless,
+        insecure: spec.insecure,
         exe: spec.exe.clone(),
         profile: spec.profile.clone(),
         generation: GENERATION.fetch_add(1, Ordering::SeqCst) + 1,

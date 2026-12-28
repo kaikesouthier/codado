@@ -284,7 +284,7 @@ export function mockConfig(models: ModelInfo[]): ConfigView {
     search: { mode: 'all', order: ['serper', 'deepseek', 'brave', 'tavily', 'exa', 'searxng'], disabled: ['duckduckgo'], max_results: 8, cache_minutes: 15, searxng_url: '' },
     git: { trusted_dirs: [] },
     desktop: { enabled: false, deny_apps: [], allow_apps: [], signal: 'turn', whole_screen: true },
-    browser: { enabled: false, headless: false, path: '', idle_minutes: 10, solver: '', daily_cap_usd: 1 },
+    browser: { enabled: false, headless: false, path: '', idle_minutes: 10, solver: '', daily_cap_usd: 1, insecure: false },
     lsp: { enabled: true, trusted_dirs: [], warnings: false, wait_ms: 2500, idle_minutes: 10, max_servers: 4, servers: {} },
     revision: 1,
   };

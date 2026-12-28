@@ -2064,7 +2064,7 @@ function checkDesktopPatch(patch: unknown): void {
 function checkBrowserPatch(patch: unknown): void {
   if (patch == null) return;
   for (const [f, v] of Object.entries(patch as Record<string, unknown>)) {
-    if (!['enabled', 'headless', 'idle_minutes', 'solver', 'daily_cap_usd'].includes(f)) throw new ProtocolError({ code: 'forbidden_field', message: `browser.${f} cannot be changed from a client` });
+    if (!['enabled', 'headless', 'idle_minutes', 'solver', 'daily_cap_usd', 'insecure'].includes(f)) throw new ProtocolError({ code: 'forbidden_field', message: `browser.${f} cannot be changed from a client` });
     if (v === null) continue;
     if (f === 'idle_minutes' && !(Number.isInteger(v) && (v as number) >= 1 && (v as number) <= 1440)) throw new ProtocolError({ code: 'invalid', message: 'browser.idle_minutes is 1 to 1440' });
     if (f === 'solver' && !['', '2captcha', 'capmonster'].includes(v as string)) throw new ProtocolError({ code: 'invalid', message: 'browser.solver is "", "2captcha" or "capmonster"' });
@@ -2106,7 +2106,7 @@ const DEFAULT_CONFIG_FIELDS = {
   ui: { collapse_reasoning: true, fps: 60, mouse: true, inline_images: true, theme: 'dark', font_size: 14, notifications: true },
   search: { mode: 'all', order: ['serper', 'deepseek', 'brave', 'tavily', 'exa', 'searxng'], disabled: ['duckduckgo'], max_results: 8, cache_minutes: 15, searxng_url: '' },
   desktop: { enabled: false, deny_apps: [], allow_apps: [], signal: 'turn', whole_screen: true },
-  browser: { enabled: false, headless: false, path: '', idle_minutes: 10, solver: '', daily_cap_usd: 1 },
+  browser: { enabled: false, headless: false, path: '', idle_minutes: 10, solver: '', daily_cap_usd: 1, insecure: false },
   safety: { download_run: 'ask', install: 'ask', new_dependency: 'note', persistence: 'ask', weakening: 'ask', credentials: 'ask', hidden: 'ask', auto_waits: false, tighten_after_untrusted: true, allow: [] },
 };
 

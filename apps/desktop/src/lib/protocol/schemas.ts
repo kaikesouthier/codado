@@ -322,6 +322,7 @@ export const BrowserConfigSchema: z.ZodType<T.BrowserConfig> = z.object({
   idle_minutes: z.number().default(10),
   solver: str(),
   daily_cap_usd: z.number().default(1),
+  insecure: bool(false),
 });
 export const safetyCategory = z.enum(['download_run', 'install', 'new_dependency', 'persistence', 'weakening', 'credentials', 'hidden', 'codado']);
 const safetyAction = (d: T.SafetyAction) => z.enum(['off', 'note', 'ask', 'refuse']).default(d).catch(d);

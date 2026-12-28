@@ -426,7 +426,9 @@ not planned (the protocol is the same; only finding the browser differs).
   `captcha/` (`detect.rs`, `inject.rs`, `solver.rs` with one `createTask` client for the services,
   `prices.rs`), plus a fake browser for the unit tests; `devtools.rs` (console, network,
   `evaluate`, viewport).
-- `crates/codado-core/src/config.rs`: `[browser]` (`enabled`, `headless`, `path`, `idle_minutes`)
+- `crates/codado-core/src/config.rs`: `[browser]` (`enabled`, `headless`, `path`, `idle_minutes`,
+  `insecure`: bad certificates, plain `http` and `http` parts of `https` pages open without the
+  browser's warning; off by default, set by the user only, never by the model)
   and `[captcha]` (`service`, `paid_solving`, `daily_cap_usd`); the protocol for the captcha key
   (`set_captcha_key`, `test_captcha_service`, like `set_search_key`).
 - `crates/codado-daemon`: `permissions.rs` (site grants, allow-once solves, read-only refusal, the

@@ -433,11 +433,14 @@ pub struct BrowserConfig {
     pub solver: String,
     /// Paid solves stop for the day once this much (USD) was spent.
     pub daily_cap_usd: f64,
+    /// Open sites whose connection is not secure as if it were: a certificate that is self-signed,
+    /// expired or for another name, plain `http`, and `http` parts of an `https` page.
+    pub insecure: bool,
 }
 
 impl Default for BrowserConfig {
     fn default() -> Self {
-        Self { enabled: false, headless: false, path: String::new(), idle_minutes: 10, solver: String::new(), daily_cap_usd: 1.0 }
+        Self { enabled: false, headless: false, path: String::new(), idle_minutes: 10, solver: String::new(), daily_cap_usd: 1.0, insecure: false }
     }
 }
 

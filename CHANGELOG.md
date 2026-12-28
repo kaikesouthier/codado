@@ -15,12 +15,17 @@ and versions follow [Semantic Versioning](https://semver.org/) (see [docs/VERSIO
   off, set `memory_guard = false` under `[limits]` in config.toml.
 - **The window keeps a log of its crashes and freezes**, with how much memory was left: `logs/window.log` in
   the app's folder. It has no chats and no keys in it.
+- **The browser can open insecure sites.** Settings › Browser › Allow insecure sites opens plain http sites and
+  sites with a self-signed or expired certificate, such as your own server or panel. It is off by default, and
+  codado now says when a site was refused for this and where to allow it.
 
 ### Fixed
 
 - **"has not been read in this session" no longer blocks good edits.** codado forgot which files a chat had
   read each time it restarted or updated, and did not count a file the model had seen through a command. It
   now remembers across restarts, and an edit whose text matches the file exactly once just goes through.
+- **Changing a browser setting on a slow computer no longer fails the next browser call** with "started and
+  closed at once". codado now waits until the old browser has really ended.
 
 ### Security
 

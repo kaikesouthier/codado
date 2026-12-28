@@ -600,6 +600,8 @@ export interface BrowserConfig {
   solver: string;
   /** Paid solves stop for the day once this much (USD) was spent (0 to 100). */
   daily_cap_usd: number;
+  /** Open sites with a bad certificate or plain http without the browser's warning. */
+  insecure: boolean;
 }
 
 /** The kinds of hazardous action the safety limits know (`codado_core::safety::SafetyCategory`). */
@@ -774,7 +776,7 @@ export interface CheckpointsConfig {
  * `ui.*`, `default_model`, `default_effort`, `permission_mode`, `resume_on_start`,
  * `providers.<id>.{model_filter, curate_models, discover_models}`, `search.*`,
  * `desktop.{enabled, signal, whole_screen, allow_apps, deny_apps}` (app names, never paths),
- * `browser.{enabled, headless, idle_minutes, solver, daily_cap_usd}` (never `browser.path`),
+ * `browser.{enabled, headless, idle_minutes, solver, daily_cap_usd, insecure}` (never `browser.path`),
  * `safety.*` (an exception list replaces the whole list), `lsp.{enabled, warnings, trusted_dirs}`.
  */
 export interface ConfigPatch {
@@ -787,7 +789,7 @@ export interface ConfigPatch {
   providers?: Record<string, { model_filter?: string[] | null; curate_models?: boolean | null; discover_models?: boolean | null }>;
   search?: { [K in keyof SearchConfig]?: SearchConfig[K] | null };
   desktop?: { enabled?: boolean | null; signal?: DesktopSignal | null; whole_screen?: boolean | null; allow_apps?: string[] | null; deny_apps?: string[] | null };
-  browser?: { enabled?: boolean | null; headless?: boolean | null; idle_minutes?: number | null; solver?: CaptchaSolver | null; daily_cap_usd?: number | null };
+  browser?: { enabled?: boolean | null; headless?: boolean | null; idle_minutes?: number | null; solver?: CaptchaSolver | null; daily_cap_usd?: number | null; insecure?: boolean | null };
   safety?: { [K in keyof SafetyConfig]?: SafetyConfig[K] | null };
   lsp?: { enabled?: boolean | null; warnings?: boolean | null; trusted_dirs?: string[] | null };
 }

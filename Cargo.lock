@@ -686,6 +686,7 @@ dependencies = [
  "similar 3.2.0",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "tracing",
  "url",

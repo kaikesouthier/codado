@@ -170,6 +170,13 @@ function ToolSettingsCard({ status, onStatus }: { status: BrowserStatusResult; o
         <Switch label="Show the window" checked={!(config?.browser?.headless ?? false)} disabled={!canWrite} onChange={(v) => void saveSetting('the window setting', () => updateConfig({ browser: { headless: !v } }))} />
       </SetRow>
       <SetRow
+        row="browser-insecure"
+        label="Allow insecure sites"
+        help="Opens plain http sites, and sites with a self-signed or expired certificate (a server or panel of your own), without the browser's warning. This counts for every site: while it is on, a faked site looks real, so turn it off when you are done. Applies when the browser next starts."
+      >
+        <Switch label="Allow insecure sites" checked={config?.browser?.insecure ?? false} disabled={!canWrite} onChange={(v) => void saveSetting('the insecure sites setting', () => updateConfig({ browser: { insecure: v } }))} />
+      </SetRow>
+      <SetRow
         row="browser-program"
         label="Which browser"
         help={

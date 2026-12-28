@@ -373,7 +373,7 @@ fn check_browser_patch(value: &Value) -> HubResult<()> {
             continue;
         }
         let ok = match field.as_str() {
-            "enabled" | "headless" => v.is_boolean(),
+            "enabled" | "headless" | "insecure" => v.is_boolean(),
             "idle_minutes" => v.as_u64().is_some_and(|m| (1..=1440).contains(&m)),
             "solver" => matches!(v.as_str(), Some("" | "2captcha" | "capmonster")),
             "daily_cap_usd" => v.as_f64().is_some_and(|c| (0.0..=100.0).contains(&c)),
@@ -2530,6 +2530,8 @@ mod tests {
         assert!(check_patch(&json!({"browser": {"enabled": true, "headless": false, "idle_minutes": 1440, "solver": "", "daily_cap_usd": 0}}), &none).is_ok());
         assert!(check_patch(&json!({"browser": {"solver": "capmonster", "daily_cap_usd": 0.5}}), &none).is_ok());
         assert!(check_patch(&json!({"browser": {"enabled": null, "solver": null}}), &none).is_ok());
+        assert!(check_patch(&json!({"browser": {"insecure": true}}), &none).is_ok());
+        assert!(matches!(check_patch(&json!({"browser": {"insecure": "yes"}}), &none), Err(HubError::Invalid(_))));
         assert!(matches!(check_patch(&json!({"browser": {"path": "/usr/bin/x"}}), &none), Err(HubError::ForbiddenField(_))));
         assert!(matches!(check_patch(&json!({"browser": {"path": null}}), &none), Err(HubError::ForbiddenField(_))));
         assert!(matches!(check_patch(&json!({"browser": {"idle_minutes": 1441}}), &none), Err(HubError::Invalid(_))));

@@ -502,6 +502,7 @@ impl Tool for BrowserTool {
             name: found.name.clone(),
             profile: data_dir.join("browser").join("profile"),
             headless: config.headless,
+            insecure: config.insecure,
             log: data_dir.join("browser").join("browser.log"),
             downloads: data_dir.join("browser").join("downloading"),
             idle: Duration::from_secs(u64::from(config.idle_minutes.clamp(1, 1440)) * 60),

@@ -1003,8 +1003,11 @@ async fn navigate(page: &mut Page<'_>, url: &str, env: &Env) -> Result<String, S
     };
     if let Some(err) = r.get("errorText").and_then(Value::as_str).filter(|e| !e.is_empty()) {
         page.state_mut(|p| p.loading = false);
+        let blocked = take_main_blocked(page);
+        if blocked.is_none() && let Some(why) = insecure_refusal(checked.as_str(), err, page.b.insecure) {
+            return Err(why);
+        }
         if err.contains("BLOCKED_BY_CLIENT") {
-            let blocked = take_main_blocked(page);
             let why = blocked.as_ref().map_or_else(|| "Error: blocked".to_owned(), |b| b.why.clone());
             let to = blocked.map(|b| short(&page.tab.secrets.redact(&mask_url(&b.url)), 100)).unwrap_or_default();
             return Err(format!("{why} (it redirected to {to})"));
@@ -1031,6 +1034,23 @@ async fn navigate(page: &mut Page<'_>, url: &str, env: &Env) -> Result<String, S
         text.push_str(&format!(" at {}", short(&page.tab.secrets.redact(&mask_url(&now)), 120)));
     }
     Ok(text)
+}
+
+/// Why the browser itself refused a site whose connection is not secure, and what the user can do.
+fn insecure_refusal(url: &str, err: &str, allowed: bool) -> Option<String> {
+    let what = if err.contains("ERR_CERT_") || err.contains("ERR_SSL_") {
+        "the site's security certificate is not valid"
+    } else if err.contains("BLOCKED_BY_CLIENT") && url.starts_with("http://") {
+        "the browser does not open plain http sites by itself"
+    } else {
+        return None;
+    };
+    let next = if allowed || err.contains("ERR_SSL_") {
+        ""
+    } else {
+        " Only the user can allow this: Settings › Browser › Allow insecure sites. Tell them, and why the site needs it."
+    };
+    Some(format!("Error: could not open {}: {what} ({err}).{next}", short(url, 120)))
 }
 
 /// The refused document that was the page's own, if any (the frames' are reported after the

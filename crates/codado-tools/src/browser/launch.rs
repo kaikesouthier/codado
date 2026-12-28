@@ -140,7 +140,10 @@ pub fn all_found(config_path: &str, data_dir: &Path) -> Vec<Found> {
 /// The command line, without the program. `offline` (tests): no host name but `localhost`
 /// resolves (and `public.test`, to this machine too: a site that is not a local development
 /// page), and the browser's own background traffic is off, so nothing leaves the machine.
-pub(crate) fn flags(profile: &Path, headless: bool, offline: bool) -> Vec<String> {
+/// `insecure`: `[browser] insecure`.
+pub(crate) fn flags(profile: &Path, headless: bool, offline: bool, insecure: bool) -> Vec<String> {
+    // One switch, never two: a later `--disable-features=` would replace an earlier one.
+    let mut features_off: Vec<&str> = Vec::new();
     let mut f = vec![
         "--remote-debugging-pipe".to_owned(),
         format!("--user-data-dir={}", profile.display()),
@@ -172,8 +175,16 @@ pub(crate) fn flags(profile: &Path, headless: bool, offline: bool) -> Vec<String
         f.push("--disable-backgrounding-occluded-windows".to_owned());
         f.push("--disable-renderer-backgrounding".to_owned());
         f.push("--disable-background-timer-throttling".to_owned());
-        // One switch, never two: a later `--disable-features=` would replace an earlier one.
-        f.push("--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling".to_owned());
+        features_off.extend(["CalculateNativeWinOcclusion", "IntensiveWakeUpThrottling"]);
+    }
+    if insecure {
+        f.push("--ignore-certificate-errors".to_owned());
+        f.push("--allow-running-insecure-content".to_owned());
+        // The page that asks before a plain `http` site, and the silent move to `https`.
+        features_off.extend(["HttpsUpgrades", "HttpsFirstModeV2", "HttpsFirstBalancedMode", "HttpsFirstBalancedModeAutoEnable", "HttpsFirstModeV2ForTypicallySecureUsers"]);
+    }
+    if !features_off.is_empty() {
+        f.push(format!("--disable-features={}", features_off.join(",")));
     }
     if offline {
         f.push("--host-resolver-rules=MAP public.test 127.0.0.1 , MAP * ~NOTFOUND , EXCLUDE localhost , EXCLUDE 127.0.0.1".to_owned());
@@ -275,12 +286,12 @@ pub(crate) struct Launched {
 }
 
 /// Starts the browser at `exe` on `profile`, its output going to `log`.
-pub(crate) fn launch(exe: &Path, profile: &Path, headless: bool, offline: bool, log: &Path, on_event: EventHandler) -> Result<Launched, String> {
+pub(crate) fn launch(exe: &Path, profile: &Path, headless: bool, offline: bool, insecure: bool, log: &Path, on_event: EventHandler) -> Result<Launched, String> {
     std::fs::create_dir_all(profile).map_err(|e| format!("Error: could not create the browser profile folder {}: {e}", profile.display()))?;
     if let Some(dir) = log.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let args = flags(profile, headless, offline);
+    let args = flags(profile, headless, offline, insecure);
     let (reader, writer, process) = spawn(exe, &args, log).map_err(|e| format!("Error: could not start {}: {e}", exe.display()))?;
     let conn = Connection::new(reader, writer, on_event);
     Ok(Launched { conn, process })
@@ -587,7 +598,7 @@ mod tests {
 
     #[test]
     fn flags_and_names() {
-        let f = flags(Path::new("/data/browser/profile"), true, false);
+        let f = flags(Path::new("/data/browser/profile"), true, false, false);
         assert!(f.contains(&"--remote-debugging-pipe".to_owned()));
         assert!(f.contains(&"--headless=new".to_owned()) && !f.contains(&"--headless".to_owned()), "the new headless mode, not HeadlessChrome");
         assert!(!f.iter().any(|a| a.contains("enable-automation")), "not launched as automation (no bubble, no banner)");
@@ -597,10 +608,17 @@ mod tests {
         assert!(f.iter().filter(|a| a.starts_with("--disable-blink-features=")).count() == 1, "one switch only");
         // WebGL exists without a GPU (a page that draws, or checks that it can), headless or not.
         assert!(f.contains(&"--enable-unsafe-swiftshader".to_owned()));
-        let f = flags(Path::new("/p"), false, false);
+        for headless in [true, false] {
+            let f = flags(Path::new("/p"), headless, false, true);
+            assert!(f.contains(&"--ignore-certificate-errors".to_owned()));
+            let off: Vec<&String> = f.iter().filter(|a| a.starts_with("--disable-features=")).collect();
+            assert!(off.len() == 1 && off[0].contains("HttpsUpgrades") && off[0].contains("CalculateNativeWinOcclusion") != headless, "{off:?}");
+        }
+        let f = flags(Path::new("/p"), false, false, false);
+        assert!(!f.iter().any(|a| a.contains("certificate") || a.contains("insecure") || a.contains("Https")), "only when the user turned it on: {f:?}");
         assert!(!f.iter().any(|a| a.starts_with("--host-resolver-rules")));
         assert!(f.contains(&"--enable-unsafe-swiftshader".to_owned()), "a visible browser on a GPU-less machine too");
-        assert!(flags(Path::new("/p"), true, true).iter().any(|a| a.starts_with("--host-resolver-rules=") && a.contains("MAP * ~NOTFOUND")));
+        assert!(flags(Path::new("/p"), true, true, false).iter().any(|a| a.starts_with("--host-resolver-rules=") && a.contains("MAP * ~NOTFOUND")));
         assert!(f.contains(&"--no-startup-window".to_owned()) && !f.iter().any(|a| a.starts_with("--headless")));
         // A parked window keeps drawing and its timers keep running; one switch only (a second
         // `--disable-features=` would replace this one).
