@@ -52,6 +52,7 @@ fn stopped_note(mem: Memory, used: u64) -> String {
     format!("stopped by codado: the computer was almost out of memory ({} of RAM) and this command was using {}. {ADVICE}", size(mem.ram), size(used))
 }
 
+#[cfg(windows)]
 pub(crate) fn ceiling_note(peak: u64) -> String {
     format!("out of memory: this command reached {}, about all the computer has left for it. {ADVICE}", size(peak))
 }
