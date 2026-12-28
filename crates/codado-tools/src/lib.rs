@@ -26,6 +26,7 @@ mod grep;
 mod jobs;
 pub mod jobjournal;
 mod list;
+pub mod memguard;
 pub mod lsp;
 mod netguard;
 mod perm;

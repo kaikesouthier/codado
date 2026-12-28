@@ -795,6 +795,7 @@ impl Tool for ShellTool {
         let (shell_args, raw) = shell.args(&script.path);
         let env_set = child_env(ctx.session_id.as_str());
         let env_remove = crate::childenv::removals(&ctx.shell);
+        crate::memguard::set_enabled(ctx.limits.memory_guard);
         let running = match spawn(SpawnRequest {
             program: &shell.program,
             args: &shell_args,
@@ -884,6 +885,9 @@ async fn run_foreground(
                 Some(0) => {}
                 Some(code) => content.push_str(&format!("[exit code {code}]\n")),
                 None => content.push_str(&exit_signal_note(result.status)),
+            }
+            if let Some(why) = &result.over_memory {
+                content.push_str(&format!("[{why}]\n"));
             }
         }
     }

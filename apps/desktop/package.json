@@ -1,7 +1,7 @@
 {
   "name": "codado-desktop",
   "productName": "codado",
-  "version": "0.8.2",
+  "version": "0.8.3",
   "private": true,
   "description": "codado desktop: the primary client of the codado daemon (Electron + React)",
   "license": "MIT",
@@ -38,7 +38,7 @@
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "shiki": "4.5.0",
-    "ws": "8.22.0",
+    "ws": "8.23.4",
     "zod": "4.6.7",
     "zustand": "5.0.15"
   },

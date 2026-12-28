@@ -166,17 +166,12 @@ impl Tool for EditTool {
                     not_found_message(&path)
                 ));
             }
-            FileStatus::NotRead => {
-                let msg = ctx.files.check_writable(&path).err().unwrap_or_default();
-                return ToolOutput::error(msg);
-            }
             _ => {}
         }
-        let stale = status == FileStatus::Modified;
         let label = display_relative(&path, &ctx.cwd);
         let p = path.clone();
         let result =
-            tokio::task::spawn_blocking(move || edit_blocking(&p, &args, stale, &label)).await;
+            tokio::task::spawn_blocking(move || edit_blocking(&p, &args, status, &label)).await;
         let (change, message) = match result {
             Ok(Ok(r)) => r,
             Ok(Err(msg)) => return ToolOutput::error(msg),
@@ -196,7 +191,12 @@ fn parsed(input: &Value) -> Option<EditArgs> {
     parse_args::<EditArgs>("edit", input.clone(), &schema(), ALIASES).ok()
 }
 
-fn edit_blocking(path: &Path, args: &EditArgs, stale: bool, label: &str) -> Result<(FileChange, String), String> {
+/// A file that changed since it was read, or was never read with `read`, is edited only where
+/// `old_string` is its exact text and occurs once: then the model has seen what it replaces (in a
+/// command's output, a search, or before a restart), and nothing else is touched.
+fn edit_blocking(path: &Path, args: &EditArgs, status: FileStatus, label: &str) -> Result<(FileChange, String), String> {
+    let stale = status == FileStatus::Modified;
+    let unread = status == FileStatus::NotRead;
     let bytes = match std::fs::read(path) {
         Ok(b) => Some(b),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -250,8 +250,18 @@ fn edit_blocking(path: &Path, args: &EditArgs, stale: bool, label: &str) -> Resu
         let new = args.new_string.clone();
         (new.clone(), 1, Tier::Exact, 0, to_lf(&new).len(), vec![(0, 0)], new)
     } else {
+        let read_first = || {
+            format!(
+                "Error: {} has not been read in this session, and old_string does not match it exactly once. \
+                 Read it first (read tool), then retry the edit.",
+                path.display()
+            )
+        };
         let plan = plan_edit(text, &args.old_string, &args.new_string, args.replace_all)
-            .map_err(|e| e.message(path))?;
+            .map_err(|e| if unread { read_first() } else { e.message(path) })?;
+        if unread && (plan.tier > Tier::Exact || plan.count != 1) {
+            return Err(read_first());
+        }
         if stale && (plan.tier > Tier::Exact || plan.count != 1) {
             return Err(format!(
                 "Error: {} was modified on disk since you last read it, and old_string does not match its \

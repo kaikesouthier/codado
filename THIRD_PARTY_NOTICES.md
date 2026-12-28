@@ -550,7 +550,7 @@ Notes:
 | use-sidecar | 1.1.3 | MIT | https://github.com/theKashey/use-sidecar |
 | vfile | 6.0.3 | MIT | vfile/vfile |
 | vfile-message | 4.0.3 | MIT | vfile/vfile-message |
-| ws | 8.22.0 | MIT | https://github.com/websockets/ws |
+| ws | 8.23.4 | MIT | https://github.com/websockets/ws |
 | zod | 4.6.7 | MIT | https://github.com/colinhacks/zod |
 | zustand | 5.0.15 | MIT | https://github.com/pmndrs/zustand |
 | zwitch | 2.0.4 | MIT | wooorm/zwitch |

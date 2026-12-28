@@ -9,6 +9,7 @@ use crate::text::{CleanChunk, StreamCleaner};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
@@ -44,12 +45,17 @@ impl Drop for TempScript {
 }
 
 /// Whole-tree handle for a spawned child.
-pub struct ProcessTree {
+pub struct ProcessTree(Arc<TreeCore>);
+
+/// The tree itself, also known to the memory guard (`memguard`), which never keeps it alive.
+pub(crate) struct TreeCore {
     pid: u32,
     /// Set once the tree is known to be empty (avoids signalling a recycled process group).
     finished: AtomicBool,
     #[cfg(windows)]
     job: Option<win::JobHandle>,
+    /// Why memory ended it, for the model.
+    over_memory: OnceLock<String>,
 }
 
 impl ProcessTree {
@@ -59,20 +65,83 @@ impl ProcessTree {
         #[cfg(windows)]
         {
             let job = win::attach_and_resume(child)?;
-            Ok(Self { pid, finished: AtomicBool::new(false), job })
+            Ok(Self::watched(TreeCore { pid, finished: AtomicBool::new(false), job, over_memory: OnceLock::new() }))
         }
         #[cfg(not(windows))]
         {
-            Ok(Self { pid, finished: AtomicBool::new(false) })
+            Ok(Self::watched(TreeCore { pid, finished: AtomicBool::new(false), over_memory: OnceLock::new() }))
         }
     }
 
+    fn watched(core: TreeCore) -> Self {
+        let core = Arc::new(core);
+        crate::memguard::watch(&core);
+        Self(core)
+    }
+
     pub fn pid(&self) -> u32 {
-        self.pid
+        self.0.pid
     }
 
     /// Kills every process in the tree. Idempotent.
     pub fn kill(&self) {
+        self.0.kill();
+    }
+
+    pub(crate) fn has_live_processes(&self) -> bool {
+        self.0.has_live_processes()
+    }
+
+    pub(crate) fn mark_finished(&self) {
+        self.0.finished.store(true, Ordering::Release);
+    }
+
+    /// Why memory ended this command: the guard stopped it, or it `failed` at its ceiling.
+    pub(crate) fn over_memory(&self, failed: bool) -> Option<String> {
+        if let Some(why) = self.0.over_memory.get() {
+            return Some(why.clone());
+        }
+        #[cfg(windows)]
+        if failed && let Some(peak) = self.0.job.as_ref().and_then(|j| j.peak_at_ceiling()) {
+            return Some(crate::memguard::ceiling_note(peak));
+        }
+        let _ = failed;
+        None
+    }
+}
+
+impl TreeCore {
+    pub(crate) fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Memory of the whole tree in bytes; 0 when unknown.
+    pub(crate) fn memory_used(&self) -> u64 {
+        if self.finished.load(Ordering::Acquire) {
+            return 0;
+        }
+        #[cfg(windows)]
+        return self.job.as_ref().map_or(0, |j| j.memory_used());
+        #[cfg(target_os = "linux")]
+        return if self.pid > 0 { crate::memguard::group_memory(self.pid) } else { 0 };
+        #[cfg(not(any(windows, target_os = "linux")))]
+        0
+    }
+
+    pub(crate) fn set_ceiling(&self, bytes: Option<u64>) {
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.set_limits(bytes);
+        }
+        let _ = bytes;
+    }
+
+    pub(crate) fn stop_over_memory(&self, why: String) {
+        let _ = self.over_memory.set(why);
+        self.kill();
+    }
+
+    fn kill(&self) {
         if self.finished.load(Ordering::Acquire) {
             return;
         }
@@ -95,7 +164,7 @@ impl ProcessTree {
     }
 
     /// Whether any process of the tree is still alive (best effort; false when unknown).
-    pub(crate) fn has_live_processes(&self) -> bool {
+    fn has_live_processes(&self) -> bool {
         if self.finished.load(Ordering::Acquire) {
             return false;
         }
@@ -116,10 +185,6 @@ impl ProcessTree {
         {
             false
         }
-    }
-
-    pub(crate) fn mark_finished(&self) {
-        self.finished.store(true, Ordering::Release);
     }
 }
 
@@ -155,6 +220,8 @@ pub(crate) struct PumpResult {
     pub status: Option<ExitStatus>,
     /// Processes the command left running had to be killed when it finished.
     pub killed_leftovers: bool,
+    /// Memory ended it: why, for the model.
+    pub over_memory: Option<String>,
 }
 
 pub(crate) struct SpawnRequest<'a> {
@@ -397,7 +464,7 @@ impl Running {
             }
         };
         if ended == Ended::Detached {
-            return PumpResult { ended, status: None, killed_leftovers: false };
+            return PumpResult { ended, status: None, killed_leftovers: false, over_memory: None };
         }
         if ended == Ended::Exited && !killed_leftovers && self.tree.has_live_processes() {
             killed_leftovers = true;
@@ -414,7 +481,8 @@ impl Running {
         if !self.tree.has_live_processes() {
             self.tree.mark_finished();
         }
-        PumpResult { ended, status: self.status, killed_leftovers }
+        let over_memory = if ended == Ended::Exited { self.tree.over_memory(self.status.is_some_and(|s| !s.success())) } else { None };
+        PumpResult { ended, status: self.status, killed_leftovers, over_memory }
     }
 
     async fn drain(&mut self, on_chunk: &mut impl FnMut(CleanChunk)) {
@@ -431,10 +499,13 @@ impl Running {
 #[cfg(windows)]
 mod win {
     use std::ffi::c_void;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
         JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
         TerminateJobObject,
@@ -445,7 +516,14 @@ mod win {
         fn NtResumeProcess(process: HANDLE) -> i32;
     }
 
-    pub(super) struct JobHandle(HANDLE);
+    pub(super) struct JobHandle {
+        job: HANDLE,
+        /// The memory ceiling the job has, in bytes; 0 for none.
+        ceiling: AtomicU64,
+        /// When the job was last seen at a ceiling that then moved, and its peak: a page file that
+        /// grows right after a refused request raises the ceiling before the command has exited.
+        met: Mutex<Option<(Instant, u64)>>,
+    }
 
     // SAFETY: a job handle is a kernel object handle, usable from any thread.
     unsafe impl Send for JobHandle {}
@@ -455,24 +533,93 @@ mod win {
         pub(super) fn terminate(&self) {
             // SAFETY: valid handle owned by self.
             unsafe {
-                TerminateJobObject(self.0, 1);
+                TerminateJobObject(self.job, 1);
             }
         }
 
-        /// Image names (file name only, lower-case) of the processes currently in the job; empty
-        /// for a process that could not be opened (it usually just exited).
-        pub(super) fn process_names(&self) -> Vec<String> {
-            use windows_sys::Win32::System::JobObjects::JobObjectBasicProcessIdList;
-            use windows_sys::Win32::System::Threading::{
-                OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        /// What the job always has (killed when its handle closes, no error dialogs), and at most
+        /// `ceiling` bytes of memory. Says whether it was set.
+        pub(super) fn set_limits(&self, ceiling: Option<u64>) -> bool {
+            let bytes = ceiling.unwrap_or(0);
+            if let Some(peak) = self.at_ceiling() {
+                *self.met.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), peak));
+            }
+            // SAFETY: a zeroed POD in-parameter of the documented size; our own handle.
+            let set = unsafe {
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags =
+                    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+                if bytes > 0 {
+                    info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+                    info.JobMemoryLimit = usize::try_from(bytes).unwrap_or(usize::MAX);
+                }
+                SetInformationJobObject(
+                    self.job,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const c_void,
+                    std::mem::size_of_val(&info) as u32,
+                ) != 0
             };
+            if set {
+                self.ceiling.store(bytes, Ordering::Relaxed);
+            }
+            set
+        }
+
+        /// The most memory the job had at once, if that was (almost) its ceiling, now or just before.
+        pub(super) fn peak_at_ceiling(&self) -> Option<u64> {
+            let met = *self.met.lock().unwrap_or_else(|e| e.into_inner());
+            self.at_ceiling().or_else(|| met.filter(|(at, _)| at.elapsed() < Duration::from_secs(10)).map(|(_, peak)| peak))
+        }
+
+        fn at_ceiling(&self) -> Option<u64> {
+            let ceiling = self.ceiling.load(Ordering::Relaxed);
+            // SAFETY: a zeroed POD out-parameter of the documented size; our own handle.
+            let peak = unsafe {
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                let ok = QueryInformationJobObject(
+                    self.job,
+                    JobObjectExtendedLimitInformation,
+                    &mut info as *mut _ as *mut c_void,
+                    std::mem::size_of_val(&info) as u32,
+                    std::ptr::null_mut(),
+                );
+                if ok == 0 { 0 } else { info.PeakJobMemoryUsed as u64 }
+            };
+            (ceiling > 0 && peak >= ceiling - ceiling / 20).then_some(peak)
+        }
+
+        /// Memory the job's processes have committed.
+        pub(super) fn memory_used(&self) -> u64 {
+            use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+            use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+            self.process_ids()
+                .into_iter()
+                .map(|pid| {
+                    // SAFETY: the handle is checked and closed; a zeroed POD out-parameter with its size.
+                    unsafe {
+                        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                        if h.is_null() {
+                            return 0;
+                        }
+                        let mut m: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+                        let ok = K32GetProcessMemoryInfo(h, &mut m, std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32);
+                        CloseHandle(h);
+                        if ok == 0 { 0 } else { m.PagefileUsage as u64 }
+                    }
+                })
+                .sum()
+        }
+
+        fn process_ids(&self) -> Vec<u32> {
+            use windows_sys::Win32::System::JobObjects::JobObjectBasicProcessIdList;
             const MAX: usize = 1024;
             // u64 storage keeps the usize id array (at byte offset 8) aligned.
             let mut buf = vec![0u64; 1 + MAX];
             // SAFETY: the buffer is large enough for the header plus MAX ids, as declared.
             let ok = unsafe {
                 QueryInformationJobObject(
-                    self.0,
+                    self.job,
                     JobObjectBasicProcessIdList,
                     buf.as_mut_ptr() as *mut c_void,
                     (buf.len() * 8) as u32,
@@ -483,12 +630,21 @@ mod win {
                 return Vec::new();
             }
             let in_list = (buf[0] >> 32) as usize;
-            let ids: Vec<usize> = buf[1..=in_list.min(MAX)].iter().map(|&v| v as usize).collect();
-            ids.into_iter()
+            buf[1..=in_list.min(MAX)].iter().map(|&v| v as u32).collect()
+        }
+
+        /// Image names (file name only, lower-case) of the processes currently in the job; empty
+        /// for a process that could not be opened (it usually just exited).
+        pub(super) fn process_names(&self) -> Vec<String> {
+            use windows_sys::Win32::System::Threading::{
+                OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+            };
+            self.process_ids()
+                .into_iter()
                 .map(|pid| {
                     // SAFETY: handle is checked and closed; the name buffer size is passed in/out.
                     unsafe {
-                        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32);
+                        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
                         if h.is_null() {
                             return String::new();
                         }
@@ -511,7 +667,7 @@ mod win {
             unsafe {
                 let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = std::mem::zeroed();
                 let ok = QueryInformationJobObject(
-                    self.0,
+                    self.job,
                     JobObjectBasicAccountingInformation,
                     &mut info as *mut _ as *mut c_void,
                     std::mem::size_of_val(&info) as u32,
@@ -526,7 +682,7 @@ mod win {
         fn drop(&mut self) {
             // SAFETY: closing our own handle once; KILL_ON_JOB_CLOSE ends the tree.
             unsafe {
-                CloseHandle(self.0);
+                CloseHandle(self.job);
             }
         }
     }
@@ -543,17 +699,9 @@ mod win {
         unsafe {
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if !job.is_null() {
-                let handle = JobHandle(job);
-                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-                info.BasicLimitInformation.LimitFlags =
-                    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
-                let set = SetInformationJobObject(
-                    job,
-                    JobObjectExtendedLimitInformation,
-                    &info as *const _ as *const c_void,
-                    std::mem::size_of_val(&info) as u32,
-                );
-                if set != 0 && AssignProcessToJobObject(job, process) != 0 {
+                let handle = JobHandle { job, ceiling: AtomicU64::new(0), met: Mutex::new(None) };
+                let set = handle.set_limits(crate::memguard::first_ceiling()) || handle.set_limits(None);
+                if set && AssignProcessToJobObject(job, process) != 0 {
                     job_out = Some(handle);
                 } else {
                     tracing::warn!("could not assign shell to a job object; falling back to taskkill /T");

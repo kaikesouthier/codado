@@ -30,6 +30,9 @@ pub struct JobExit {
     /// Stopped by `job_kill`, session deletion or daemon shutdown.
     pub killed: bool,
     pub ended_at: i64,
+    /// The computer's memory ended it: why, for the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over_memory: Option<String>,
 }
 
 /// Snapshot of a background job, for UIs and the daemon.
@@ -293,11 +296,15 @@ impl JobRegistry {
                 code: if result.ended == Ended::Exited { result.status.and_then(|s| s.code()) } else { None },
                 killed: result.ended != Ended::Exited,
                 ended_at: now_ms(),
+                over_memory: result.over_memory,
             };
             {
                 let mut st = job.lock();
                 if result.killed_leftovers && result.ended == Ended::Exited {
                     st.ring.push("\n[background processes left running by the command were stopped]\n");
+                }
+                if let Some(why) = &exit.over_memory {
+                    st.ring.push(&format!("\n[{why}]\n"));
                 }
                 st.exit = Some(exit.clone());
             }

@@ -422,7 +422,7 @@ impl HubInner {
     }
 
     pub fn file_times(&self, id: &SessionId) -> Arc<FileTimes> {
-        lock(&self.file_times).entry(id.clone()).or_insert_with(|| Arc::new(FileTimes::new())).clone()
+        lock(&self.file_times).entry(id.clone()).or_insert_with(|| Arc::new(FileTimes::saved_in(&self.data_dir.join(OUTPUTS_DIR), id.as_str()))).clone()
     }
 
     /// The files session `id`'s shell commands downloaded (safety limits: running one later is a
@@ -795,6 +795,10 @@ impl HubInner {
                     let how = match exit.code {
                         Some(code) => format!("exited with code {code}"),
                         None => "ended".to_owned(),
+                    };
+                    let how = match &exit.over_memory {
+                        Some(why) => format!("{how} ({why})"),
+                        None => how,
                     };
                     let text = if command.is_empty() {
                         format!("Background job {job_id} {how}. Use job_output to read its final output.")

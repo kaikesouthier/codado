@@ -829,7 +829,8 @@ pub(crate) async fn apply(
     }
     if !changed.is_empty() {
         result.rewind_id = Some(rewind_id.to_owned());
-        // The model must read a rewound file again before it edits it, in every session of the tree.
+        // What the model knows of a rewound file is out of date, in every session of the tree: it
+        // reads it again, unless its edit names the exact text that is there.
         for (id, _) in hub.agents.tree(&anchor.lead) {
             let times = hub.file_times(&id);
             for p in &changed {

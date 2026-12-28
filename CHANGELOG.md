@@ -5,6 +5,28 @@ and versions follow [Semantic Versioning](https://semver.org/) (see [docs/VERSIO
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-27
+
+### Added
+
+- **A runaway command no longer takes the computer down.** If a command codado started uses at least half
+  the RAM and almost nothing is left, codado stops that command and tells the agent why. Before, the
+  computer ran out of memory and codado crashed with it. Heavy builds that fit run as before. To turn it
+  off, set `memory_guard = false` under `[limits]` in config.toml.
+- **The window keeps a log of its crashes and freezes**, with how much memory was left: `logs/window.log` in
+  the app's folder. It has no chats and no keys in it.
+
+### Fixed
+
+- **"has not been read in this session" no longer blocks good edits.** codado forgot which files a chat had
+  read each time it restarted or updated, and did not count a file the model had seen through a command. It
+  now remembers across restarts, and an edit whose text matches the file exactly once just goes through.
+
+### Security
+
+- **The library the app talks to codado's service with (ws) is updated**, for several ways a harmful server
+  could make it run out of memory or crash (GHSA-37g9-w4hg-h9qr and others).
+
 ## [0.8.2] - 2026-12-27
 
 There is no 0.8.1: a security fix came in before it was released.

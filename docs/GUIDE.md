@@ -173,7 +173,7 @@ url = "https://mcp.linear.app/mcp"   # signs in with OAuth from Settings › MCP
 | `config.toml` (providers, default model, permissions, limits) | `%APPDATA%\codado\` | `~/.config/codado/` |
 | Provider and search keys (`.env`, written by Settings or by hand) | `%APPDATA%\codado\.env` | `~/.config/codado/.env` |
 | Sessions database, attachments, saved output, logs | `%LOCALAPPDATA%\codado\` | `~/.local/share/codado/` |
-| Desktop app window state and settings | `%APPDATA%\codado-desktop\` | `~/.config/codado-desktop/` |
+| Desktop app window state and settings, and its log of window crashes and freezes (`logs/window.log`) | `%APPDATA%\codado-desktop\` | `~/.config/codado-desktop/` |
 
 `CODADO_HOME=<dir>` moves everything under one folder. Without a `config.toml` the defaults apply:
 providers `deepseek`, `glm` and `openrouter`, model `deepseek/deepseek-flash`, permission mode

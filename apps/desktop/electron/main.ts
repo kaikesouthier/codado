@@ -52,6 +52,7 @@ import { IPC, INITIAL_CONNECTION_INFO, type AppCommand, type AppSettings, type D
 import { browserClientClaim, displayWatcher } from './browser-client';
 import { SHELL_IPC } from './channels';
 import { createCrashBudget } from './crash-budget';
+import { openWindowLog, type WindowLog } from './window-log';
 import type { DaemonPublicInfo } from '../src/lib/protocol/types';
 import { parseCliBuildInfo, planDaemonRestart as planRestart, shouldUpgradeDaemon } from './build-info';
 import { dataDir, discover, ensureDaemon, inspectInstalledCli, resolveCodadoBinary, restartWithHandoff, runCodado, stopDaemonNow } from './daemon';
@@ -99,7 +100,23 @@ const CSP = [
   "form-action 'none'",
 ].join('; ');
 
-const log = (msg: string) => console.log(`[codado] ${msg}`);
+/** Set by the instance that owns the profile (`start`); a second one that only hands over logs nothing. */
+let windowLog: WindowLog | null = null;
+const log = (msg: string) => {
+  console.log(`[codado] ${msg}`);
+  windowLog?.write(msg);
+};
+/** What the computer and this app have in memory: most sudden deaths of a window are a lack of it. */
+const memoryNow = () => {
+  const mb = (n: number) => Math.round(n / 1_048_576);
+  let own = 0;
+  try {
+    own = app.getAppMetrics().reduce((n, m) => n + m.memory.workingSetSize, 0) / 1_024;
+  } catch {
+    // Not before the app is ready.
+  }
+  return `memory free ${mb(os.freemem())} of ${mb(os.totalmem())} MB, this app ${Math.round(own)} MB`;
+};
 for (const line of DEV.ignored) log(line);
 
 // ---------------------------------------------------------------------------------------------
@@ -115,6 +132,7 @@ let fatalShown = false;
 function onProcessError(kind: string, err: unknown): void {
   const text = err instanceof Error ? (err.stack ?? err.message) : String(err);
   console.error(`[codado] ${kind}: ${text}`);
+  windowLog?.write(`${kind}: ${text}`);
   if (!processErrors.record().exhausted || fatalShown) return;
   fatalShown = true;
   try {
@@ -154,6 +172,17 @@ if (!gotLock) {
 }
 
 function start(): void {
+  windowLog = openWindowLog(path.join(app.getPath('userData'), 'logs'), `codado ${app.getVersion()} starts on ${process.platform} ${os.release()}, ${memoryNow()}`);
+  // The graphics and helper processes; the page's own end is told by its window.
+  app.on('child-process-gone', (_e, d) => {
+    if (d.reason !== 'clean-exit') log(`${d.name || d.type} process gone (${d.reason}, exit code ${d.exitCode}); ${memoryNow()}`);
+  });
+  let low = false;
+  setInterval(() => {
+    const scarce = os.freemem() < os.totalmem() * 0.06;
+    if (scarce && !low) log(`the computer is short of memory: ${memoryNow()}`);
+    low = scarce;
+  }, 15_000).unref();
   if (process.platform === 'win32') app.setAppUserModelId(app.isPackaged ? 'dev.codado.desktop' : process.execPath);
   Menu.setApplicationMenu(null);
 
@@ -385,6 +414,8 @@ function start(): void {
    * window. One dialog at a time; if the window is gone by the time the user answers, nothing is
    * reloaded (Quit still quits).
    */
+  const logHint = () => (windowLog ? `\n\nWhat happened is in ${windowLog.file}` : '');
+
   async function offerRecovery(win: BrowserWindow, kind: 'crash' | 'hang', reason: string, resetBudget: () => void): Promise<void> {
     if (recoveryOpen || quitting || win.isDestroyed()) return;
     recoveryOpen = true;
@@ -400,8 +431,8 @@ function start(): void {
           title: 'codado',
           message: crash ? 'codado keeps crashing' : 'codado is not responding',
           detail: crash
-            ? `The window stopped working several times within a minute (${reason}). Your sessions keep running in the daemon.`
-            : 'The window has not answered for a while. Your sessions keep running in the daemon.',
+            ? `The window stopped working several times within a minute (${reason}). Your sessions keep running in the daemon.${logHint()}`
+            : `The window has not answered for a while. Your sessions keep running in the daemon.${logHint()}`,
           buttons,
           defaultId: 0,
           cancelId: quitIndex,
@@ -601,18 +632,18 @@ function start(): void {
       if (details.reason === 'clean-exit' || quitting) return;
       cancelHang();
       if (crashBudget.record().exhausted) {
-        log(`renderer gone (${details.reason}); crash budget spent`);
+        log(`renderer gone (${details.reason}, exit code ${details.exitCode}); crash budget spent; ${memoryNow()}`);
         void offerRecovery(win, 'crash', details.reason, crashBudget.reset);
         return;
       }
-      log(`renderer gone (${details.reason}); reloading`);
+      log(`renderer gone (${details.reason}, exit code ${details.exitCode}); reloading; ${memoryNow()}`);
       setTimeout(() => !win.isDestroyed() && win.reload(), 500);
     });
     wc.on('unresponsive', () => {
       cancelHang();
       hangTimer = setTimeout(() => {
         hangTimer = undefined;
-        log(`renderer unresponsive for ${HANG_DIALOG_MS} ms`);
+        log(`renderer unresponsive for ${HANG_DIALOG_MS} ms; ${memoryNow()}`);
         void offerRecovery(win, 'hang', 'unresponsive', crashBudget.reset);
       }, HANG_DIALOG_MS);
     });
@@ -843,6 +874,7 @@ function start(): void {
     app.quit();
   });
   app.on('will-quit', () => {
+    windowLog?.closed();
     awake.stop();
     link.stop();
     tray.destroy();

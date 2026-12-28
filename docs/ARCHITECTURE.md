@@ -546,8 +546,9 @@ so no crate creates a private directory with a plain `create_dir_all`).
   and executed by the configured shell (`bash <file>` / `pwsh -NoProfile -File <file>`), so there is
   NO command-line quoting layer at all. Output (stdout+stderr merged, ANSI stripped) streams live; cap
   30 000 chars to the model (head + tail with a marker), full output kept as a blob. A command
-  without `timeout_ms` that takes 120 s goes on as a background job; with one (max 600 s) its whole
-  process tree is killed then (Windows Job Object). `background: true` returns a
+  still running after 120 s, or after its `timeout_ms`, goes on as a background job; it is never killed
+  for taking long. A command that takes at least half the RAM while the
+  computer is almost out of memory is stopped too (`memguard`, `limits.memory_guard`). `background: true` returns a
   `job_id`; `job_output { job_id }` and `job_kill { job_id }` manage it. The script lives in a
   private scratch directory (Unix: `$XDG_RUNTIME_DIR/codado`, else `<data_dir>/tmp`, mode 0700,
   refused unless owned by the current user; files are created exclusively with mode 0600 and

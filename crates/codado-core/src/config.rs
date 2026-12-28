@@ -544,6 +544,9 @@ pub struct Limits {
     /// errors, rate limits), asking again now and then, before it ends with the error; 0 ends it
     /// at once.
     pub outage_wait_secs: u64,
+    /// Stop a command that is using up the computer's memory (at least half the RAM, with almost
+    /// nothing left) before other programs, codado included, fail for it.
+    pub memory_guard: bool,
 }
 
 impl Default for Limits {
@@ -565,6 +568,7 @@ impl Default for Limits {
             max_agent_depth: 3,
             agent_wakes: 64,
             outage_wait_secs: 12 * 60 * 60,
+            memory_guard: true,
         }
     }
 }

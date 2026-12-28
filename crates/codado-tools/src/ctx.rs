@@ -397,7 +397,7 @@ pub(crate) const HASH_LIMIT: u64 = 8 * 1024 * 1024;
 
 /// What the session knows about one file: its metadata and, for small files, a hash of the exact
 /// bytes the model saw (read) or produced (write/edit).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Stamp {
     mtime: Option<SystemTime>,
     len: u64,
@@ -473,11 +473,80 @@ pub enum FileStatus {
 #[derive(Default)]
 pub struct FileTimes {
     stamps: Mutex<HashMap<PathBuf, Stamp>>,
+    /// Where they are kept across restarts of the daemon: the outputs root and the session.
+    saved: Option<(PathBuf, String)>,
 }
+
+/// One line of the saved file; the last one about a path counts. No stamp: forgotten.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedStamp {
+    path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stamp: Option<Stamp>,
+}
+
+/// In the session's saved-output directory, so it goes when the session does.
+const SAVED_STAMPS: &str = "read-files.jsonl";
 
 impl FileTimes {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The stamps of `session`, kept under `outputs_root` so that a restart of the daemon does not
+    /// make the model read every file again. Without a readable file it starts empty.
+    pub fn saved_in(outputs_root: &Path, session: &str) -> Self {
+        let mut stamps = HashMap::new();
+        let mut lines = 0;
+        let text = std::fs::read_to_string(outputs_root.join(session).join(SAVED_STAMPS)).unwrap_or_default();
+        // A line cut off by a crash is skipped.
+        for s in text.lines().filter_map(|l| serde_json::from_str::<SavedStamp>(l).ok()) {
+            lines += 1;
+            match s.stamp {
+                Some(stamp) => stamps.insert(s.path, stamp),
+                None => stamps.remove(&s.path),
+            };
+        }
+        let ft = Self { stamps: Mutex::new(stamps), saved: Some((outputs_root.to_path_buf(), session.to_owned())) };
+        let map = ft.lock();
+        if lines > 200 && lines > 2 * map.len() {
+            ft.save(map.iter().map(|(p, s)| (p.as_path(), Some(*s))), true);
+        }
+        drop(map);
+        ft
+    }
+
+    /// Best effort: without it the model reads the file once more after a restart.
+    fn save<'a>(&self, stamps: impl Iterator<Item = (&'a Path, Option<Stamp>)>, all: bool) {
+        use std::io::Write;
+        let Some((root, session)) = &self.saved else { return };
+        let mut text = String::new();
+        for (path, stamp) in stamps {
+            if let Ok(line) = serde_json::to_string(&SavedStamp { path: path.to_path_buf(), stamp }) {
+                text.push_str(&line);
+                text.push('\n');
+            }
+        }
+        let saved = crate::privdir::ensure_session_outputs_dir(root, session).and_then(|dir| {
+            let file = dir.join(SAVED_STAMPS);
+            if all {
+                let new = dir.join(format!("{SAVED_STAMPS}.new"));
+                std::fs::write(&new, &text)?;
+                return std::fs::rename(&new, &file);
+            }
+            std::fs::OpenOptions::new().create(true).append(true).open(file)?.write_all(text.as_bytes())
+        });
+        if let Err(e) = saved {
+            tracing::debug!("could not save which files were read: {e}");
+        }
+    }
+
+    fn insert(&self, key: PathBuf, stamp: Stamp) {
+        let mut map = self.lock();
+        if map.get(&key) != Some(&stamp) {
+            self.save(std::iter::once((key.as_path(), Some(stamp))), false);
+            map.insert(key, stamp);
+        }
     }
 
     /// Records the current on-disk stamp of `path`. The built-in tools record the stamp of the
@@ -493,14 +562,14 @@ impl FileTimes {
             len: meta.len(),
             hash: content_hash(path, &meta),
         };
-        self.lock().insert(path_key(path), stamp);
+        self.insert(path_key(path), stamp);
     }
 
     /// Records `stamp` for `path` (`None`: the file is gone, forget it).
     pub(crate) fn record_stamp(&self, path: &Path, stamp: Option<Stamp>) {
         match stamp {
             Some(s) => {
-                self.lock().insert(path_key(path), s);
+                self.insert(path_key(path), s);
             }
             None => self.forget(path),
         }
@@ -508,7 +577,11 @@ impl FileTimes {
 
     /// Drops what is known about `path` (e.g. after it was deleted).
     pub fn forget(&self, path: &Path) {
-        self.lock().remove(&path_key(path));
+        let key = path_key(path);
+        let mut map = self.lock();
+        if map.remove(&key).is_some() {
+            self.save(std::iter::once((key.as_path(), None)), false);
+        }
     }
 
     /// Ok if the file does not exist, or was read before and is unchanged since.
@@ -699,6 +772,36 @@ mod tests {
         std::fs::write(&p, "WRITTEN\n").unwrap();
         ft.record_stamp(&p, Stamp::for_written(&p, b"written\n"));
         assert_eq!(ft.status(&p), FileStatus::Modified);
+    }
+
+    #[test]
+    fn what_was_read_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("outputs");
+        let (a, b, c) = (dir.path().join("a.txt"), dir.path().join("b.txt"), dir.path().join("c.txt"));
+        for p in [&a, &b, &c] {
+            std::fs::write(p, "one").unwrap();
+        }
+        let ft = FileTimes::saved_in(&root, "ses_1");
+        for _ in 0..150 {
+            ft.forget(&a);
+            ft.record(&a);
+        }
+        ft.record(&b);
+        ft.record(&c);
+        ft.forget(&c);
+        drop(ft);
+        // A crash in the middle of a line.
+        let file = root.join("ses_1").join(SAVED_STAMPS);
+        let mut text = std::fs::read_to_string(&file).unwrap();
+        text.push_str("{\"path\":\"x");
+        std::fs::write(&file, text).unwrap();
+        std::fs::write(&b, "two").unwrap();
+
+        let ft = FileTimes::saved_in(&root, "ses_1");
+        assert_eq!((ft.status(&a), ft.status(&b), ft.status(&c)), (FileStatus::Unchanged, FileStatus::Modified, FileStatus::NotRead));
+        assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 2, "the long file was tidied");
+        assert_eq!(FileTimes::saved_in(&root, "ses_2").status(&a), FileStatus::NotRead);
     }
 
     #[test]
