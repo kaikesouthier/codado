@@ -208,6 +208,10 @@ impl Profiles {
         for name in AGENT_TOOL_NAMES {
             explore.remove(name);
         }
+        // The user's terminals belong to their own sessions.
+        explore.remove(codado_tools::terminal::NAME);
+        // Notes are for who decides and talks to the user.
+        explore.remove(codado_tools::memory::NAME);
         let mutating: Vec<String> = explore
             .names()
             .into_iter()
@@ -215,6 +219,9 @@ impl Profiles {
             .collect();
         for name in mutating {
             explore.remove(&name);
+        }
+        if explore.get(codado_tools::canvas::NAME).is_some() {
+            explore.register(Arc::new(codado_tools::canvas::ReadOnlyCanvas));
         }
         let mut explore_browser = explore.clone();
         explore_browser.register(Arc::new(codado_tools::BrowserTool::read_only()));
@@ -291,6 +298,9 @@ struct AgentsState {
     links: HashMap<SessionId, VecDeque<AgentLink>>,
     /// Per group root: one board post at a time, and the next post's number once known.
     boards: HashMap<SessionId, Arc<tokio::sync::Mutex<Option<u64>>>>,
+    /// Per group root: its agents that wait for a place among the running ones, first come first
+    /// served (see [`wait_for_place`]).
+    lines: HashMap<SessionId, VecDeque<SessionId>>,
 }
 
 /// Links kept per group for `get_agent_group`.
@@ -298,12 +308,18 @@ const LINKS_KEPT: usize = 200;
 /// Board posts `get_agent_group` returns, at most.
 const BOARD_IN_GROUP: usize = 100;
 
+/// The most agents of a group waiting for a place; a `task` call beyond it is refused, so a model
+/// that starts agents in a loop is told.
+const MOST_IN_LINE: usize = 100;
+
 type ContextSlot = Arc<tokio::sync::Mutex<Option<(crate::compact::AgentContextKey, String)>>>;
 
 /// Who is whose agent, and the `agent_wait`s running now (one per hub).
 #[derive(Default)]
 pub(crate) struct Agents {
     state: Mutex<AgentsState>,
+    /// A place may be free, or a line moved: the agents waiting for one look again.
+    places: tokio::sync::Notify,
 }
 
 impl Agents {
@@ -402,6 +418,10 @@ impl Agents {
             }
         }
         st.spawning.remove(id);
+        st.lines.retain(|root, line| {
+            line.retain(|a| a != id);
+            root != id && !line.is_empty()
+        });
         st.contexts.remove(id);
         st.links.remove(id);
         st.boards.remove(id);
@@ -451,6 +471,40 @@ impl Agents {
             i += 1;
         }
         out
+    }
+
+    /// Puts `agent` at the end of its group's line (it keeps its place when it is in it).
+    fn join_line(&self, root: &SessionId, agent: &SessionId) {
+        let mut st = self.lock();
+        let line = st.lines.entry(root.clone()).or_default();
+        if !line.contains(agent) {
+            line.push_back(agent.clone());
+        }
+        drop(st);
+        self.places.notify_waiters();
+    }
+
+    fn leave_line(&self, root: &SessionId, agent: &SessionId) {
+        let mut st = self.lock();
+        if let Some(line) = st.lines.get_mut(root) {
+            line.retain(|a| a != agent);
+            if line.is_empty() {
+                st.lines.remove(root);
+            }
+        }
+        drop(st);
+        self.places.notify_waiters();
+    }
+
+    /// The sessions above `agent`, its parent first.
+    pub fn above(&self, agent: &SessionId) -> Vec<SessionId> {
+        let st = self.lock();
+        std::iter::successors(st.parents.get(agent), |p| st.parents.get(*p)).take(64).cloned().collect()
+    }
+
+    /// Agents of `root`'s group that wait for a place.
+    fn line(&self, root: &SessionId) -> Vec<SessionId> {
+        self.lock().lines.get(root).map(|l| l.iter().cloned().collect()).unwrap_or_default()
     }
 
     fn register_waiter(&self, parent: &SessionId, agents: HashSet<SessionId>) -> (u64, mpsc::UnboundedReceiver<Ended>) {
@@ -749,6 +803,7 @@ pub(crate) type ActorTask = std::pin::Pin<Box<dyn std::future::Future<Output = (
 pub(crate) fn turn_ended(hub: Arc<HubInner>, shared: Arc<SessionShared>) -> ActorTask {
     Box::pin(async move {
         let Some(parent) = hub.agents.parent_of(&shared.id) else { return };
+        hub.agents.leave_line(&hub.agents.root_of(&shared.id), &shared.id);
         let mut report = claim(&mut shared.lock());
         if let Some(r) = report.as_mut() {
             finish_report(&hub, &parent, r).await;
@@ -758,6 +813,104 @@ pub(crate) fn turn_ended(hub: Arc<HubInner>, shared: Arc<SessionShared>) -> Acto
             deliver_note(&hub, &parent, report).await;
         }
     })
+}
+
+// ---- the line for a place ------------------------------------------------------------------
+
+/// An agent's place in its group's line, left when dropped (it starts, or its turn was stopped).
+struct InLine<'a> {
+    agents: &'a Agents,
+    root: SessionId,
+    agent: SessionId,
+}
+
+impl<'a> InLine<'a> {
+    fn join(agents: &'a Agents, root: SessionId, agent: SessionId) -> Self {
+        agents.join_line(&root, &agent);
+        Self { agents, root, agent }
+    }
+
+    /// Whether nobody who still wants to start came before.
+    fn is_first(&self, hub: &HubInner) -> bool {
+        let line = self.agents.line(&self.root);
+        line.iter().find(|a| *a == &self.agent || hub.live_shared(a).is_some_and(|s| !finished(&s.lock().session))) == Some(&self.agent)
+    }
+}
+
+impl Drop for InLine<'_> {
+    fn drop(&mut self) {
+        self.agents.leave_line(&self.root, &self.agent);
+    }
+}
+
+/// The order interrupted sessions go on in when the daemon starts: agents that had not begun come
+/// last, oldest first, and stand in the line already, so that those at work are counted before the
+/// first of them looks for a place.
+pub(crate) fn resume_order(hub: &HubInner, sessions: &[Session], ids: &mut [(SessionId, bool)]) {
+    let waits: HashMap<&SessionId, i64> = sessions
+        .iter()
+        .filter(|s| s.usage.output_tokens == 0 && AgentMeta::from_meta(&s.meta).is_some_and(|m| m.depth == 1))
+        .map(|s| (&s.id, s.created_at))
+        .collect();
+    ids.sort_by_key(|(id, _)| waits.get(id).map(|at| (*at, id.to_string())));
+    for (id, _) in ids.iter().filter(|(id, _)| waits.contains_key(id)) {
+        hub.agents.join_line(&hub.agents.root_of(id), id);
+    }
+}
+
+/// The agents of `root`'s group at work: a turn running or about to start, and not in the line.
+fn working(hub: &HubInner, root: &SessionId) -> usize {
+    let waiting = hub.agents.line(root);
+    hub.agents
+        .tree(root)
+        .into_iter()
+        .filter(|(m, depth)| *depth > 0 && !waiting.contains(m) && hub.live_shared(m).is_some_and(|sh| !finished(&sh.lock().session)))
+        .count()
+}
+
+/// Holds an agent's first turn until fewer than `limits.max_subagents` agents of its group are at
+/// work, in the order they came; returns at once for every other turn. `stopped` ends the wait
+/// (the caller sees why). Whether it waited.
+///
+/// Only agents the lead itself started wait here. An agent that starts agents keeps its own place
+/// meanwhile, so if its agents waited too, a full group could wait for itself for ever: those are
+/// refused instead ([`AgentRunner::spawn`]).
+pub(crate) async fn wait_for_place(hub: &HubInner, shared: &SessionShared, stopped: impl Future<Output = ()>) -> bool {
+    {
+        let g = shared.lock();
+        let first_level = AgentMeta::from_meta(&g.session.meta).is_some_and(|m| m.depth == 1);
+        if !first_level || g.messages.iter().any(|m| m.role == Role::Assistant) {
+            drop(g);
+            hub.agents.leave_line(&hub.agents.root_of(&shared.id), &shared.id);
+            return false;
+        }
+    }
+    let root = hub.agents.root_of(&shared.id);
+    let place = InLine::join(&hub.agents, root.clone(), shared.id.clone());
+    let mut waited = false;
+    tokio::pin!(stopped);
+    loop {
+        // Before looking, so that a place freed meanwhile is not missed.
+        let moved = hub.agents.places.notified();
+        tokio::pin!(moved);
+        moved.as_mut().enable();
+        // The first in line is the only one that may go, and it leaves the line (is counted)
+        // before the next one looks.
+        if place.is_first(hub) && working(hub, &root) < hub.config().limits.max_subagents.max(1) as usize {
+            return waited;
+        }
+        if !waited {
+            waited = true;
+            shared.lock().activity.waiting_for_place();
+        }
+        tokio::select! {
+            biased;
+            () = &mut stopped => return waited,
+            () = &mut moved => {}
+            // The limit may have been raised, or an agent ended without saying so.
+            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+    }
 }
 
 /// Queues `report` in the parent through its actor (which may wake it).
@@ -984,6 +1137,7 @@ fn activity(g: &Guard<'_>) -> Option<String> {
         ActivityKind::Waiting if g.session.status == SessionStatus::AwaitingPermission => {
             format!("waiting for the user to approve: {}", what(tool.as_deref()))
         }
+        ActivityKind::Waiting if title.as_deref() == Some(crate::activity::FOR_A_PLACE) => "waiting for a free place: it starts when another agent finishes".to_owned(),
         _ => "waiting for the model".to_owned(),
     })
 }
@@ -1332,18 +1486,6 @@ impl AgentRunner {
         }
     }
 
-    /// How many agents are running right now anywhere in this session's tree (the running budget is
-    /// shared across the whole tree, not counted per parent).
-    fn tree_running_count(&self) -> usize {
-        let root = self.root();
-        self.hub
-            .agents
-            .tree(&root)
-            .into_iter()
-            .filter(|(m, depth)| *depth > 0 && self.hub.live_shared(m).is_some_and(|sh| !finished(&sh.lock().session)))
-            .count()
-    }
-
     /// How a sideways message names its sender: this session's agent description, or the master
     /// session's title when the lead sends it.
     fn teammate_header(&self) -> String {
@@ -1389,14 +1531,24 @@ impl AgentRunner {
             g = lock.lock() => g,
         };
         let cap = limits.max_subagents.max(1);
-        let running = self.tree_running_count();
-        if running >= cap as usize {
+        let root = self.root();
+        let running = working(&self.hub, &root);
+        let waiting = self.hub.agents.line(&root).len();
+        let mut notes = Vec::new();
+        // One that was just started stands in the line until its turn begins: it has a place all the same.
+        if depth == 0 && running + waiting >= cap as usize {
+            if waiting < MOST_IN_LINE {
+                notes.push(format!("{cap} agents are running or about to, the most at once (limits.max_subagents = {cap}): it waits in line and starts by itself when one finishes."));
+            } else {
+                return Err(format!("Error: {running} agents are running and {waiting} more wait for a place already. Wait for some to finish (agent_wait), then start this one."));
+            }
+        }
+        if depth > 0 && running >= cap as usize {
             return Err(format!(
-                "Error: {running} agents are already running in your group, the most allowed at once (limits.max_subagents = {cap}). Wait for one to finish (agent_wait) or stop one (agent_stop), then start this one."
+                "Error: {running} agents are already running in your group, the most allowed at once (limits.max_subagents = {cap}). Do this part yourself, or wait for one of your own agents (agent_wait) and start this one then."
             ));
         }
         // A git worktree: asked for, or this session's default for its `general` agents.
-        let mut notes = Vec::new();
         let mut created: Option<crate::worktree::Created> = None;
         if req.kind == AgentKind::General && req.worktree.unwrap_or(options.worktrees) {
             let asked = req.worktree == Some(true);
@@ -1475,6 +1627,10 @@ impl AgentRunner {
         let waiter = wait.then(|| self.register(std::slice::from_ref(&session.id)));
         let brief = brief(req.kind, &title, &req.prompt, lead_context.as_deref(), created.as_ref().map(worktree_brief).as_deref());
         let origin = MessageOrigin::Session(self.parent_id().clone());
+        if depth == 0 {
+            // Here, not when its turn begins: agents started together begin in any order.
+            self.hub.agents.join_line(&root, &session.id);
+        }
         if let Err(e) = self.api().send_message(&session.id, brief, Vec::new(), Delivery::Queue, origin).await {
             let _ = self.api().delete_session(&session.id).await;
             return Err(format!("Error: cannot start the agent: {e}."));

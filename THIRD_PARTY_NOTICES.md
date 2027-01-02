@@ -14,7 +14,7 @@ Notes:
 - The desktop app is built on Electron (MIT), which bundles Chromium and Node.js; their notices ship
   with the app as `LICENSES.chromium.html` and `LICENSE` in the install folder.
 
-## Rust crates (397: 200 × MIT OR Apache-2.0, 98 × MIT, 15 × Unicode-3.0, 14 × Apache-2.0 OR MIT, 14 × MIT/Apache-2.0, 9 × Unlicense OR MIT, 7 × Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT, 6 × Zlib OR Apache-2.0 OR MIT, 3 × Apache-2.0, 3 × Apache-2.0 OR ISC OR MIT, 2 × BSL-1.0, 2 × MIT OR Zlib OR Apache-2.0, 2 × BSD-3-Clause OR Apache-2.0, 2 × MIT OR Apache-2.0 OR LGPL-2.1-or-later, 2 × ISC, 2 × Unlicense/MIT, 2 × MIT OR Apache-2.0 OR Zlib, 1 × 0BSD OR MIT OR Apache-2.0, 1 × ISC AND (Apache-2.0 OR ISC), 1 × ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0), 1 × (Apache-2.0 OR MIT) AND BSD-3-Clause, 1 × Apache-2.0 / MIT, 1 × Zlib, 1 × MIT AND BSD-3-Clause, 1 × Apache-2.0 OR BSL-1.0, 1 × Apache-2.0 OR GPL-2.0-only, 1 × Apache-2.0/MIT, 1 × BSD-3-Clause, 1 × (MIT OR Apache-2.0) AND Unicode-3.0, 1 × CDLA-Permissive-2.0, 1 × BSD-2-Clause OR Apache-2.0 OR MIT)
+## Rust crates (411: 203 × MIT OR Apache-2.0, 103 × MIT, 17 × MIT/Apache-2.0, 15 × Apache-2.0 OR MIT, 15 × Unicode-3.0, 9 × Unlicense OR MIT, 7 × Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT, 6 × Zlib OR Apache-2.0 OR MIT, 3 × Apache-2.0, 3 × Apache-2.0 OR ISC OR MIT, 2 × BSL-1.0, 2 × MIT OR Zlib OR Apache-2.0, 2 × BSD-3-Clause OR Apache-2.0, 2 × MIT OR Apache-2.0 OR LGPL-2.1-or-later, 2 × ISC, 2 × Unlicense/MIT, 2 × Apache-2.0/MIT, 2 × MIT OR Apache-2.0 OR Zlib, 1 × 0BSD OR MIT OR Apache-2.0, 1 × ISC AND (Apache-2.0 OR ISC), 1 × ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0), 1 × (Apache-2.0 OR MIT) AND BSD-3-Clause, 1 × Apache-2.0 / MIT, 1 × Zlib, 1 × MIT AND BSD-3-Clause, 1 × Apache-2.0 OR BSL-1.0, 1 × Apache-2.0 OR GPL-2.0-only, 1 × BSD-2-Clause OR Apache-2.0, 1 × BSD-3-Clause, 1 × (MIT OR Apache-2.0) AND Unicode-3.0, 1 × CDLA-Permissive-2.0, 1 × BSD-2-Clause OR Apache-2.0 OR MIT)
 
 | Component | Version | License | Source |
 |---|---|---|---|
@@ -28,6 +28,7 @@ Notes:
 | anstyle-wincon | 3.0.11 | MIT OR Apache-2.0 | https://github.com/rust-cli/anstyle.git |
 | anyhow | 1.0.104 | MIT OR Apache-2.0 | https://github.com/dtolnay/anyhow |
 | arboard | 3.7.0 | MIT OR Apache-2.0 | https://github.com/1Password/arboard |
+| arrayvec | 0.7.9 | MIT OR Apache-2.0 | https://github.com/bluss/arrayvec |
 | atomic-waker | 1.1.2 | Apache-2.0 OR MIT | https://github.com/smol-rs/atomic-waker |
 | aws-lc-rs | 1.18.2 | ISC AND (Apache-2.0 OR ISC) | https://github.com/aws/aws-lc-rs (*) |
 | aws-lc-sys | 0.46.0 | ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) | https://github.com/aws/aws-lc-rs |
@@ -39,6 +40,7 @@ Notes:
 | bincode | 1.3.3 | MIT | https://github.com/servo/bincode |
 | bit-set | 0.8.0 | Apache-2.0 OR MIT | https://github.com/contain-rs/bit-set |
 | bit-vec | 0.8.0 | Apache-2.0 OR MIT | https://github.com/contain-rs/bit-vec |
+| bitflags | 1.3.2 | MIT/Apache-2.0 | https://github.com/bitflags/bitflags |
 | bitflags | 2.13.2 | MIT OR Apache-2.0 | https://github.com/bitflags/bitflags |
 | bitvec | 1.1.1 | MIT | https://github.com/bitvecto-rs/bitvec |
 | block-buffer | 0.10.4 | MIT OR Apache-2.0 | https://github.com/RustCrypto/utils |
@@ -86,6 +88,7 @@ Notes:
 | derive_more | 2.1.1 | MIT | https://github.com/JelteF/derive_more |
 | digest | 0.10.7 | MIT OR Apache-2.0 | https://github.com/RustCrypto/traits (*) |
 | digest | 0.11.3 | MIT OR Apache-2.0 | https://github.com/RustCrypto/traits |
+| downcast-rs | 1.2.1 | MIT/Apache-2.0 | https://github.com/marcianx/downcast-rs |
 | either | 1.19.0 | MIT OR Apache-2.0 | https://github.com/rayon-rs/either |
 | encoding_rs | 0.8.42 | (Apache-2.0 OR MIT) AND BSD-3-Clause | https://github.com/hsivonen/encoding_rs (*) |
 | encoding_rs_io | 0.1.8 | MIT OR Apache-2.0 | https://github.com/BurntSushi/encoding_rs_io |
@@ -99,6 +102,7 @@ Notes:
 | fastrand | 2.5.0 | Apache-2.0 OR MIT | https://github.com/smol-rs/fastrand |
 | fax | 0.2.7 | MIT | https://github.com/pdf-rs/fax |
 | fdeflate | 0.3.7 | MIT OR Apache-2.0 | https://github.com/image-rs/fdeflate |
+| filedescriptor | 0.8.3 | MIT | https://github.com/wezterm/wezterm |
 | flate2 | 1.1.10 | MIT OR Apache-2.0 | https://github.com/rust-lang/flate2-rs (*) |
 | fnv | 1.0.7 | Apache-2.0 / MIT | https://github.com/servo/rust-fnv |
 | foldhash | 0.2.0 | Zlib | https://github.com/orlp/foldhash |
@@ -115,8 +119,8 @@ Notes:
 | generic-array | 0.14.7 | MIT | https://github.com/fizyk20/generic-array.git (*) |
 | gethostname | 1.1.0 | Apache-2.0 | https://codeberg.org/swsnr/gethostname.rs.git |
 | getrandom | 0.2.17 | MIT OR Apache-2.0 | https://github.com/rust-random/getrandom |
-| getrandom | 0.3.4 | MIT OR Apache-2.0 | https://github.com/rust-random/getrandom |
-| getrandom | 0.4.3 | MIT OR Apache-2.0 | https://github.com/rust-random/getrandom (*) |
+| getrandom | 0.3.4 | MIT OR Apache-2.0 | https://github.com/rust-random/getrandom (*) |
+| getrandom | 0.4.3 | MIT OR Apache-2.0 | https://github.com/rust-random/getrandom |
 | gif | 0.14.2 | MIT OR Apache-2.0 | https://github.com/image-rs/image-gif |
 | globset | 0.4.20 | Unlicense OR MIT | https://github.com/BurntSushi/ripgrep/tree/master/crates/globset (*) |
 | grep-matcher | 0.1.9 | Unlicense OR MIT | https://github.com/BurntSushi/ripgrep/tree/master/crates/matcher (*) |
@@ -130,7 +134,7 @@ Notes:
 | heck | 0.5.0 | MIT OR Apache-2.0 | https://github.com/withoutboats/heck |
 | hex | 0.4.3 | MIT OR Apache-2.0 | https://github.com/KokaKiwi/rust-hex |
 | hmac | 0.12.1 | MIT OR Apache-2.0 | https://github.com/RustCrypto/MACs |
-| html2text | 0.17.4 | MIT | https://github.com/jugglerchris/rust-html2text/ |
+| html2text | 0.17.5 | MIT | https://github.com/jugglerchris/rust-html2text/ |
 | html5ever | 0.40.1 | MIT OR Apache-2.0 | https://github.com/servo/html5ever |
 | http | 1.5.0 | MIT OR Apache-2.0 | https://github.com/hyperium/http (*) |
 | http-body | 1.1.0 | MIT | https://github.com/hyperium/http-body (*) |
@@ -191,6 +195,7 @@ Notes:
 | mio | 1.2.4 | MIT | https://github.com/tokio-rs/mio (*) |
 | moxcms | 0.8.1 | BSD-3-Clause OR Apache-2.0 | https://github.com/awxkee/moxcms.git |
 | new_debug_unreachable | 1.0.6 | MIT | https://github.com/mbrubeck/rust-debug-unreachable |
+| nix | 0.28.0 | MIT | https://github.com/nix-rust/nix |
 | nu-ansi-term | 0.50.3 | MIT | https://github.com/nushell/nu-ansi-term |
 | num_threads | 0.1.8 | MIT OR Apache-2.0 | https://github.com/jhpratt/num_threads |
 | num-conv | 0.2.2 | MIT OR Apache-2.0 | https://github.com/jhpratt/num-conv |
@@ -219,6 +224,7 @@ Notes:
 | pin-project-lite | 0.2.19 | Apache-2.0 OR MIT | https://github.com/taiki-e/pin-project-lite |
 | plist | 1.10.1 | MIT | https://github.com/ebarnard/rust-plist/ |
 | png | 0.18.1 | MIT OR Apache-2.0 | https://github.com/image-rs/image-png |
+| portable-pty | 0.9.0 | MIT | https://github.com/wezterm/wezterm |
 | potential_utf | 0.1.6 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | powerfmt | 0.2.1 | MIT OR Apache-2.0 | https://github.com/jhpratt/powerfmt |
 | ppv-lite86 | 0.2.21 | MIT OR Apache-2.0 | https://github.com/cryptocorrosion/cryptocorrosion (*) |
@@ -252,6 +258,7 @@ Notes:
 | ratatui-widgets | 0.3.2 | MIT | https://github.com/ratatui/ratatui (*) |
 | redox_syscall | 0.5.18 | MIT | https://gitlab.redox-os.org/redox-os/syscall |
 | ref-cast | 1.0.27 | MIT OR Apache-2.0 | https://github.com/dtolnay/ref-cast |
+| regex | 1.13.1 | MIT OR Apache-2.0 | https://github.com/rust-lang/regex |
 | regex-automata | 0.4.18 | MIT OR Apache-2.0 | https://github.com/rust-lang/regex (*) |
 | regex-syntax | 0.8.11 | MIT OR Apache-2.0 | https://github.com/rust-lang/regex |
 | reqwest | 0.13.5 | MIT OR Apache-2.0 | https://github.com/seanmonstar/reqwest (*) |
@@ -280,9 +287,12 @@ Notes:
 | serde_path_to_error | 0.1.20 | MIT OR Apache-2.0 | https://github.com/dtolnay/path-to-error |
 | serde_spanned | 1.1.2 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml |
 | serde_urlencoded | 0.7.1 | MIT/Apache-2.0 | https://github.com/nox/serde_urlencoded |
+| serial2 | 0.2.41 | BSD-2-Clause OR Apache-2.0 | https://github.com/de-vri-es/serial2-rs |
 | sha1 | 0.10.7 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hashes (*) |
 | sha2 | 0.11.1 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hashes (*) |
 | sharded-slab | 0.1.7 | MIT | https://github.com/hawkw/sharded-slab |
+| shared_library | 0.1.9 | Apache-2.0/MIT | https://github.com/tomaka/shared_library/ |
+| shell-words | 1.1.1 | MIT/Apache-2.0 | https://github.com/tmiasko/shell-words |
 | signal-hook | 0.3.18 | Apache-2.0/MIT | https://github.com/vorner/signal-hook (*) |
 | signal-hook-mio | 0.2.5 | MIT OR Apache-2.0 | https://github.com/vorner/signal-hook |
 | signal-hook-registry | 1.4.8 | MIT OR Apache-2.0 | https://github.com/vorner/signal-hook (*) |
@@ -312,7 +322,7 @@ Notes:
 | tap | 1.0.1 | MIT | https://github.com/myrrlyn/tap |
 | tempfile | 3.27.0 | MIT OR Apache-2.0 | https://github.com/Stebalien/tempfile |
 | tendril | 0.5.1 | MIT OR Apache-2.0 | https://github.com/servo/html5ever (*) |
-| thiserror | 1.0.69 | MIT OR Apache-2.0 | https://github.com/dtolnay/thiserror |
+| thiserror | 1.0.69 | MIT OR Apache-2.0 | https://github.com/dtolnay/thiserror (*) |
 | thiserror | 2.0.21 | MIT OR Apache-2.0 | https://github.com/dtolnay/thiserror (*) |
 | thread_local | 1.1.10 | MIT OR Apache-2.0 | https://github.com/Amanieu/thread_local-rs |
 | tiff | 0.11.3 | MIT | https://github.com/image-rs/image-tiff |
@@ -354,6 +364,8 @@ Notes:
 | utf8parse | 0.2.2 | Apache-2.0 OR MIT | https://github.com/alacritty/vte |
 | uuid | 1.28.0 | Apache-2.0 OR MIT | https://github.com/uuid-rs/uuid |
 | vsimd | 0.8.0 | MIT | https://github.com/Nugine/simd |
+| vt100 | 0.18.1 | MIT | https://github.com/doy/vt100-rust |
+| vte | 0.15.0 | Apache-2.0 OR MIT | https://github.com/alacritty/vte |
 | walkdir | 2.5.0 | Unlicense/MIT | https://github.com/BurntSushi/walkdir (*) |
 | want | 0.3.2 | MIT | https://github.com/seanmonstar/want |
 | wasi | 0.11.1+wasi-snapshot-preview1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/bytecodealliance/wasi |
@@ -390,11 +402,13 @@ Notes:
 | windows-result | 0.4.1 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows-strings | 0.1.0 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
 | windows-strings | 0.5.1 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
-| windows-sys | 0.101.0 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
-| windows-sys | 0.59.0 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs |
+| windows-sys | 0.101.0 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs (*) |
+| windows-sys | 0.52.0 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs (*) |
+| windows-sys | 0.59.0 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs (*) |
 | windows-sys | 0.61.2 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs (*) |
 | windows-targets | 0.52.6 | MIT OR Apache-2.0 | https://github.com/microsoft/windows-rs (*) |
 | winnow | 1.0.4 | MIT | https://github.com/winnow-rs/winnow |
+| winreg | 0.10.1 | MIT | https://github.com/gentoo90/winreg-rs |
 | wit-bindgen | 0.57.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/bytecodealliance/wit-bindgen |
 | writeable | 0.6.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | wyz | 0.5.1 | MIT | https://github.com/myrrlyn/wyz |
@@ -402,8 +416,8 @@ Notes:
 | x11rb-protocol | 0.13.2 | MIT OR Apache-2.0 | https://github.com/psychon/x11rb |
 | yaml-rust | 0.4.5 | MIT/Apache-2.0 | https://github.com/chyh1990/yaml-rust |
 | yoke | 0.8.3 | Unicode-3.0 | https://github.com/unicode-org/icu4x (*) |
-| zbus | 6.9.0 | MIT | https://github.com/z-galaxy/zbus/ |
-| zbus_utils | 6.2.0 | MIT | https://github.com/z-galaxy/zbus/ |
+| zbus | 6.12.0 | MIT | https://github.com/z-galaxy/zbus/ |
+| zbus_utils | 6.3.0 | MIT | https://github.com/z-galaxy/zbus/ |
 | zcheapstr | 1.4.0 | MIT | https://github.com/z-galaxy/zcheapstr/ |
 | zerocopy | 0.8.63 | BSD-2-Clause OR Apache-2.0 OR MIT | https://github.com/google/zerocopy (*) |
 | zerofrom | 0.1.8 | Unicode-3.0 | https://github.com/unicode-org/icu4x (*) |
@@ -411,12 +425,12 @@ Notes:
 | zerotrie | 0.2.5 | Unicode-3.0 | https://github.com/unicode-org/icu4x (*) |
 | zerovec | 0.11.8 | Unicode-3.0 | https://github.com/unicode-org/icu4x (*) |
 | zmij | 1.0.23 | MIT | https://github.com/dtolnay/zmij |
-| zocket | 0.2.2 | MIT | https://github.com/z-galaxy/zocket |
-| zruntime | 0.2.5 | MIT | https://github.com/z-galaxy/zruntime |
+| zocket | 0.3.0 | MIT | https://github.com/z-galaxy/zocket |
+| zruntime | 0.3.1 | MIT | https://github.com/z-galaxy/zruntime |
 | zune-core | 0.5.3 | MIT OR Apache-2.0 OR Zlib | https://github.com/etemesi254/zune-image |
 | zune-jpeg | 0.5.15 | MIT OR Apache-2.0 OR Zlib | https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg (*) |
 
-## Desktop app packages (134: 127 × MIT, 3 × OFL-1.1, 2 × ISC, 1 × BSD-3-Clause, 1 × 0BSD)
+## Desktop app packages (137: 130 × MIT, 3 × OFL-1.1, 2 × ISC, 1 × BSD-3-Clause, 1 × 0BSD)
 
 | Component | Version | License | Source |
 |---|---|---|---|
@@ -501,6 +515,9 @@ Notes:
 | @types/mdast | 4.0.4 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped |
 | @types/unist | 3.0.3 | MIT | https://github.com/DefinitelyTyped/DefinitelyTyped |
 | @ungap/structured-clone | 1.4.0 | ISC | https://github.com/ungap/structured-clone |
+| @xterm/addon-fit | 0.11.0 | MIT | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-fit |
+| @xterm/addon-web-links | 0.12.0 | MIT | https://github.com/xtermjs/xterm.js/tree/master/addons/addon-web-links |
+| @xterm/xterm | 6.0.0 | MIT | https://github.com/xtermjs/xterm.js |
 | aria-hidden | 1.2.6 | MIT | https://github.com/theKashey/aria-hidden |
 | ccount | 2.0.1 | MIT | wooorm/ccount |
 | character-entities-html4 | 2.1.0 | MIT | wooorm/character-entities-html4 |

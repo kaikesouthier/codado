@@ -1,5 +1,8 @@
-import { memo, useEffect, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import { getCachedHighlight, highlight, normalizeLang, type HighlightLines, type HighlightToken } from '@/lib/highlight';
+import { RunButton } from '../terminal/RunButton';
+import { runnable } from '../terminal/runnable';
+import { useTranscript } from './context';
 import { CopyButton } from './CopyButton';
 
 export interface CodeBlockProps {
@@ -58,6 +61,8 @@ export function TokenSpans({ tokens }: { tokens: readonly HighlightToken[] }) {
 export const CodeBlock = memo(function CodeBlock({ lang, meta, code, closed }: CodeBlockProps) {
   const lines = useHighlight(code, lang, closed);
   const label = lang || 'text';
+  const { sessionId } = useTranscript();
+  const run = useMemo(() => (closed && sessionId ? runnable(lang, meta, code) : null), [closed, sessionId, lang, meta, code]);
   return (
     <div className="tx-codeblock">
       <div className="tx-codeblock-head">
@@ -72,7 +77,10 @@ export const CodeBlock = memo(function CodeBlock({ lang, meta, code, closed }: C
             </span>
           </>
         ) : null}
-        <CopyButton text={code} className="ml-auto" label="Copy code" />
+        <span className="ml-auto flex flex-none items-center">
+          {run && sessionId ? <RunButton sessionId={sessionId} run={run} /> : null}
+          <CopyButton text={code} label="Copy code" />
+        </span>
       </div>
       <pre className="tx-codeblock-body">
         <code>

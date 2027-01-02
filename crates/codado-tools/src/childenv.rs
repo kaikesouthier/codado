@@ -95,6 +95,18 @@ pub fn removals(cfg: &ShellConfig) -> Vec<OsString> {
     out
 }
 
+/// The names a terminal of the user's must not inherit: only what codado itself brought into the
+/// environment (sources 1 and 2). Their own variables are theirs to use there.
+pub fn own_removals(cfg: &ShellConfig) -> Vec<OsString> {
+    let mut forced: BTreeSet<String> = PROVIDER_KEY_VARS.iter().map(|s| (*s).to_owned()).collect();
+    forced.extend(cfg.env_deny.iter().map(|s| s.trim().to_uppercase()).filter(|s| !s.is_empty()));
+    forced.insert(LOADED_SECRETS_VAR.to_owned());
+    if let Ok(list) = std::env::var(LOADED_SECRETS_VAR) {
+        forced.extend(list.split(',').map(|s| s.trim().to_uppercase()).filter(|s| !s.is_empty()));
+    }
+    removals(cfg).into_iter().filter(|n| forced.contains(&upper(n))).collect()
+}
+
 /// Removes every credential from the environment `cmd` will start with.
 pub fn scrub_std(cmd: &mut std::process::Command, cfg: &ShellConfig) {
     for name in removals(cfg) {

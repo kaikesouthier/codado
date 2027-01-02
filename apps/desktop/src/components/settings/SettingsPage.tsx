@@ -14,6 +14,7 @@ import { DefaultsSection } from './DefaultsSection';
 import { DesktopSection } from './DesktopSection';
 import { KeyboardSection, SHORTCUTS } from './KeyboardSection';
 import { McpSection, useMcpServerNames } from './McpSection';
+import { MemorySection } from './MemorySection';
 import { NotificationsSection } from './NotificationsSection';
 import { ProvidersSection } from './ProvidersSection';
 import { SafetySection } from './SafetySection';
@@ -31,6 +32,7 @@ const PAGES: Record<SettingsSection, ComponentType> = {
   desktop: DesktopSection,
   mcp: McpSection,
   defaults: DefaultsSection,
+  memory: MemorySection,
   safety: SafetySection,
   daemon: DaemonSection,
   appearance: AppearanceSection,

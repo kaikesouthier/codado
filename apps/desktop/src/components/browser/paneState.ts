@@ -9,6 +9,7 @@ import type { Event, SessionId } from '@/lib/protocol/types';
 import { getUiValue, setUiValue, useUiValue } from '@/lib/uiState';
 
 export const BROWSER_PANE_KEY = 'app:browser-pane';
+export const CANVAS_PANE_KEY = 'app:canvas-pane';
 const WIDTH_KEY = 'codado.browserPane.width';
 
 export const PANE_MIN_W = 320;
@@ -25,7 +26,10 @@ export function isBrowserPaneOpen(): boolean {
 
 /** Header button, palette, Ctrl+Shift+B. */
 export function toggleBrowserPane(force?: boolean): void {
-  setUiValue(BROWSER_PANE_KEY, force ?? !isBrowserPaneOpen());
+  const open = force ?? !isBrowserPaneOpen();
+  // One pane beside the conversation: the browser or the canvas.
+  if (open) setUiValue(CANVAS_PANE_KEY, false);
+  setUiValue(BROWSER_PANE_KEY, open);
 }
 
 export function clampPaneWidth(w: number): number {

@@ -375,21 +375,27 @@ pub(crate) fn sent_image_ids(messages: &[Message], ctx: &ConvertCtx<'_>) -> Vec<
 }
 
 fn format_checkpoint(comp: &CompactionState) -> Option<String> {
-    let body = comp.checkpoint.trim();
+    let (body, documents) = crate::documents::split(comp.checkpoint.trim());
     if body.is_empty() {
         return None;
     }
     let safe = neutralize_tags(
         body,
-        &["system-reminder", "compaction_checkpoint", "environment", "instructions"],
+        &["system-reminder", "compaction_checkpoint", "environment", "instructions", "project_document", "memory"],
         true,
     );
     // Data, not a reminder: the summary was written by a model from the conversation, tool output
     // and file contents, so it carries no more authority than they did.
-    Some(format!(
+    let mut out = format!(
         "<compaction_checkpoint count=\"{}\" first_kept_seq=\"{}\">\n{CHECKPOINT_PREAMBLE}\n\n{}\n</compaction_checkpoint>",
         comp.count, comp.first_kept_seq, safe
-    ))
+    );
+    // Outside the record: these are the files themselves, and their rules still apply.
+    if let Some(d) = documents {
+        out.push('\n');
+        out.push_str(d);
+    }
+    Some(out)
 }
 
 /// How the checkpoint is introduced to the model (see `format_checkpoint`).

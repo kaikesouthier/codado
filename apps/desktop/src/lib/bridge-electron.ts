@@ -112,6 +112,8 @@ export function createElectronBridge(api: CodadoPreloadApi): Bridge {
     pathsForDroppedFiles: (files) => Array.from(files, (f) => api.getPathForFile(f)),
     readClipboardImage: () => api.readClipboardImage(),
     readImage: (path, cwd) => api.readImage(path, cwd),
+    canvasShow: (path, cwd) => api.canvasShow(path, cwd),
+    canvasVersion: (url) => api.canvasVersion(url),
     notify: (title, body, sessionId) => api.notify({ title, body, sessionId: sessionId ?? null }),
     onNotificationClick: (cb) => api.onNotificationClick(cb),
     openExternal: (url) => api.openExternal(url),

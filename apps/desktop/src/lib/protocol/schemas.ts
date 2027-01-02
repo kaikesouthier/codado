@@ -281,9 +281,11 @@ export const LimitsSchema: z.ZodType<T.Limits> = z.object({
   delta_flush_ms: z.number().default(8),
   checkpoint_ms: z.number().default(500),
   max_output_tokens: nullableNum(),
-  max_subagents: z.number().default(4),
+  max_subagents: z.number().default(32),
   max_agent_depth: z.number().default(3),
-  agent_wakes: z.number().default(64),
+  agent_wakes: z.number().default(200),
+  outage_wait_secs: z.number().default(43_200),
+  memory_guard: z.boolean().default(true),
 });
 
 export const ShellConfigSchema: z.ZodType<T.ShellConfig> = z.object({
@@ -410,6 +412,7 @@ export const ConfigViewSchema: z.ZodType<T.ConfigView> = z.object({
   safety: SafetyConfigSchema.default(() => SafetyConfigSchema.parse({})),
   lsp: LspConfigSchema.default(() => LspConfigSchema.parse({})),
   checkpoints: CheckpointsConfigSchema.default(() => CheckpointsConfigSchema.parse({})),
+  memory: z.object({ enabled: z.boolean().default(true) }).optional(),
   revision: z.number().optional().catch(undefined),
   // A notice this client cannot read is dropped from the view.
   notices: arr(z.unknown()).transform((xs) => xs.flatMap((x) => {
@@ -591,6 +594,26 @@ export const RevealBrowserLoginResultSchema: z.ZodType<T.RevealBrowserLoginResul
 export const BrowserViewTabSchema: z.ZodType<T.BrowserViewTab> = z.object({ name: str(), title: str(), url: str(), private: bool() });
 export const BrowserViewDialogSchema: z.ZodType<T.BrowserViewDialog> = z.object({ kind: str(), message: str() });
 /** `#[serde(default)]` on the whole struct: every field may be missing. */
+export const MemoryKindSchema = z.enum(['decision', 'preference', 'lesson', 'reference']);
+const MemoryNoteSchema = z.object({
+  project: z.string().nullish(),
+  name: z.string(),
+  description: str(),
+  kind: MemoryKindSchema.catch('reference'),
+  text: str(),
+  updated_at: z.number().default(0),
+});
+
+const TerminalInfoSchema: z.ZodType<T.TerminalInfo> = z.object({
+  id: z.string(),
+  session_id: z.string(),
+  shell: str(),
+  label: str(),
+  title: str(),
+  cwd: str(),
+  running: bool(),
+  exit_code: nullableNum(),
+});
 export const BrowserViewStateSchema: z.ZodType<T.BrowserViewState> = z.object({
   session_id: nullableStr(),
   running: bool(),
@@ -1078,6 +1101,15 @@ const EVENT_SCHEMAS = {
     height: num(),
   }),
   browser_view_state: z.object({ type: z.literal('browser_view_state'), state: BrowserViewStateSchema }),
+  terminal_output: z.object({
+    type: z.literal('terminal_output'),
+    terminal_id: z.string(),
+    data: z.string(),
+    offset: z.number(),
+    reset: bool(),
+    replay: bool(),
+  }),
+  terminal_state: z.object({ type: z.literal('terminal_state'), terminal: TerminalInfoSchema, closed: bool() }),
   safety_hit: z.object({
     type: z.literal('safety_hit'),
     session_id: z.string(),
@@ -1170,6 +1202,18 @@ const RESULT_SCHEMAS: { [K in T.CommandType]: z.ZodType<T.CommandResults[K]> } =
   browser_view_ack: empty,
   browser_input: empty,
   browser_window: BrowserViewStateSchema,
+  list_memories: z.object({ notes: arr(MemoryNoteSchema) }),
+  save_memory: MemoryNoteSchema,
+  delete_memory: empty,
+  terminal_open: TerminalInfoSchema,
+  terminal_list: z.object({ terminals: arr(TerminalInfoSchema), shells: arr(z.object({ id: z.string(), label: str() })) }),
+  terminal_attach: TerminalInfoSchema,
+  terminal_detach: empty,
+  terminal_ack: empty,
+  terminal_input: empty,
+  terminal_resize: empty,
+  terminal_close: empty,
+  terminal_run: TerminalInfoSchema,
   lsp_status: LspStatusResultSchema,
   desktop_activity: DesktopActivityResultSchema,
   list_provider_presets: z.object({ presets: arr(ProviderPresetSchema) }),
@@ -1222,6 +1266,7 @@ const RESULT_SCHEMAS: { [K in T.CommandType]: z.ZodType<T.CommandResults[K]> } =
 // `cmd-*.json` fixture parses without losing a field) and by the mock daemon in tests.
 
 const sid = z.string();
+const termSize = { cols: z.number().int().positive(), rows: z.number().int().positive() };
 const nullable = <S extends z.ZodType>(s: S) => s.nullable().optional();
 const effortStrict = z.enum(['off', 'low', 'high', 'max']);
 const modeStrict = z.enum(['auto', 'accept_edits', 'ask_writes', 'read_only']);
@@ -1351,6 +1396,18 @@ const COMMAND_SCHEMAS = {
   browser_view_ack: z.object({ type: z.literal('browser_view_ack'), frame: z.number().int().nonnegative() }),
   browser_input: z.object({ type: z.literal('browser_input'), session_id: sid, tab: nullable(z.string()), input: BrowserInputSchema }),
   browser_window: z.object({ type: z.literal('browser_window'), session_id: sid, popped: z.boolean() }),
+  list_memories: z.object({ type: z.literal('list_memories') }),
+  save_memory: z.object({ type: z.literal('save_memory'), project: nullable(z.string()), name: z.string(), description: z.string(), kind: MemoryKindSchema, text: z.string() }),
+  delete_memory: z.object({ type: z.literal('delete_memory'), project: nullable(z.string()), name: z.string() }),
+  terminal_open: z.object({ type: z.literal('terminal_open'), session_id: sid, shell: nullable(z.string()), ...termSize }),
+  terminal_list: z.object({ type: z.literal('terminal_list'), session_id: sid.nullable() }),
+  terminal_attach: z.object({ type: z.literal('terminal_attach'), terminal_id: z.string(), ...termSize }),
+  terminal_detach: z.object({ type: z.literal('terminal_detach'), terminal_id: nullable(z.string()) }),
+  terminal_ack: z.object({ type: z.literal('terminal_ack'), terminal_id: z.string(), offset: z.number().int().nonnegative() }),
+  terminal_input: z.object({ type: z.literal('terminal_input'), terminal_id: z.string(), data: z.string() }),
+  terminal_resize: z.object({ type: z.literal('terminal_resize'), terminal_id: z.string(), ...termSize }),
+  terminal_close: z.object({ type: z.literal('terminal_close'), terminal_id: z.string() }),
+  terminal_run: z.object({ type: z.literal('terminal_run'), session_id: sid, command: z.string(), shell: nullable(z.string()), ...termSize }),
   lsp_status: z.object({ type: z.literal('lsp_status') }),
   desktop_activity: z.object({ type: z.literal('desktop_activity') }),
   list_provider_presets: z.object({ type: z.literal('list_provider_presets') }),

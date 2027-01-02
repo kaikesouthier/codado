@@ -10,6 +10,7 @@ mod compact;
 pub mod config_load;
 mod config_watch;
 mod converter;
+mod documents;
 mod events;
 mod files;
 mod forks;
@@ -294,9 +295,11 @@ impl Daemon {
         // Interrupted turns get their `Resume` before any client can reach the server: a message
         // that arrived first would start a fresh turn, and the interrupted step would never be
         // finished (its pending calls left pending forever, the model never told about the restart).
-        for c in continuations {
-            if let Err(e) = hub.resume(&c.id, c.note).await {
-                tracing::warn!(session = %c.id, "cannot resume session: {e}");
+        let mut going_on: Vec<_> = continuations.into_iter().map(|c| (c.id, c.note)).collect();
+        agents::resume_order(&inner, &sessions, &mut going_on);
+        for (id, note) in going_on {
+            if let Err(e) = hub.resume(&id, note).await {
+                tracing::warn!(session = %id, "cannot resume session: {e}");
             }
         }
         // Agents that finished while the previous daemon was stopping report now, and agents of a

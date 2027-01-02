@@ -274,9 +274,11 @@ export function mockConfig(models: ModelInfo[]): ConfigView {
       delta_flush_ms: 8,
       checkpoint_ms: 500,
       max_output_tokens: null,
-      max_subagents: 4,
+      max_subagents: 32,
       max_agent_depth: 3,
-      agent_wakes: 64,
+      agent_wakes: 200,
+      outage_wait_secs: 43_200,
+    memory_guard: true,
     },
     ui: { collapse_reasoning: true, fps: 60, mouse: true, inline_images: true, theme: 'dark', font_size: 14, notifications: true },
     permissions: { network: 'ask', ask_outside_reads: false },
@@ -286,6 +288,7 @@ export function mockConfig(models: ModelInfo[]): ConfigView {
     desktop: { enabled: false, deny_apps: [], allow_apps: [], signal: 'turn', whole_screen: true },
     browser: { enabled: false, headless: false, path: '', idle_minutes: 10, solver: '', daily_cap_usd: 1, insecure: false },
     lsp: { enabled: true, trusted_dirs: [], warnings: false, wait_ms: 2500, idle_minutes: 10, max_servers: 4, servers: {} },
+    memory: { enabled: true },
     revision: 1,
   };
 }

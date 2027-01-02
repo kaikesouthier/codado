@@ -156,7 +156,7 @@ impl Tool for GrepTool {
         let max = ctx.limits.grep_max_results.max(1);
         let cap = ctx.limits.tool_output_chars;
         let filter = ctx.policy.walk_filter();
-        match tokio::task::spawn_blocking(move || grep_blocking(&args, &root, &cwd, max, cap, &cancel, filter)).await {
+        match tokio::task::spawn_blocking(move || grep_blocking(&args, &root, &cwd, max, cap, &cancel, filter, SEARCH_TIME)).await {
             Ok(out) => out,
             Err(e) => ToolOutput::error(format!("Error: search failed unexpectedly: {e}")),
         }
@@ -255,6 +255,25 @@ pub(crate) fn walk_builder(root: &Path, hidden: bool, ignored: bool, filter: Wal
     wb
 }
 
+/// Longest a search of file contents runs before it reports what it has (see [`read_share`]).
+pub(crate) const SEARCH_TIME: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// Files that hold no text, whatever they are called before the extension: a search skips them
+/// without opening them. Opening is what costs on Windows, where the virus scanner reads a file
+/// the first time anything opens it.
+const NOT_TEXT: &[&str] = &[
+    "7z", "a", "aac", "apk", "avi", "avif", "bin", "bmp", "bz2", "cab", "class", "db", "deb", "dll", "dmg", "doc", "docx", "dylib",
+    "ear", "eot", "exe", "flac", "gch", "gif", "gz", "heic", "ico", "img", "iso", "jar", "jpeg", "jpg", "ko", "lib", "m4a", "mkv", "mov",
+    "mp3", "mp4", "msi", "node", "o", "obj", "odt", "ogg", "otf", "parquet", "pch", "pdb", "pdf", "png", "ppt", "pptx", "pyc", "pyd",
+    "rar", "rlib", "rmeta", "rpm", "safetensors", "so", "sqlite", "squashfs", "tar", "tgz", "tif", "tiff", "ttf", "vhd", "vhdx",
+    "vmdk", "war", "wasm", "wav", "webm", "webp", "whl", "woff", "woff2", "xls", "xlsx", "xz", "zip", "zst",
+];
+
+/// Whether the name alone says that a search of its contents finds nothing.
+pub(crate) fn is_not_text(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| NOT_TEXT.binary_search(&e.to_ascii_lowercase().as_str()).is_ok())
+}
+
 /// Tree walks running in this process right now (see [`walk_share`]).
 static ACTIVE_WALKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -278,10 +297,22 @@ pub(crate) fn walk_share() -> WalkShare {
     WalkShare { threads: threads_for(cores, running) }
 }
 
+/// Like [`walk_share`], for a walk that opens every file. On Windows each thread mostly waits for the
+/// virus scanner (about 4 ms for a file's first opening), so more of them than cores finish several
+/// times sooner.
+pub(crate) fn read_share() -> WalkShare {
+    let mut share = walk_share();
+    if cfg!(windows) {
+        share.threads = (share.threads * 3).min(36);
+    }
+    share
+}
+
 fn threads_for(cores: usize, running: usize) -> usize {
     (cores / running.max(1)).max(1)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn grep_blocking(
     args: &GrepArgs,
     root: &Path,
@@ -290,6 +321,7 @@ fn grep_blocking(
     cap: usize,
     cancel: &CancellationToken,
     filter: WalkFilter,
+    time: std::time::Duration,
 ) -> ToolOutput {
     if args.pattern.is_empty() {
         return ToolOutput::error("Error: `pattern` is empty.");
@@ -352,8 +384,14 @@ fn grep_blocking(
             Err(e) => return ToolOutput::error(format!("Error: invalid type: {e}")),
         }
     }
-    let share = walk_share();
+    let share = read_share();
     wb.threads(share.threads);
+    let started = std::time::Instant::now();
+    let searched = std::sync::atomic::AtomicUsize::new(0);
+    let out_of_time = std::sync::atomic::AtomicBool::new(false);
+    // Asked for by name or kind: then it is not for codado to say what is no text.
+    let names_a_kind = |g: &str| !g.trim_start().starts_with('!') && g.rsplit('/').next().is_some_and(|n| n.contains('.'));
+    let named = meta.is_file() || args.file_type.is_some() || args.glob.as_deref().is_some_and(|g| g.split(',').any(names_a_kind));
 
     // Pass 1: which files match, and how many matching lines each has.
     let hits: Mutex<Vec<FileHit>> = Mutex::new(Vec::new());
@@ -370,6 +408,7 @@ fn grep_blocking(
         let hits = &hits;
         let errors = &errors;
         let stopped_early = &stopped_early;
+        let (searched, out_of_time) = (&searched, &out_of_time);
         let base = &base;
         Box::new(move |entry| {
             if cancel.is_cancelled() {
@@ -388,6 +427,14 @@ fn grep_blocking(
             if !entry.file_type().is_some_and(|t| t.is_file()) {
                 return WalkState::Continue;
             }
+            if !named && is_not_text(entry.path()) {
+                return WalkState::Continue;
+            }
+            if started.elapsed() > time {
+                out_of_time.store(true, std::sync::atomic::Ordering::Relaxed);
+                return WalkState::Quit;
+            }
+            searched.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mut sink = CountSink { count: 0, stop_at_first: !count_all, binary: false };
             if let Err(e) = searcher.search_path(&matcher, entry.path(), &mut sink) {
                 // Reported, so a failed search is never mistaken for "no matches".
@@ -480,6 +527,14 @@ fn grep_blocking(
         }
     }
     let errors = errors.into_inner().unwrap_or_else(|p| p.into_inner());
+    let unfinished = out_of_time.load(std::sync::atomic::Ordering::Relaxed).then(|| {
+        format!(
+            "\n[INCOMPLETE: stopped after {} seconds with {} files searched, so there can be more matches. Name a subfolder with \
+             path, or a glob or type; the same search again gets further, as the files already searched open faster]",
+            time.as_secs(),
+            searched.load(std::sync::atomic::Ordering::Relaxed)
+        )
+    });
     if files == 0 {
         let mut msg = format!("No matches for `{}` in {}", args.pattern, root.display());
         if args.glob.is_some() || args.file_type.is_some() {
@@ -492,6 +547,7 @@ fn grep_blocking(
         if let Some(note) = filter.note() {
             let _ = write!(msg, "\n[{note}]");
         }
+        msg.extend(unfinished);
         return ToolOutput::ok(msg).with_metadata(json!({"files": 0, "matches": 0}));
     }
     let unit = match mode {
@@ -525,6 +581,7 @@ fn grep_blocking(
     if let Some(note) = filter.note() {
         let _ = write!(out, "\n[{note}]");
     }
+    out.extend(unfinished);
     let (content, truncated) = truncate_middle(out.trim_end(), cap, "narrow the search to see the rest");
     let mut result = ToolOutput::ok(content).with_metadata(json!({
         "files": files,
@@ -645,6 +702,32 @@ mod tests {
         let first = walk_share();
         let second = walk_share();
         assert!(second.threads <= first.threads && second.threads >= 1);
+    }
+
+    #[test]
+    fn names_that_are_never_text() {
+        assert!(NOT_TEXT.is_sorted(), "looked up by binary search");
+        for (path, skipped) in [("a/b.PNG", true), ("x.zip", true), ("main.rs", false), ("bin", false), ("data.bin.txt", false), ("a.ts", false)] {
+            assert_eq!(is_not_text(Path::new(path)), skipped, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_search_out_of_time_says_that_it_is_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "needle").unwrap();
+        std::fs::write(dir.path().join("b.png"), "needle").unwrap();
+        let args = || -> GrepArgs { serde_json::from_value(json!({"pattern": "needle"})).unwrap() };
+        let run = |root: &Path, time| {
+            let filter = crate::ToolPolicy::default().walk_filter();
+            grep_blocking(&args(), root, dir.path(), 100, 10_000, &CancellationToken::new(), filter, time).content
+        };
+        let none = run(dir.path(), std::time::Duration::ZERO);
+        assert!(none.starts_with("No matches") && none.contains("INCOMPLETE") && none.contains("0 files searched"), "{none}");
+        let all = run(dir.path(), SEARCH_TIME);
+        assert!(all.contains("a.txt") && !all.contains("b.png") && !all.contains("INCOMPLETE"), "{all}");
+        // A file named outright is searched whatever its name.
+        assert!(run(&dir.path().join("b.png"), SEARCH_TIME).contains("b.png"));
     }
 
     #[test]

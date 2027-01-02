@@ -1,4 +1,4 @@
-import { Columns2, Eye, EyeOff, Folder, GitBranch, Globe, MoreHorizontal, Network, PanelRight } from 'lucide-react';
+import { Columns2, Eye, EyeOff, Folder, GitBranch, Globe, MoreHorizontal, Network, Palette, PanelRight, SquareTerminal } from 'lucide-react';
 import { useRef } from 'react';
 import { clearWatch, setAgentOptions, useAgent, useAgentOptions, useAppSettings, useCostWithAgents, useFeature, useModel, useSession, useSplitSessionId, useWatch, useWorkspaceInfo } from '@/lib/api';
 import { displayPath, formatCost, hasEstimatedCost, sshHost } from '@/lib/format';
@@ -7,7 +7,9 @@ import { IconButton, Menu, Tag, Tooltip, cx, type MenuItem } from '../common';
 import { toggleSplit } from '../app/GlobalShortcuts';
 import { SPLIT_MIN_WIDTH, toggleInspector, useInspectorVisible, useWindowWidth } from '../app/layout';
 import { WindowControls } from '../app/WindowControls';
+import { toggleCanvasPane, useCanvasPaneOpen, useHasDesigns } from '../canvas/canvasState';
 import { toggleBrowserPane, useBrowserPaneOpen } from '../browser/paneState';
+import { toggleTerminalPanel, useTerminalPanelOpen } from '../terminal/terminalState';
 import { useHeaderCompression } from './compression';
 import { ContextPill } from './ContextPill';
 import { NeedsYouPill, useNeedsYouPillVisible } from './NeedsYouPill';
@@ -68,6 +70,10 @@ export function Header({ sessionId }: { sessionId: SessionId | null }) {
   const width = useWindowWidth();
   const inspector = useInspectorVisible();
   const browserOpen = useBrowserPaneOpen();
+  const canvasOpen = useCanvasPaneOpen();
+  const hasDesigns = useHasDesigns(sessionId);
+  const terminalOpen = useTerminalPanelOpen();
+  const terminals = useFeature('terminal_open') !== false;
   const ref = useRef<HTMLElement>(null);
   const model = useModel(session?.model);
   const turnStart = useTurnStart(session?.id);
@@ -191,6 +197,16 @@ export function Header({ sessionId }: { sessionId: SessionId | null }) {
             {settings.browserPane !== 'window' ? (
               <IconButton label="Browser" shortcut="Ctrl Shift B" aria-pressed={browserOpen} onClick={() => toggleBrowserPane()}>
                 <Globe size={16} strokeWidth={1.75} />
+              </IconButton>
+            ) : null}
+            {hasDesigns || canvasOpen ? (
+              <IconButton label="Canvas" shortcut="Ctrl Shift D" aria-pressed={canvasOpen && !browserOpen} onClick={() => toggleCanvasPane()}>
+                <Palette size={16} strokeWidth={1.75} />
+              </IconButton>
+            ) : null}
+            {terminals ? (
+              <IconButton label="Terminal" shortcut="Ctrl `" aria-pressed={terminalOpen} onClick={() => toggleTerminalPanel(session.id)}>
+                <SquareTerminal size={16} strokeWidth={1.75} />
               </IconButton>
             ) : null}
             <IconButton

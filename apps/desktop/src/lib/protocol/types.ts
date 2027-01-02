@@ -714,6 +714,10 @@ export interface Limits {
   max_agent_depth: number;
   /** Turns an agent report may start in its parent per user message (default 64). */
   agent_wakes: number;
+  /** How long a running task waits for a provider that stopped answering; 0: not at all. */
+  outage_wait_secs: number;
+  /** Stop a command that is using up the computer's memory. */
+  memory_guard: boolean;
 }
 
 /** `Config` serialized with redactions (no api keys; headers redacted). */
@@ -736,6 +740,8 @@ export interface ConfigView {
   safety?: SafetyConfig;
   lsp?: LspConfig;
   checkpoints?: CheckpointsConfig;
+  /** `[memory]`: whether sessions keep notes for later ones (absent from daemons without memory). */
+  memory?: MemoryConfig;
   /**
    * One more for every change of the settings in effect (a client's, or a hand edit of config.toml
    * the daemon reloaded). `update_config` with `base_revision` is refused (`stale`) once it moved on.
@@ -761,6 +767,10 @@ export interface ConfigNotice {
   items: string[];
   /** Unix ms. */
   at: number;
+}
+
+export interface MemoryConfig {
+  enabled: boolean;
 }
 
 /** `[checkpoints]`: what `write`/`edit` replaced, kept for "Rewind files" (config.toml only; docs/CHECKPOINTS_PLAN.md). */
@@ -792,6 +802,7 @@ export interface ConfigPatch {
   browser?: { enabled?: boolean | null; headless?: boolean | null; idle_minutes?: number | null; solver?: CaptchaSolver | null; daily_cap_usd?: number | null; insecure?: boolean | null };
   safety?: { [K in keyof SafetyConfig]?: SafetyConfig[K] | null };
   lsp?: { enabled?: boolean | null; warnings?: boolean | null; trusted_dirs?: string[] | null };
+  memory?: { enabled?: boolean | null };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1167,6 +1178,56 @@ export interface RevealBrowserLoginResult {
   name: string;
   username: string;
   password: string;
+}
+
+// ---- the user's terminals (terminal_*) ----
+
+/** A terminal of the user's, running in the daemon. */
+export interface TerminalInfo {
+  id: string;
+  session_id: SessionId;
+  /** `powershell`, `bash`, `cmd` or `sh`. */
+  shell: string;
+  /** The shell's name for people. */
+  label: string;
+  /** The title the running program set, if any. */
+  title: string;
+  /** The folder it was opened in. */
+  cwd: string;
+  running: boolean;
+  exit_code: number | null;
+}
+
+/** A shell this computer has. */
+export interface TerminalShell {
+  id: string;
+  label: string;
+}
+
+/** What a note of the `memory` tool is. */
+export type MemoryKind = 'decision' | 'preference' | 'lesson' | 'reference';
+
+/** A note sessions keep for later ones (docs/MEMORY_PLAN.md). */
+export interface MemoryNote {
+  /** The project's folder; absent: about the user, in every project. */
+  project?: string | null;
+  name: string;
+  /** What sessions see of it until they read it. */
+  description: string;
+  kind: MemoryKind;
+  text: string;
+  /** Unix ms. */
+  updated_at: number;
+}
+
+export interface ListMemoriesResult {
+  notes: MemoryNote[];
+}
+
+export interface TerminalListResult {
+  terminals: TerminalInfo[];
+  /** The first is the default. */
+  shells: TerminalShell[];
 }
 
 // ---- the browser pane (browser_client / browser_view / browser_input / browser_window) ----
@@ -1933,6 +1994,24 @@ export type Command =
   | { type: 'browser_input'; session_id: SessionId; tab?: string | null; input: BrowserInputEvent }
   /** Pop the session's browser out as its own window (on the app's monitor, in front) or dock it back. */
   | { type: 'browser_window'; session_id: SessionId; popped: boolean }
+  /** The notes of the `memory` tool, about the user and every project. */
+  | { type: 'list_memories' }
+  /** Write a note; one of the same name and project is replaced. */
+  | { type: 'save_memory'; project?: string | null; name: string; description: string; kind: MemoryKind; text: string }
+  | { type: 'delete_memory'; project?: string | null; name: string }
+  /** Open a terminal in the session's folder (`shell`: `powershell`, `bash`, `cmd`; null: the default). */
+  | { type: 'terminal_open'; session_id: SessionId; shell?: string | null; cols: number; rows: number }
+  | { type: 'terminal_list'; session_id: SessionId | null }
+  /** Show a terminal: `terminal_output` events, what it printed so far first. */
+  | { type: 'terminal_attach'; terminal_id: string; cols: number; rows: number }
+  | { type: 'terminal_detach'; terminal_id?: string | null }
+  /** Everything up to `offset` was drawn; only so much is sent ahead of this. */
+  | { type: 'terminal_ack'; terminal_id: string; offset: number }
+  | { type: 'terminal_input'; terminal_id: string; data: string }
+  | { type: 'terminal_resize'; terminal_id: string; cols: number; rows: number }
+  | { type: 'terminal_close'; terminal_id: string }
+  /** The Run button: types the command at an empty prompt of that shell, in a new terminal if need be. */
+  | { type: 'terminal_run'; session_id: SessionId; command: string; shell?: string | null; cols: number; rows: number }
   | { type: 'lsp_status' }
   /** What the `desktop` tool did lately (Settings › Desktop control). */
   | { type: 'desktop_activity' }
@@ -2075,6 +2154,18 @@ export interface CommandResults {
   browser_view_ack: EmptyResult;
   browser_input: EmptyResult;
   browser_window: BrowserViewState;
+  list_memories: ListMemoriesResult;
+  save_memory: MemoryNote;
+  delete_memory: EmptyResult;
+  terminal_open: TerminalInfo;
+  terminal_list: TerminalListResult;
+  terminal_attach: TerminalInfo;
+  terminal_detach: EmptyResult;
+  terminal_ack: EmptyResult;
+  terminal_input: EmptyResult;
+  terminal_resize: EmptyResult;
+  terminal_close: EmptyResult;
+  terminal_run: TerminalInfo;
   lsp_status: LspStatusResult;
   desktop_activity: DesktopActivityResult;
   list_provider_presets: { presets: ProviderPreset[] };
@@ -2148,6 +2239,18 @@ export const OPTIONAL_COMMANDS = [
   'browser_view_ack',
   'browser_input',
   'browser_window',
+  'list_memories',
+  'save_memory',
+  'delete_memory',
+  'terminal_open',
+  'terminal_list',
+  'terminal_attach',
+  'terminal_detach',
+  'terminal_ack',
+  'terminal_input',
+  'terminal_resize',
+  'terminal_close',
+  'terminal_run',
   'lsp_status',
   'desktop_activity',
   'list_provider_presets',
@@ -2260,6 +2363,14 @@ export type Event =
   | { type: 'browser_frame'; session_id: SessionId; tab: string; frame: number; data: string; width: number; height: number }
   /** The viewed session's browser changed (tabs, addresses, docking, a hand-off, a dialog), to the viewing connection only. */
   | { type: 'browser_view_state'; state: BrowserViewState }
+  /**
+   * What a terminal printed (base64 bytes), to the connections that attached it only. `offset`: where
+   * it ends (`terminal_ack`). `reset`: clear first. `replay`: printed before the client attached, so
+   * what the emulator answers to it is not sent.
+   */
+  | { type: 'terminal_output'; terminal_id: string; data: string; offset: number; reset: boolean; replay: boolean }
+  /** A terminal opened, changed or ended (`closed`: it is gone). Sent to every client. */
+  | { type: 'terminal_state'; terminal: TerminalInfo; closed: boolean }
   /** A call met the safety limits: refused, asked about (in any mode) or noted. Sent to every client. */
   | { type: 'safety_hit'; session_id: SessionId; call_id: string; tool: string; report: SafetyReport }
   /** An MCP server's state or tools changed (every client; not part of a snapshot). */
@@ -2302,6 +2413,8 @@ export function eventSessionId(ev: Event): SessionId | null {
       return ev.session_id;
     case 'browser_view_state':
       return ev.state.session_id;
+    case 'terminal_state':
+      return ev.terminal.session_id;
     case 'notice':
       return ev.session_id;
     case 'job_started':
@@ -2331,6 +2444,7 @@ export function isSessionLevelEvent(ev: Event): boolean {
     case 'safety_hit':
     case 'mcp_status':
     case 'agent_link':
+    case 'terminal_state':
       return true;
     case 'notice':
       return ev.session_id === null;
@@ -2355,6 +2469,8 @@ export function isSnapshotEvent(ev: Event): boolean {
     case 'watch_status':
     case 'browser_frame':
     case 'browser_view_state':
+    case 'terminal_output':
+    case 'terminal_state':
     case 'safety_hit':
     case 'mcp_status':
     case 'agent_link':

@@ -24,6 +24,7 @@ use codado_core::protocol::{
 };
 use codado_core::{AttachmentId, MessageOrigin, SessionId};
 use codado_tools::browser::view as browser_view;
+use codado_tools::terminal;
 use futures::future::BoxFuture;
 use futures::{SinkExt, StreamExt};
 use guard::{Credentials, Guard, OriginPolicy};
@@ -479,6 +480,8 @@ struct Connection {
     dock: Option<browser_view::DockClaim>,
     /// Its live view of a session's browser (`browser_view`).
     viewer: Option<browser_view::Viewer>,
+    /// The terminals it shows (`terminal_attach`), by id.
+    terminals: HashMap<String, terminal::Viewer>,
 }
 
 enum Flow {
@@ -548,6 +551,7 @@ impl Connection {
             lane_done,
             dock: None,
             viewer: None,
+            terminals: HashMap::new(),
         };
         let close = loop {
             let flow = tokio::select! {
@@ -655,6 +659,27 @@ impl Connection {
             }
         });
         browser_view::Viewer::start(req, tx)
+    }
+
+    /// Shows a terminal on this socket (again from the start of what is kept, if it did already).
+    fn attach_terminal(&mut self, id: &str, cols: u16, rows: u16) -> Result<Value, ErrorInfo> {
+        let (tx, mut rx) = mpsc::unbounded_channel::<terminal::Output>();
+        self.terminals.remove(id);
+        let (viewer, info) = terminal::view(id, cols, rows, tx).map_err(|e| ErrorInfo::new("terminal", e))?;
+        let out = self.out_tx.clone();
+        tokio::spawn(async move {
+            use base64::Engine as _;
+            while let Some(p) = rx.recv().await {
+                let data = base64::engine::general_purpose::STANDARD.encode(&p.data);
+                let event = codado_core::protocol::Event::TerminalOutput { terminal_id: p.id, data, offset: p.offset, reset: p.reset, replay: p.replay };
+                let Ok(json) = serde_json::to_string(&codado_core::protocol::ServerFrame::Event { event }) else { continue };
+                if out.send(Outgoing::Frame(Utf8Bytes::from(json))).is_err() {
+                    break;
+                }
+            }
+        });
+        self.terminals.insert(id.to_owned(), viewer);
+        to_value(info)
     }
 
     async fn on_text<S>(&mut self, sink: &mut S, text: &str) -> Flow
@@ -781,6 +806,37 @@ impl Connection {
                     let _ = out.send(Outgoing::Frame(response_frame(id, to_value(state))));
                 });
                 Flow::Continue
+            }
+            // In order, on this task: what is typed must arrive as it was typed.
+            Command::TerminalAttach { terminal_id, cols, rows } => {
+                let result = self.attach_terminal(&terminal_id, cols, rows);
+                Self::send(sink, response_frame(id, result)).await
+            }
+            Command::TerminalDetach { terminal_id } => {
+                match terminal_id {
+                    Some(t) => drop(self.terminals.remove(&t)),
+                    None => self.terminals.clear(),
+                }
+                Self::send(sink, response_frame(id, Ok(json!({})))).await
+            }
+            Command::TerminalAck { terminal_id, offset } => {
+                if let Some(v) = self.terminals.get(&terminal_id) {
+                    v.ack(offset);
+                }
+                Self::send(sink, response_frame(id, Ok(json!({})))).await
+            }
+            Command::TerminalInput { terminal_id, data } => {
+                let result = terminal::input(&terminal_id, &data).map(|()| json!({})).map_err(|e| ErrorInfo::new("terminal", e));
+                Self::send(sink, response_frame(id, result)).await
+            }
+            Command::TerminalResize { terminal_id, cols, rows } => {
+                let result = terminal::resize(&terminal_id, cols, rows).map(|()| json!({})).map_err(|e| ErrorInfo::new("terminal", e));
+                Self::send(sink, response_frame(id, result)).await
+            }
+            Command::TerminalClose { terminal_id } => {
+                self.terminals.remove(&terminal_id);
+                let result = terminal::close(&terminal_id).map(|()| json!({})).map_err(|e| ErrorInfo::new("terminal", e));
+                Self::send(sink, response_frame(id, result)).await
             }
             cmd @ (Command::SendMessage { .. }
             | Command::Abort { .. }
@@ -945,6 +1001,41 @@ async fn execute(hub: &SessionHub, cmd: Command) -> Result<Value, ErrorInfo> {
         Command::SetAgentOptions { session_id, worktrees, manager } => {
             to_value(hub.set_agent_options(&session_id, worktrees, manager).await.map_err(hub_err)?)
         }
+        Command::TerminalOpen { session_id, shell, cols, rows } => {
+            let spec = hub.terminal_spec(&session_id, shell, cols, rows).await.map_err(hub_err)?;
+            let info = tokio::task::spawn_blocking(move || terminal::open(spec)).await.map_err(|e| ErrorInfo::new("internal", e.to_string()))?;
+            to_value(info.map_err(|e| ErrorInfo::new("terminal", e))?)
+        }
+        Command::TerminalRun { session_id, command, shell, cols, rows } => {
+            let spec = hub.terminal_spec(&session_id, shell, cols, rows).await.map_err(hub_err)?;
+            to_value(terminal::run(spec, &command).await.map_err(|e| ErrorInfo::new("terminal", e))?)
+        }
+        Command::ListMemories => {
+            let dir = hub.memory_dir();
+            let notes = tokio::task::spawn_blocking(move || codado_tools::memory::all(&dir)).await.map_err(|e| ErrorInfo::new("internal", e.to_string()))?;
+            to_value(codado_core::protocol::ListMemoriesResult { notes })
+        }
+        Command::SaveMemory { project, name, description, kind, text } => {
+            let dir = hub.memory_dir();
+            let note = codado_core::protocol::MemoryNote { project: None, name, description, kind, text, updated_at: 0 };
+            let saved = tokio::task::spawn_blocking(move || codado_tools::memory::save(&dir, project.as_deref().map(std::path::Path::new), note)).await;
+            to_value(saved.map_err(|e| ErrorInfo::new("internal", e.to_string()))?.map_err(|e| ErrorInfo::new("invalid", e))?)
+        }
+        Command::DeleteMemory { project, name } => {
+            let dir = hub.memory_dir();
+            let gone = tokio::task::spawn_blocking(move || codado_tools::memory::delete(&dir, project.as_deref().map(std::path::Path::new), &name)).await;
+            match gone.map_err(|e| ErrorInfo::new("internal", e.to_string()))?.map_err(|e| ErrorInfo::new("invalid", e))? {
+                true => Ok(json!({})),
+                false => Err(ErrorInfo::new("not_found", "there is no such note")),
+            }
+        }
+        Command::TerminalList { session_id } => to_value(codado_core::protocol::TerminalListResult {
+            terminals: match &session_id {
+                Some(id) => terminal::list(id),
+                None => tokio::task::spawn_blocking(terminal::list_busy).await.unwrap_or_default(),
+            },
+            shells: terminal::shells(),
+        }),
         Command::GetAgentGroup { session_id } => to_value(hub.get_agent_group(&session_id).await.map_err(hub_err)?),
         Command::CreateSession { cwd, model, title, effort, permission_mode, parent_id, group_id, tags } => {
             let params = NewSession { cwd, model, title, effort, permission_mode, parent_id, group_id, tags };

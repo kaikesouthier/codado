@@ -243,7 +243,8 @@ impl Tool for TaskTool {
                 continue. It cannot see this conversation, so put every needed detail in prompt. Returns at once \
                 with the agent's id; its report arrives in this session when it finishes (do not poll or sleep \
                 for it). 'explore' agents have read-only tools (research that keeps large reads out of your \
-                context); 'general' agents have every tool. Start several to work in parallel; worktree: true gives a \
+                context); 'general' agents have every tool. Start several to work in parallel, as many as the work splits into: past the \
+                limit of agents at once, the next ones wait in line and start by themselves. worktree: true gives a \
                 'general' agent its own git checkout and branch, so agents writing code never edit the same files \
                 (agent_merge takes its work afterwards). agent_read shows \
                 an agent's progress, agent_send gives it more instructions, agent_wait waits for agents, \

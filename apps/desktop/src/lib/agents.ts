@@ -100,7 +100,7 @@ export function agentActivityText(a: SessionActivity | null | undefined): string
     case 'text':
       return 'Writing';
     case 'waiting':
-      return 'Waiting for the model';
+      return a.title === 'for a free place' ? 'Waiting for a free place' : 'Waiting for the model';
     default:
       return null;
   }

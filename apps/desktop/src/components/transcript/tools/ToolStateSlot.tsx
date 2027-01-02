@@ -1,4 +1,5 @@
 import {
+  BookMarked,
   Ban,
   Bot,
   BotMessageSquare,
@@ -19,6 +20,7 @@ import {
   ImageIcon,
   ListTodo,
   ListTree,
+  Palette,
   MessageCircleQuestion,
   PencilLine,
   Search,
@@ -62,6 +64,9 @@ const ICONS: Record<string, LucideIcon> = {
   agent_manage: Brush,
   agent_delete: Trash2,
   browser: Compass,
+  canvas: Palette,
+  memory: BookMarked,
+  terminal: SquareTerminal,
   agent_merge: GitMerge,
   agent_board: StickyNote,
 };

@@ -10,7 +10,7 @@ import { Stage } from './Stage';
 export function SplitView({ main, split }: { main: SessionId; split: SessionId | null }) {
   const active = useActivePane();
   return (
-    <div className="flex min-w-0 flex-1">
+    <div className="flex min-h-0 min-w-0 flex-1">
       <Stage key="main" sessionId={main} pane="main" split={!!split} active={!split || active === 'main'} />
       {split ? <div aria-hidden className="w-px shrink-0 bg-border-subtle" /> : null}
       {split ? <Stage key="split" sessionId={split} pane="split" split active={active === 'split'} /> : null}

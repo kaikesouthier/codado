@@ -32,6 +32,9 @@ export const IPC = {
   pickFiles: 'codado:pick-files',
   readClipboardImage: 'codado:read-clipboard-image',
   readImage: 'codado:read-image',
+  /** renderer → main (invoke): the canvas pane's live page (`CodadoPreloadApi.canvasShow`) */
+  canvasShow: 'codado:canvas-show',
+  canvasVersion: 'codado:canvas-version',
   /** renderer → main (ipcRenderer.send): a path obtained from a drop (`getPathForFile`) may be uploaded */
   allowPath: 'codado:allow-path',
   notify: 'codado:notify',
@@ -455,6 +458,13 @@ export interface CodadoPreloadApi {
    * network, device or stream path) lies inside that cwd or the daemon's attachment store.
    */
   readImage(path: string, cwd?: string): Promise<LocalImageFile | null>;
+  /**
+   * The address of a design's live page for the canvas pane's sandboxed frame. Null unless `cwd` is
+   * the cwd of a session the daemon knows and the file (a page, SVG or picture) lies inside it.
+   */
+  canvasShow(path: string, cwd: string): Promise<{ url: string; version: number } | null>;
+  /** Grows when a file of that design changes; null when it is not open. */
+  canvasVersion(url: string): Promise<number | null>;
 
   notify(request: NotifyRequest): Promise<void>;
   onNotificationClick(cb: (sessionId: SessionId | null) => void): () => void;

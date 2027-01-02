@@ -1,6 +1,6 @@
 import { Copy, RotateCw } from 'lucide-react';
 import { useState } from 'react';
-import { refreshDaemonRestartPlan, restartDaemonWithHandoff, useConfig, useConnection, useDaemonRestartPlan, useJobs, useSessions } from '@/lib/api';
+import { busyTerminals, refreshDaemonRestartPlan, restartDaemonWithHandoff, useConfig, useConnection, useDaemonRestartPlan, useJobs, useSessions } from '@/lib/api';
 import type { CodadoBuildView, DaemonRestartPlan, RestartBinarySource } from '@/lib/bridge';
 import { Button, ConfirmDialog, Spinner, Tag, cx } from '../common';
 import { pushToast } from '../app/toastStore';
@@ -41,9 +41,12 @@ const SOURCE: Record<RestartBinarySource, string> = {
 };
 
 /** "3 sessions", "1 background job", "2 sessions and 1 background job" ('' when nothing runs). */
-function runningPhrase(sessions: number, jobs: number): string {
-  const parts = [sessions ? `${sessions} ${sessions === 1 ? 'session' : 'sessions'}` : '', jobs ? `${jobs} background ${jobs === 1 ? 'job' : 'jobs'}` : ''];
-  return parts.filter(Boolean).join(' and ');
+function runningPhrase(sessions: number, jobs: number, terminals = 0): string {
+  const parts = [
+    sessions ? `${sessions} ${sessions === 1 ? 'session' : 'sessions'}` : '', jobs ? `${jobs} background ${jobs === 1 ? 'job' : 'jobs'}` : '',
+    terminals ? `${terminals} terminal ${terminals === 1 ? 'command' : 'commands'}` : '',
+  ].filter(Boolean);
+  return parts.length > 2 ? `${parts[0]}, ${parts[1]} and ${parts[2]}` : parts.join(' and ');
 }
 
 /** The "from → to" of a finished restart: "0.3.0 → 0.3.1", the commits when the versions match, or the one version. */
@@ -71,6 +74,7 @@ export function RestartDaemonRow() {
   const jobs = useJobs();
   const [phase, setPhase] = useState<Phase>({ kind: 'idle' });
   const [confirm, setConfirm] = useState(false);
+  const [terminals, setTerminals] = useState(0);
   const connected = status === 'connected';
   const busy = sessions.filter((s) => s.status === 'running' || s.status === 'awaiting_permission').length;
   const runningJobs = jobs.filter((j) => j.status === 'running').length;
@@ -78,7 +82,7 @@ export function RestartDaemonRow() {
   const running = runningPhrase(busy, runningJobs);
 
   const turns = resume ? 'Running turns pause for a few seconds and continue' : 'Running turns stop and wait for you (Resume interrupted turns is off)';
-  const effects = `${turns}; background jobs that sessions started are stopped.`;
+  const effects = `${turns}; background jobs that sessions started are stopped, and your terminals close.`;
   const nowRunning = running ? ` ${running[0]!.toUpperCase()}${running.slice(1)} ${busy + runningJobs === 1 ? 'is' : 'are'} running.` : '';
 
   const run = async (from: Ready) => {
@@ -93,8 +97,10 @@ export function RestartDaemonRow() {
       void refreshDaemonRestartPlan();
     }
   };
-  const start = (from: Ready) => {
-    if (running) setConfirm(true);
+  const start = async (from: Ready) => {
+    const inTerminals = await busyTerminals();
+    setTerminals(inTerminals);
+    if (running || inTerminals) setConfirm(true);
     else void run(from);
   };
 
@@ -150,11 +156,12 @@ export function RestartDaemonRow() {
     <ConfirmDialog
       open={confirm}
       onOpenChange={setConfirm}
-      title={`Restart the daemon with ${running} running?`}
+      title={`Restart the daemon with ${runningPhrase(busy, runningJobs, terminals)} running?`}
       body={
         <>
           {busy ? (resume ? 'Their turns pause for a few seconds and continue on the new daemon. ' : 'Their turns stop and wait for you to continue them. ') : ''}
           {runningJobs ? `${runningJobs === 1 ? 'The background job is' : 'Background jobs are'} stopped. ` : ''}
+          {terminals ? `${terminals === 1 ? 'The command in your terminal ends' : 'The commands in your terminals end'}. ` : ''}
           {plan.kind === 'newer' ? `The daemon comes back on ${target}.` : `The daemon comes back on ${buildLabel(plan.running)}.`}
         </>
       }
@@ -177,7 +184,7 @@ export function RestartDaemonRow() {
           }
           className={failed ? 'flex-wrap' : undefined}
         >
-          <Button icon={<RotateCw size={14} strokeWidth={1.75} aria-hidden />} onClick={() => start(plan)}>
+          <Button icon={<RotateCw size={14} strokeWidth={1.75} aria-hidden />} onClick={() => void start(plan)}>
             {failed ? 'Try again' : 'Restart'}
           </Button>
           {failed ? <div className="basis-full">{failed}</div> : null}
@@ -221,7 +228,7 @@ export function RestartDaemonRow() {
         </div>
         {failed}
         <div>
-          <Button variant={failed ? 'secondary' : 'primary'} icon={<RotateCw size={14} strokeWidth={1.75} aria-hidden />} onClick={() => start(plan)}>
+          <Button variant={failed ? 'secondary' : 'primary'} icon={<RotateCw size={14} strokeWidth={1.75} aria-hidden />} onClick={() => void start(plan)}>
             {failed ? 'Try again' : `Restart to ${target}`}
           </Button>
         </div>

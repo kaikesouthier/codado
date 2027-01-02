@@ -140,6 +140,8 @@ function onKeyDown(e: KeyboardEvent) {
   if (document.querySelector('[role="dialog"][data-modal], [role="alertdialog"][data-modal]')) return;
   // The desktop tool is typing on the screen: its keys are not the user's.
   if (store.desktopControlRunning()) return;
+  // Alt+D and its like are the shell's while the user types in their terminal.
+  if (document.activeElement?.closest('[data-terminal]')) return;
   const r = resolveKey(e, document.activeElement, performance.now());
   if (!r) return;
   e.preventDefault();

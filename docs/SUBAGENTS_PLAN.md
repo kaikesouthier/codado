@@ -158,10 +158,14 @@ but the lead's own context is left as it is. Rules:
 It takes a while, so the tool description says to use it only when the user asks for it or the
 task depends on much of what the conversation established.
 
-Refused when `limits.max_subagents` agents of this session are running already (default 4): the
-error says to wait for one (`agent_wait`) or stop one. Spawns of one parent are serialized, so
-several `task` calls in one response (they run concurrently) cannot exceed the limit. Also refused
-at `limits.max_agent_depth`.
+At most `limits.max_subagents` agents of the session's tree run at once (default 32). One that the
+lead starts beyond it is created and waits in line: its first turn begins when another ends, first
+come first served, also after a daemon restart (agents that had begun go first). A finished agent
+given more to do (`agent_send`) does not wait in line, so for a while there can be a few more. A provider that
+answers 429 or is away is waited for from an agent's first request on, if it has answered its lead. An agent's own `task` call beyond it is refused (the
+error says to wait for one or stop one): the caller keeps its place while it waits, so a full group
+could otherwise wait for itself. Spawns of one tree are serialized. Also refused at
+`limits.max_agent_depth`.
 
 ### `agent_read`
 
@@ -284,7 +288,7 @@ messages it shortens (`agent-<id>-messages-<first>-<last>-<chars>.md`, in the re
 lead in full.
 
 **Wake:** a queued report starts a parent turn when the parent is idle, the agent was
-`spawned_by: "model"`, and the parent's wake budget allows it: `limits.agent_wakes` (default 64)
+`spawned_by: "model"`, and the parent's wake budget allows it: `limits.agent_wakes` (default 200)
 report-started turns per user message (the counter resets when a user message arrives; stored in
 the parent's meta so a restart does not reset it). Out of budget, the report waits like a
 normal note and the parent says so in a notice. The budget is a loop bound, not a work bound: a
@@ -316,7 +320,7 @@ the next daemon, which delivers reports still due when it starts (`agents::repor
 - **Stop:** stopping a session stops its whole subtree of agents (one kill switch; Esc). Since
   2026-12-01 the Stop button asks while agents run: `abort { keep_agents: true }` stops only the
   session, its agents keep working and their reports wait for the user's next message.
-- **Limits:** `limits.max_subagents` (running agents per parent, default 4),
+- **Limits:** `limits.max_subagents` (running agents per session tree, default 32; the lead's extra agents wait in line),
   `limits.max_agent_depth` (default 1: agents cannot start agents), `limits.agent_wakes`
   (default 64). The parent's cost shown to users includes its agents (clients sum
   `usage.cost_usd` over the session and its children).

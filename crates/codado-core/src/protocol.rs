@@ -350,6 +350,82 @@ pub enum Command {
         session_id: SessionId,
         popped: bool,
     },
+    /// Opens a terminal of the user's in the session's folder → [`TerminalInfo`]. `shell`:
+    /// `powershell`, `bash` or `cmd` (default: the computer's usual one). It runs in the daemon,
+    /// so it outlives the window. Optional, like every `terminal_*` command.
+    TerminalOpen {
+        session_id: SessionId,
+        #[serde(default)]
+        shell: Option<String>,
+        cols: u16,
+        rows: u16,
+    },
+    /// The notes of the `memory` tool, about the user and every project → [`ListMemoriesResult`].
+    ListMemories,
+    /// Writes a note (one of the same name is replaced) → [`MemoryNote`]. `project`: the folder it is
+    /// about as `list_memories` names it; none: the user.
+    SaveMemory {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        name: String,
+        description: String,
+        kind: MemoryKind,
+        text: String,
+    },
+    /// Deletes a note → `{}`.
+    DeleteMemory {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        name: String,
+    },
+    /// The session's terminals and the shells this computer has → [`TerminalListResult`]. Without a
+    /// session: every terminal in which something runs (a daemon restart ends it).
+    TerminalList {
+        #[serde(default)]
+        session_id: Option<SessionId>,
+    },
+    /// Shows a terminal to this connection: `terminal_output` events, first what it printed so
+    /// far (`replay`), then live → [`TerminalInfo`]. Each is acknowledged with `terminal_ack`.
+    TerminalAttach {
+        terminal_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    /// Stops showing a terminal (`null`: every one) to this connection → `{}`.
+    TerminalDetach {
+        #[serde(default)]
+        terminal_id: Option<String>,
+    },
+    /// The client drew the output up to `offset` → `{}`. Only so much is sent ahead of this.
+    TerminalAck {
+        terminal_id: String,
+        offset: u64,
+    },
+    /// What the user typed → `{}`.
+    TerminalInput {
+        terminal_id: String,
+        data: String,
+    },
+    TerminalResize {
+        terminal_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    /// Ends a terminal and what runs in it → `{}`.
+    TerminalClose {
+        terminal_id: String,
+    },
+    /// Runs a command the user clicked Run on, in one of the session's terminals that waits at an
+    /// empty prompt of that shell, or in a new one (never into a program that runs, nor after
+    /// something half typed) → [`TerminalInfo`] of the terminal used.
+    TerminalRun {
+        session_id: SessionId,
+        command: String,
+        #[serde(default)]
+        shell: Option<String>,
+        cols: u16,
+        rows: u16,
+    },
     /// MCP servers (see `docs/MCP_PLAN.md`) → [`crate::mcp::ListMcpServersResult`]: the user's
     /// and, with `cwd`, the servers of that directory's project (`.mcp.json`). Every MCP command
     /// is optional for clients: an older daemon answers `unknown_command`.
@@ -719,6 +795,18 @@ impl Command {
             Self::BrowserViewAck { .. } => "browser_view_ack",
             Self::BrowserInput { .. } => "browser_input",
             Self::BrowserWindow { .. } => "browser_window",
+            Self::TerminalOpen { .. } => "terminal_open",
+            Self::TerminalList { .. } => "terminal_list",
+            Self::ListMemories => "list_memories",
+            Self::SaveMemory { .. } => "save_memory",
+            Self::DeleteMemory { .. } => "delete_memory",
+            Self::TerminalAttach { .. } => "terminal_attach",
+            Self::TerminalDetach { .. } => "terminal_detach",
+            Self::TerminalAck { .. } => "terminal_ack",
+            Self::TerminalInput { .. } => "terminal_input",
+            Self::TerminalResize { .. } => "terminal_resize",
+            Self::TerminalClose { .. } => "terminal_close",
+            Self::TerminalRun { .. } => "terminal_run",
             Self::ListMcpServers { .. } => "list_mcp_servers",
             Self::AddMcpServer { .. } => "add_mcp_server",
             Self::UpdateMcpServer { .. } => "update_mcp_server",
@@ -1140,6 +1228,94 @@ pub struct RevealBrowserLoginResult {
 pub struct ScreenPoint {
     pub x: f64,
     pub y: f64,
+}
+
+/// A terminal of the user's (`terminal_open`), running in the daemon.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TerminalInfo {
+    /// `term_1`, `term_2`…
+    pub id: String,
+    pub session_id: SessionId,
+    /// `powershell`, `bash`, `cmd` or `sh`.
+    pub shell: String,
+    /// The shell's name for people: `PowerShell`, `Git Bash`.
+    pub label: String,
+    /// The title the running program set, if any.
+    pub title: String,
+    /// The folder it was opened in.
+    pub cwd: String,
+    pub running: bool,
+    /// Once it ended.
+    pub exit_code: Option<i64>,
+}
+
+/// What a note of the `memory` tool is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryKind {
+    Decision,
+    Preference,
+    Lesson,
+    /// Where something is. Also what a newer daemon's kind reads as.
+    #[default]
+    #[serde(other)]
+    Reference,
+}
+
+impl MemoryKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Decision => "decision",
+            Self::Preference => "preference",
+            Self::Lesson => "lesson",
+            Self::Reference => "reference",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        [Self::Decision, Self::Preference, Self::Lesson, Self::Reference].into_iter().find(|k| k.as_str() == s.trim())
+    }
+}
+
+/// A note of the `memory` tool.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MemoryNote {
+    /// The project's folder; none: about the user, in every project.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    pub name: String,
+    /// One line: what sessions see of it until they read it.
+    pub description: String,
+    pub kind: MemoryKind,
+    pub text: String,
+    /// ms since the epoch.
+    pub updated_at: i64,
+}
+
+/// `result` of `list_memories`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ListMemoriesResult {
+    pub notes: Vec<MemoryNote>,
+}
+
+/// A shell this computer has (`terminal_list`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TerminalShell {
+    pub id: String,
+    pub label: String,
+}
+
+/// `result` of `terminal_list`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TerminalListResult {
+    pub terminals: Vec<TerminalInfo>,
+    /// The first is the default.
+    pub shells: Vec<TerminalShell>,
 }
 
 /// One of a session's browser tabs (`browser_view_state`).
@@ -2715,6 +2891,25 @@ pub enum Event {
     BrowserViewState {
         state: BrowserViewState,
     },
+    /// What a terminal printed (base64 bytes), to the connections that attached it only. `offset`:
+    /// where it ends in all the terminal printed (`terminal_ack` takes it). `reset`: it does not
+    /// continue what came before, clear first. `replay`: printed before the client attached;
+    /// what the emulator would answer to it must not be sent.
+    TerminalOutput {
+        terminal_id: String,
+        data: String,
+        offset: u64,
+        #[serde(default)]
+        reset: bool,
+        #[serde(default)]
+        replay: bool,
+    },
+    /// A terminal opened, got another title, or ended. `closed`: it is gone. Sent to every client.
+    TerminalState {
+        terminal: TerminalInfo,
+        #[serde(default)]
+        closed: bool,
+    },
     /// A call met codado's safety limits: it was refused, asked about (in the ask modes, or in
     /// `auto` with `auto_waits`), or ran with a note. Sent to every client, so the app can tell
     /// the user even when the session is not open (an unattended `auto` session gets the note).
@@ -2765,7 +2960,13 @@ impl Event {
             Self::Notice { session_id, .. } => session_id.as_ref(),
             Self::BrowserFrame { session_id, .. } => Some(session_id),
             Self::BrowserViewState { state } => state.session_id.as_ref(),
-            Self::ModelsUpdated { .. } | Self::ProviderStatus { .. } | Self::ConfigUpdated { .. } | Self::McpStatus { .. } | Self::Unknown => None,
+            Self::TerminalState { terminal, .. } => Some(&terminal.session_id),
+            Self::ModelsUpdated { .. }
+            | Self::ProviderStatus { .. }
+            | Self::ConfigUpdated { .. }
+            | Self::McpStatus { .. }
+            | Self::TerminalOutput { .. }
+            | Self::Unknown => None,
         }
     }
 
@@ -2789,6 +2990,7 @@ impl Event {
                 | Self::SafetyHit { .. }
                 | Self::McpStatus { .. }
                 | Self::AgentLink { .. }
+                | Self::TerminalState { .. }
         ) || matches!(self, Self::Notice { session_id: None, .. })
     }
 
@@ -2810,6 +3012,8 @@ impl Event {
                 | Self::ModelsUpdated { .. }
                 | Self::BrowserFrame { .. }
                 | Self::BrowserViewState { .. }
+                | Self::TerminalOutput { .. }
+                | Self::TerminalState { .. }
                 | Self::McpStatus { .. }
                 | Self::Unknown
         )
@@ -2842,6 +3046,8 @@ impl Event {
             Self::WatchStatus { .. } => "watch_status",
             Self::BrowserFrame { .. } => "browser_frame",
             Self::BrowserViewState { .. } => "browser_view_state",
+            Self::TerminalOutput { .. } => "terminal_output",
+            Self::TerminalState { .. } => "terminal_state",
             Self::SafetyHit { .. } => "safety_hit",
             Self::McpStatus { .. } => "mcp_status",
             Self::AgentLink { .. } => "agent_link",

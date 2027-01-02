@@ -4,7 +4,7 @@
  * the TUI and the CLI) and "This app" (saved on this computer). A search matches rows on every
  * page; providers, search engines and shortcuts are added at runtime by name.
  */
-import { Bell, Blocks, Box, Compass, Earth, Keyboard, MonitorCog, Palette, Plug, Server, ShieldCheck, type LucideIcon } from 'lucide-react';
+import { Bell, Blocks, BookMarked, Box, Compass, Earth, Keyboard, MonitorCog, Palette, Plug, Server, ShieldCheck, type LucideIcon } from 'lucide-react';
 import type { SettingsSection } from '../app/route';
 import type { SettingsScope } from './SettingsCard';
 
@@ -25,6 +25,7 @@ export const SETTINGS_PAGES: readonly SettingsPageDef[] = [
   { id: 'desktop', label: 'Desktop control', icon: MonitorCog, scope: 'shared', purpose: 'The desktop tool: models see and operate the apps on this computer with screenshots, mouse and keyboard.' },
   { id: 'mcp', label: 'MCP servers', icon: Blocks, scope: 'shared', purpose: "Model Context Protocol servers whose tools your sessions can use. Secret values stay in the daemon's .env." },
   { id: 'defaults', label: 'Session defaults', icon: Box, scope: 'shared', purpose: 'What a new session starts with. Each session can change its own.' },
+  { id: 'memory', label: 'Memory', icon: BookMarked, scope: 'shared', purpose: 'Notes your sessions keep for later ones: decisions, what you prefer, lessons learned. Saved on this computer.' },
   { id: 'safety', label: 'Safety', icon: ShieldCheck, scope: 'shared', purpose: 'Hard limits on what any session may do, in every mode, Auto included. Only you change them; the agent cannot.' },
   { id: 'daemon', label: 'Daemon & about', icon: Server, scope: 'shared', purpose: 'The background service that runs your sessions, and the versions installed.' },
   { id: 'appearance', label: 'Appearance', icon: Palette, scope: 'app', purpose: 'Theme, text and window.' },
@@ -76,6 +77,8 @@ export const SETTINGS_ROWS: readonly SettingsRowEntry[] = [
   { section: 'defaults', row: 'default-model', label: 'Model', help: 'Used by New session and codado run', keywords: 'default model new session' },
   { section: 'defaults', row: 'default-effort', label: 'Reasoning effort', help: 'Only the levels this model has', keywords: 'thinking effort default' },
   { section: 'defaults', row: 'permission-mode', label: 'Permission mode', help: 'What new sessions may do without asking you first', keywords: 'permissions auto accept edits ask before writes read-only risky allow rules' },
+  { section: 'memory', row: 'memory-enabled', label: 'Memory', help: 'Sessions save notes and see the ones from before', keywords: 'remember memories notes decisions preferences lessons forget context' },
+  { section: 'memory', row: 'memory-add', label: 'Add a note', help: 'Something every session should know', keywords: 'remember memory note about me project' },
   { section: 'safety', row: 'safety-download-run', label: 'Download and run', help: 'curl | sh, iex (iwr …), running a downloaded program', keywords: 'safety limits hard curl pipe shell lolbin remote' },
   { section: 'safety', row: 'safety-install', label: 'Installing software', help: 'System packages, global installs, programs on the PATH', keywords: 'safety limits apt brew winget choco npm global pip' },
   { section: 'safety', row: 'safety-new-dependency', label: 'New dependency', help: 'A package added to the project by name', keywords: 'safety typosquatting npm add cargo add pip install package' },

@@ -137,7 +137,9 @@ impl Tool for WriteTool {
         if let (Some(history), Some(edit)) = (&ctx.history, res.edit.take()) {
             history.record(edit).await;
         }
-        res.into_output(&path)
+        let mut out = res.into_output(&path);
+        out.content.push_str(crate::canvas::reminder(&ctx.session_id, &path));
+        out
     }
 }
 

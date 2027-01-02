@@ -93,7 +93,7 @@ export class FrameQueue {
 }
 
 /** The pane's width handle: drag, or arrow keys, on the pane's left edge. */
-function ResizeHandle({ width, onWidth }: { width: number; onWidth: (w: number, done: boolean) => void }) {
+export function ResizeHandle({ width, onWidth, label = 'Resize the browser pane' }: { label?: string; width: number; onWidth: (w: number, done: boolean) => void }) {
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
     e.preventDefault();
@@ -123,7 +123,7 @@ function ResizeHandle({ width, onWidth }: { width: number; onWidth: (w: number, 
     <div
       role="separator"
       aria-orientation="vertical"
-      aria-label="Resize the browser pane"
+      aria-label={label}
       aria-valuenow={width}
       aria-valuemin={PANE_MIN_W}
       tabIndex={0}

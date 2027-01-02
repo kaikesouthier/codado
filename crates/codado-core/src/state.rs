@@ -167,6 +167,8 @@ impl SessionView {
             | Event::ConfigUpdated { .. }
             | Event::BrowserFrame { .. }
             | Event::BrowserViewState { .. }
+            | Event::TerminalOutput { .. }
+            | Event::TerminalState { .. }
             // A notification: the call's own output carries the report.
             | Event::SafetyHit { .. }
             | Event::McpStatus { .. }

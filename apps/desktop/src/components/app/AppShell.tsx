@@ -2,6 +2,8 @@ import { useActiveSessionId, useAppSettings, useSplitSessionId } from '@/lib/api
 import { BrowserPane } from '../browser/BrowserPane';
 import { Button } from '../common';
 import { toggleBrowserPane, useBrowserAutoOpen, useBrowserPaneOpen } from '../browser/paneState';
+import { CanvasPane } from '../canvas/CanvasPane';
+import { toggleCanvasPane, useCanvasAutoOpen, useCanvasPaneOpen } from '../canvas/canvasState';
 import { HomeView } from '../empty/HomeView';
 import { Header } from '../header/Header';
 import { Inspector } from '../inspector/Inspector';
@@ -9,6 +11,8 @@ import { SettingsNav } from '../settings/SettingsNav';
 import { SettingsPage } from '../settings/SettingsPage';
 import { Rail } from '../sidebar/Rail';
 import { Sidebar } from '../sidebar/Sidebar';
+import { TerminalPanel } from '../terminal/TerminalPanel';
+import { useTerminalPanelOpen } from '../terminal/terminalState';
 import { StatusBar } from '../statusbar/StatusBar';
 import { ConnectionBanner } from './ConnectionBanner';
 import { ErrorBoundary } from './ErrorBoundary';
@@ -47,6 +51,11 @@ export function AppShell() {
   // The browser pane (Settings › Browser › "Show the browser": In the app) follows the focused session.
   const browserOpen = useBrowserPaneOpen();
   useBrowserAutoOpen(focused);
+  // What the agent designs (Ctrl+Shift+D), in the same place as the browser.
+  const canvasOpen = useCanvasPaneOpen();
+  useCanvasAutoOpen(focused);
+  // The user's terminals (Ctrl+`), under the focused session's conversation.
+  const terminalOpen = useTerminalPanelOpen();
   const showBrowser = !!focused && browserOpen && settings.browserPane !== 'window';
 
   return (
@@ -63,7 +72,10 @@ export function AppShell() {
             </ErrorBoundary>
             <ConnectionBanner />
             <div className="relative flex min-h-0 flex-1">
-              {showSession ? <SplitView main={activeId} split={splitId} /> : <HomeView />}
+              <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+                {showSession ? <SplitView main={activeId} split={splitId} /> : <HomeView />}
+                {focused && terminalOpen ? <TerminalPanel sessionId={focused} /> : null}
+              </div>
               {showBrowser ? (
                 <ErrorBoundary
                   name="browser"
@@ -83,6 +95,27 @@ export function AppShell() {
                   )}
                 >
                   <BrowserPane sessionId={focused} reserve={inspector.docked ? 400 + 304 : 400} onClose={() => toggleBrowserPane(false)} />
+                </ErrorBoundary>
+              ) : null}
+              {focused && canvasOpen && !showBrowser ? (
+                <ErrorBoundary
+                  name="canvas"
+                  resetKey={focused}
+                  fallback={(_e, reset) => (
+                    <aside aria-label="Canvas" className="flex w-80 shrink-0 flex-col items-center justify-center gap-3 border-l border-border-subtle bg-app p-6 text-center text-sm text-fg-2">
+                      The canvas stopped working.
+                      <span className="flex gap-2">
+                        <Button size="sm" onClick={reset}>
+                          Try again
+                        </Button>
+                        <Button size="sm" variant="ghost" onClick={() => toggleCanvasPane(false)}>
+                          Close
+                        </Button>
+                      </span>
+                    </aside>
+                  )}
+                >
+                  <CanvasPane key={focused} sessionId={focused} reserve={inspector.docked ? 400 + 304 : 400} onClose={() => toggleCanvasPane(false)} />
                 </ErrorBoundary>
               ) : null}
               {focused && inspector.docked ? <Inspector sessionId={focused} mode="docked" /> : null}

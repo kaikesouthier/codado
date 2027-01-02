@@ -208,7 +208,7 @@ pub(crate) fn digest(st: &SessionState, secrets: &[String]) -> Option<String> {
     blocks.reverse();
     let mut out = String::new();
     if let Some(c) = &compaction {
-        out.push_str(&format!("<earlier_summary>\n{}\n</earlier_summary>\n", clip_end(&c.checkpoint, SUMMARY_MAX_CHARS)));
+        out.push_str(&format!("<earlier_summary>\n{}\n</earlier_summary>\n", clip_end(crate::documents::split(&c.checkpoint).0, SUMMARY_MAX_CHARS)));
     }
     if !blocks.is_empty() {
         out.push_str(&format!("<recent_messages>\n{}\n</recent_messages>\n", blocks.join("\n\n")));

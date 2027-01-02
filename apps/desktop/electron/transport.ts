@@ -100,6 +100,8 @@ interface Socket {
   browserClaim: string | null;
   /** The renderer asked this connection for a `browser_view` (frames flow until it stops it). */
   rendererView?: boolean;
+  /** The renderer attached terminals on this connection (their output flows until it detaches). */
+  rendererTerminals?: boolean;
 }
 
 const MAX_ROUTES = 20_000;
@@ -259,7 +261,10 @@ export class DaemonLink {
     });
     port.start();
     if (previous || this.subscriptions.size > 0) this.dropSubscriptions();
-    if (previous) this.dropBrowserView();
+    if (previous) {
+      this.dropBrowserView();
+      this.dropTerminals();
+    }
     batcher.control({ t: 'status', status: this.status, info: this.info });
     this.start();
   }
@@ -690,6 +695,7 @@ export class DaemonLink {
     }
     this.routes.set(wire, { kind: 'renderer', gen: this.portGen, rid: head.id, type: head.type, sessionId: head.sessionId });
     if (head.type === 'browser_view') sock.rendererView = true;
+    if (head.type === 'terminal_attach') sock.rendererTerminals = true;
     if (head.sessionId) {
       if (head.type === 'subscribe') this.subscriptions.add(head.sessionId);
       else this.subscriptions.delete(head.sessionId);
@@ -738,6 +744,14 @@ export class DaemonLink {
     this.subscriptions.clear();
     if (!sock || !sock.gateOpen) return;
     for (const sid of sids) void this.ownRequest(sock, { type: 'unsubscribe', session_id: sid }, 5_000);
+  }
+
+  /** The same for the terminals it showed. */
+  private dropTerminals(): void {
+    const sock = this.sock;
+    if (!sock?.rendererTerminals) return;
+    sock.rendererTerminals = false;
+    if (sock.gateOpen) void this.ownRequest(sock, { type: 'terminal_detach', terminal_id: null }, 5_000);
   }
 
   /** A reloaded renderer never stopped the browser view its predecessor started: stop it. */

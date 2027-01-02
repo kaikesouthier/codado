@@ -11,7 +11,7 @@ use crate::access::{WalkFilter, network_path_error};
 use crate::args::{normalize_args, parse_args};
 use crate::file_outline::{is_return_type, is_type_body, joined_lines, paren_balance, strip_line_comment, type_head};
 use crate::fsutil::{decode_text, display_relative, not_found_message};
-use crate::grep::{walk_builder, walk_share};
+use crate::grep::{SEARCH_TIME, read_share, walk_builder};
 use crate::text::{cut_line, truncate_middle};
 use crate::{PermissionInfo, Tool, ToolCtx, ToolKind};
 use async_trait::async_trait;
@@ -236,10 +236,12 @@ impl Job {
         let stopped = AtomicBool::new(false);
         let too_large = AtomicUsize::new(0);
         let mut wb = walk_builder(&self.root, false, false, self.walk.clone());
-        let share = walk_share();
+        let share = read_share();
         wb.threads(share.threads);
+        let started = std::time::Instant::now();
+        let out_of_time = AtomicBool::new(false);
         wb.build_parallel().run(|| {
-            let (hits, stopped, too_large) = (&hits, &stopped, &too_large);
+            let (hits, stopped, too_large, out_of_time) = (&hits, &stopped, &too_large, &out_of_time);
             let job = &self;
             Box::new(move |entry| {
                 if job.cancel.is_cancelled() || stopped.load(Ordering::Relaxed) {
@@ -257,6 +259,10 @@ impl Job {
                     None if root_is_file => Lang::Other,
                     None => return WalkState::Continue,
                 };
+                if started.elapsed() > SEARCH_TIME {
+                    out_of_time.store(true, Ordering::Relaxed);
+                    return WalkState::Quit;
+                }
                 if entry.metadata().is_ok_and(|m| m.len() > MAX_FILE_BYTES) {
                     too_large.fetch_add(1, Ordering::Relaxed);
                     return WalkState::Continue;
@@ -294,7 +300,15 @@ impl Job {
         hits.sort_by(|a, b| a.file.cmp(&b.file).then(a.line.cmp(&b.line)));
         let stopped = stopped.load(Ordering::Relaxed);
         let too_large = too_large.load(Ordering::Relaxed);
-        self.report(&hits, stopped, too_large)
+        let mut out = self.report(&hits, stopped, too_large);
+        if out_of_time.load(Ordering::Relaxed) {
+            let _ = write!(
+                out.content,
+                "\n[INCOMPLETE: stopped after {} seconds, so there can be more; name a subfolder with path, or search again: files already searched open faster]",
+                SEARCH_TIME.as_secs()
+            );
+        }
+        out
     }
 
     fn report(&self, hits: &[SymbolMatch], stopped: bool, too_large: usize) -> ToolOutput {

@@ -432,6 +432,17 @@ impl HubInner {
     }
 
     /// The tool set of `session` (see `agents::Profiles::for_session`).
+    /// The index of the notes for a session in `cwd` whose tool set has `memory` (`has_tool`), as its
+    /// context carries it. `None` without notes, or when the user turned memory off.
+    pub(crate) async fn memory_block(&self, cwd: &str, has_tool: bool) -> Option<String> {
+        if !has_tool || !self.config().memory.enabled {
+            return None;
+        }
+        let (dir, cwd) = (self.data_dir.clone(), PathBuf::from(cwd));
+        let index = tokio::task::spawn_blocking(move || codado_tools::MemoryStore::new(&dir, &cwd).index()).await.ok()??;
+        Some(crate::prompt::render_memory(&index))
+    }
+
     pub(crate) fn profile_for(&self, session: &Session) -> Arc<crate::agents::ToolProfile> {
         let config = self.config();
         let opt = crate::agents::OptIn { desktop: config.desktop.enabled, browser: config.browser.enabled };
@@ -614,6 +625,8 @@ impl HubInner {
         let worktree = self.agents.take_worktree(id);
         let agents = self.agents.remove(id);
         self.jobs.kill_session_jobs(id).await;
+        codado_tools::terminal::close_session(id);
+        codado_tools::canvas::forget_session(id);
         if let Some((wt, description)) = worktree {
             // Its jobs are stopped: nothing runs in the worktree any more.
             let agent = id.clone();
@@ -764,6 +777,8 @@ impl HubInner {
         // The desktop indicator goes with the daemon (the turns that showed it ended above).
         codado_tools::desktop::shutdown();
         codado_tools::browser::shutdown().await;
+        codado_tools::terminal::shutdown();
+        codado_tools::canvas::shutdown().await;
         // MCP servers close with the daemon (a live upgrade starts them again, lazily).
         self.mcp.shutdown().await;
         if let Err(e) = self.store.flush().await {
@@ -1043,6 +1058,28 @@ impl SessionHub {
                 o
             })
             .await
+    }
+
+    /// codado's data folder, which holds the notes of the `memory` tool.
+    pub(crate) fn memory_dir(&self) -> PathBuf {
+        self.inner.data_dir.clone()
+    }
+
+    /// Where a terminal of session `id` opens; its changes go to every client.
+    pub(crate) async fn terminal_spec(&self, id: &SessionId, shell: Option<String>, cols: u16, rows: u16) -> HubResult<codado_tools::terminal::OpenSpec> {
+        let session = self.session_row(id).await?;
+        let bus = self.inner.bus.clone();
+        Ok(codado_tools::terminal::OpenSpec {
+            session: id.clone(),
+            cwd: session.cwd.into(),
+            shell,
+            cols,
+            rows,
+            config: self.inner.config().shell.clone(),
+            listener: Arc::new(move |terminal, closed| {
+                bus.emit(Event::TerminalState { terminal, closed });
+            }),
+        })
     }
 
     /// `get_agent_group`: the group `id` belongs to, its board and recent links.

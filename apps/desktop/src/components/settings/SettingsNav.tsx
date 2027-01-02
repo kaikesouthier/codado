@@ -25,7 +25,7 @@ export const SETTINGS_FOCUS_TITLE_KEY = 'app:settings-focus-title';
 /**
  * Settings nav in the sidebar column (DESIGN.md §6.19): Back to sessions · Esc, then two groups
  * named for who a setting applies to: Every client (Providers, Web search, Browser, Desktop
- * control, MCP servers, Session defaults, Safety, Daemon & about) and This app (Appearance,
+ * control, MCP servers, Session defaults, Memory, Safety, Daemon & about) and This app (Appearance,
  * Notifications, Keyboard). One trailing hint at most:
  * Providers "1 issue", Daemon & about "Not connected", "Update ready" or "Update available". While a search runs, pages
  * without a match dim and no item is current. Up / Down move between items.

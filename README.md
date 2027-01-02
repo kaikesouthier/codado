@@ -81,6 +81,10 @@ and it keeps going. Open it again, anywhere, and it is all there, live.
   </tr>
 </table>
 
+**New in 0.9:** agents see the pages and posters they design, live beside the chat. Your own terminal sits
+under it, with a Run button on the commands they give you. And they remember: decisions and preferences
+carry over to the next session, and your project's rules come back when a long chat is summarized.
+
 It also brings [any MCP server's tools](docs/GUIDE.md#mcp-servers), with a cloned project's servers off
 until you approve them.
 

@@ -863,7 +863,7 @@ async fn start(spec: &LaunchSpec) -> Result<Arc<Browser>, String> {
     let profile = spec.profile.clone();
     let log = spec.log.clone();
     let (headless, offline, insecure) = (spec.headless, spec.offline, spec.insecure);
-    let launched = tokio::task::spawn_blocking(move || launch::launch(&exe, &profile, headless, offline, insecure, &log, Arc::new(move |e| on_event(&h, e))))
+    let launched = tokio::task::spawn_blocking(move || launch::launch(&exe, &profile, headless, offline, insecure, &log, None, Arc::new(move |e| on_event(&h, e))))
         .await
         .map_err(|e| format!("Error: could not start the browser: {e}"))??;
     let _ = hub.conn.set(Arc::downgrade(&launched.conn));

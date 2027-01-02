@@ -244,6 +244,8 @@ pub struct ToolCtx {
     pub mode: codado_core::PermissionMode,
     /// Keeps what `write` and `edit` replace, for rewinding (`None`: nothing is kept).
     pub history: Option<Arc<dyn FileHistory>>,
+    /// The notes the `memory` tool keeps (`None`: the user turned them off).
+    pub memory: Option<crate::memory::MemoryStore>,
     /// The images of the conversation the model is sent, as the call started (filled for
     /// `desktop` calls): `desktop` sends only the changed part of a window while the full image
     /// that part belongs to is surely still among them.

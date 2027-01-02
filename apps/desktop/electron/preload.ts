@@ -25,12 +25,16 @@ contextBridge.executeInMainWorld({
   },
 });
 
+// Frames of this window (the canvas's designs, and frames of theirs) get that fence and nothing else.
+const inFrame = process.isMainFrame === false;
+
 // Main answers null to a frame it does not trust (a foreign origin, the error page that replaces
 // the app after a failed load): such a page gets no `window.codado` at all.
-const boot = ipcRenderer.sendSync(IPC.bootInfo) as PreloadBootInfo | null;
+const boot = inFrame ? null : (ipcRenderer.sendSync(IPC.bootInfo) as PreloadBootInfo | null);
 
 // main → preload: the daemon port; hand it to the page (Electron's documented pattern).
 ipcRenderer.on(IPC.daemonPort, (e) => {
+  if (inFrame) return;
   window.postMessage(DAEMON_PORT_MESSAGE, window.location.origin === 'null' ? '*' : window.location.origin, e.ports);
 });
 
@@ -100,6 +104,8 @@ function buildApi(boot: PreloadBootInfo): ShellApi {
       return p;
     },
     readClipboardImage: () => invoke(IPC.readClipboardImage),
+    canvasShow: (path, cwd) => invoke(IPC.canvasShow, path, cwd),
+    canvasVersion: (url) => invoke(IPC.canvasVersion, url),
     readImage: async (path, cwd) => {
       const res = await invoke<{ mime: string; bytes: Uint8Array; path?: string } | null>(IPC.readImage, path, cwd);
       if (!res) return null;

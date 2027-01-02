@@ -21,6 +21,9 @@ const RATE_WINDOW: Duration = Duration::from_secs(1);
 /// Characters per token, for the rate estimate (the TUI uses the same).
 const CHARS_PER_TOKEN: f64 = 4.0;
 
+/// The title of a `waiting` activity while an agent waits for a place among the running ones.
+pub(crate) const FOR_A_PLACE: &str = "for a free place";
+
 #[derive(Clone, Debug, PartialEq)]
 struct Payload {
     kind: ActivityKind,
@@ -87,6 +90,11 @@ impl Activity {
     pub fn step_started(&mut self) {
         self.step += 1;
         self.set(ActivityKind::Waiting, None, None);
+    }
+
+    /// An agent's turn has not started: as many agents as may run are running.
+    pub fn waiting_for_place(&mut self) {
+        self.set(ActivityKind::Waiting, None, Some(FOR_A_PLACE.to_owned()));
     }
 
     fn set(&mut self, kind: ActivityKind, tool: Option<String>, title: Option<String>) {

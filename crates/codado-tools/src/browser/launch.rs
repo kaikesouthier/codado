@@ -285,13 +285,15 @@ pub(crate) struct Launched {
     pub process: Process,
 }
 
-/// Starts the browser at `exe` on `profile`, its output going to `log`.
-pub(crate) fn launch(exe: &Path, profile: &Path, headless: bool, offline: bool, insecure: bool, log: &Path, on_event: EventHandler) -> Result<Launched, String> {
+/// Starts the browser at `exe` on `profile`, its output going to `log`, with one more switch (`extra`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch(exe: &Path, profile: &Path, headless: bool, offline: bool, insecure: bool, log: &Path, extra: Option<String>, on_event: EventHandler) -> Result<Launched, String> {
     std::fs::create_dir_all(profile).map_err(|e| format!("Error: could not create the browser profile folder {}: {e}", profile.display()))?;
     if let Some(dir) = log.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let args = flags(profile, headless, offline, insecure);
+    let mut args = flags(profile, headless, offline, insecure);
+    args.extend(extra);
     let (reader, writer, process) = spawn(exe, &args, log).map_err(|e| format!("Error: could not start {}: {e}", exe.display()))?;
     let conn = Connection::new(reader, writer, on_event);
     Ok(Launched { conn, process })

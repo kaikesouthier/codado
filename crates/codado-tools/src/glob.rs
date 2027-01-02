@@ -18,7 +18,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 use tokio_util::sync::CancellationToken;
 
 pub struct GlobTool;
@@ -43,8 +43,9 @@ const ALIASES: &[(&str, &str)] = &[
     ("all", "include_ignored"),
 ];
 
-/// Ignored files scanned when looking for a hint after a search found nothing.
-const IGNORED_HINT_SCAN: usize = 100_000;
+/// Longest a search that found nothing looks among the ignored files for a hint. Build output and
+/// installed packages are most of many projects, and the hint is only a courtesy.
+const IGNORED_HINT_TIME: Duration = Duration::from_millis(700);
 
 fn schema() -> Value {
     json!({
@@ -326,22 +327,28 @@ fn glob_blocking(
 }
 
 fn count_ignored_matches(base: &Path, matcher: &GlobMatcher, cancel: &CancellationToken, filter: &WalkFilter) -> usize {
-    let mut n = 0;
-    let mut scanned = 0;
-    for entry in walk_builder(base, true, true, filter.clone()).build() {
-        scanned += 1;
-        if scanned > IGNORED_HINT_SCAN || cancel.is_cancelled() {
-            break;
-        }
-        let Ok(entry) = entry else { continue };
-        if entry.file_type().is_some_and(|t| t.is_file())
-            && let Ok(rel) = entry.path().strip_prefix(base)
-            && matcher.is_match(rel)
-        {
-            n += 1;
-        }
-    }
-    n
+    let n = AtomicUsize::new(0);
+    let until = Instant::now() + IGNORED_HINT_TIME;
+    let mut wb = walk_builder(base, true, true, filter.clone());
+    let share = walk_share();
+    wb.threads(share.threads);
+    wb.build_parallel().run(|| {
+        let n = &n;
+        Box::new(move |entry| {
+            if cancel.is_cancelled() || Instant::now() > until {
+                return WalkState::Quit;
+            }
+            if let Ok(entry) = entry
+                && entry.file_type().is_some_and(|t| t.is_file())
+                && let Ok(rel) = entry.path().strip_prefix(base)
+                && matcher.is_match(rel)
+            {
+                n.fetch_add(1, Ordering::Relaxed);
+            }
+            WalkState::Continue
+        })
+    });
+    n.into_inner()
 }
 
 #[cfg(test)]

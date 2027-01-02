@@ -17,6 +17,7 @@ import {
   KeyRound,
   Moon,
   PanelLeft,
+  Palette,
   PanelRight,
   Pencil,
   RotateCw,
@@ -28,6 +29,7 @@ import {
   Undo2,
   Zap,
   type LucideIcon,
+  SquareTerminal,
 } from 'lucide-react';
 import { setAppSettings, setUnread, type SessionCounts } from '@/lib/api';
 import type { AppSettings } from '@/lib/bridge';
@@ -36,6 +38,9 @@ import { setUiValue } from '@/lib/uiState';
 import { copyLastAssistantMessage, cycleEffort, jumpToNextNeedsYou, jumpToNextUnread, newSessionInCurrentProject, newSessionInFolder, requestStop, toggleSplit } from '../app/GlobalShortcuts';
 import { toggleInspector } from '../app/layout';
 import { toggleBrowserPane } from '../browser/paneState';
+import { toggleCanvasPane } from '../canvas/canvasState';
+import { toggleTerminalPanel } from '../terminal/terminalState';
+import { store } from '@/lib/store/store';
 import { MODE_MENU_KEY, openModelPicker, openSettings, RENAME_KEY } from '../app/route';
 import { startCompaction } from '../app/compaction';
 import { forkWholeSession, rewindLastTurn } from '../transcript/messageActions';
@@ -99,6 +104,10 @@ export function paletteActions(ctx: ActionContext): PaletteAction[] {
       { id: 'split', label: 'Toggle split view', keywords: 'pane side by side', icon: Columns2, shortcut: 'Ctrl+\\', run: toggleSplit },
       { id: 'inspector', label: 'Toggle inspector', keywords: 'context plan files jobs panel', icon: PanelRight, shortcut: 'Ctrl+I', run: () => toggleInspector(ctx.settings.inspectorOpen) },
     );
+    if (store.features.terminal_open !== false) {
+      out.push({ id: 'terminal', label: 'Toggle terminal', keywords: 'shell console command line powershell bash prompt', icon: SquareTerminal, shortcut: 'Ctrl+`', run: () => toggleTerminalPanel(s.id) });
+    }
+    out.push({ id: 'canvas-pane', label: 'Toggle canvas', keywords: 'design page poster logo preview picture art', icon: Palette, shortcut: 'Ctrl+Shift+D', run: () => toggleCanvasPane() });
     if (ctx.settings.browserPane !== 'window') {
       out.push({ id: 'browser-pane', label: 'Toggle browser pane', keywords: 'web page browsing agent pop out', icon: Globe, shortcut: 'Ctrl+Shift+B', run: () => toggleBrowserPane() });
     }

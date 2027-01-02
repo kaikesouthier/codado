@@ -908,6 +908,7 @@ impl Actor {
                 force: true,
                 up_to_index: None,
                 on_failure: crate::compact::OnSummaryFailure::Fallback,
+                put_back: crate::compact::PutBack::Everything,
             };
             let cancel = self.hub.compaction_stop.child_token();
             let (hub, shared, media, token) = (self.hub.clone(), self.shared.clone(), self.media.clone(), cancel.clone());

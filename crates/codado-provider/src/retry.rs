@@ -48,6 +48,13 @@ impl Backoff {
     }
 }
 
+/// `after` plus up to half of it (5 s at most): agents that a provider turned away together do not
+/// all come back at the same moment, to be turned away together again.
+pub(crate) fn spread(after: Duration) -> Duration {
+    let most = (after / 2).min(Duration::from_secs(5)).as_millis();
+    after + Duration::from_millis(rand::rng().random_range(0..=u64::try_from(most).unwrap_or(0)))
+}
+
 /// Parses `retry-after-ms` (OpenAI style) or `Retry-After` (delta-seconds or an HTTP date).
 pub(crate) fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     if let Some(ms) = headers
@@ -171,6 +178,16 @@ mod tests {
         }
         let zero = Backoff { base: Duration::ZERO, cap: Duration::ZERO };
         assert_eq!(zero.delay(3, RetryClass::Transient), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_requested_wait_is_never_shortened_and_spread_a_little() {
+        assert_eq!(spread(Duration::ZERO), Duration::ZERO);
+        for after in [1, 4, 30, 120].map(Duration::from_secs) {
+            let waits: Vec<Duration> = (0..50).map(|_| spread(after)).collect();
+            assert!(waits.iter().all(|w| *w >= after && *w <= after + (after / 2).min(Duration::from_secs(5))), "{waits:?}");
+            assert!(waits.iter().any(|w| w != &waits[0]), "{after:?}");
+        }
     }
 
     #[test]

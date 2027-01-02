@@ -51,6 +51,7 @@ import { pathToFileURL } from 'node:url';
 import { IPC, INITIAL_CONNECTION_INFO, type AppCommand, type AppSettings, type DaemonRestartPlan, type PortDownMessage, type PreloadBootInfo } from '../src/lib/ipc-contract';
 import { browserClientClaim, displayWatcher } from './browser-client';
 import { SHELL_IPC } from './channels';
+import { CANVAS_SCHEME, CanvasFiles, canvasMayLoad } from './canvas-files';
 import { createCrashBudget } from './crash-budget';
 import { openWindowLog, type WindowLog } from './window-log';
 import type { DaemonPublicInfo } from '../src/lib/protocol/types';
@@ -74,6 +75,12 @@ const DEV = resolveDevSwitches(process.env, app.isPackaged);
 const DEV_URL = DEV.devUrl;
 const DEV_ORIGIN = DEV_URL;
 const MOCK = DEV.mock;
+/**
+ * codado's own tests drive this app (they say so; a debugging port alone is not enough, as users
+ * have one too). Its windows open on the second screen and can never take the keyboard from whoever
+ * is working. An app that this one restarts as inherits it.
+ */
+const TEST_DRIVEN = process.env.CODADO_TEST_DRIVEN === '1';
 const APP_ORIGIN = 'app://codado';
 const DIST = path.resolve(__dirname, '..', 'dist');
 const DEVTOOLS = !app.isPackaged || process.env.CODADO_DEVTOOLS === '1';
@@ -95,7 +102,8 @@ const CSP = [
   "worker-src 'self' blob:",
   "object-src 'none'",
   "base-uri 'none'",
-  "frame-src 'none'",
+  // Only the canvas pane's sandboxed page (canvas-files.ts).
+  'frame-src codado-canvas:',
   "frame-ancestors 'none'",
   "form-action 'none'",
 ].join('; ');
@@ -162,7 +170,13 @@ function osUserName(): string | null {
 // profile must not land in there.
 app.setPath('userData', process.env.CODADO_DESKTOP_USER_DATA ? path.resolve(process.env.CODADO_DESKTOP_USER_DATA) : path.join(app.getPath('appData'), 'codado-desktop'));
 
-protocol.registerSchemesAsPrivileged([{ scheme: 'app', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, codeCache: true } }]);
+protocol.registerSchemesAsPrivileged([
+  { scheme: 'app', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, codeCache: true } },
+  { scheme: CANVAS_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true } },
+]);
+
+/** The designs the canvas pane shows. */
+const canvas = new CanvasFiles();
 
 const gotLock = app.requestSingleInstanceLock({ argv: process.argv.slice(1) });
 if (!gotLock) {
@@ -322,9 +336,12 @@ function start(): void {
       if (app.isReady()) mainWindow = createWindow();
       return;
     }
-    if (win.isMinimized()) win.restore();
-    win.show();
-    win.focus();
+    if (TEST_DRIVEN) win.showInactive();
+    else {
+      if (win.isMinimized()) win.restore();
+      win.show();
+      win.focus();
+    }
     // A second launch or the tray's "Show" revives a window whose renderer died (unless the user
     // is being asked about it right now).
     if (!recoveryOpen && win.webContents.isCrashed()) win.webContents.reload();
@@ -379,7 +396,7 @@ function start(): void {
     updateAwake();
     if (process.platform === 'linux') app.setBadgeCount(counts.needsYou);
     const win = getWindow();
-    if (win && counts.needsYou > lastNeedsYou && !win.isFocused()) win.flashFrame(true);
+    if (win && counts.needsYou > lastNeedsYou && !win.isFocused() && !TEST_DRIVEN) win.flashFrame(true);
     lastNeedsYou = counts.needsYou;
   }
 
@@ -419,7 +436,7 @@ function start(): void {
   async function offerRecovery(win: BrowserWindow, kind: 'crash' | 'hang', reason: string, resetBudget: () => void): Promise<void> {
     if (recoveryOpen || quitting || win.isDestroyed()) return;
     recoveryOpen = true;
-    if (!win.isVisible()) win.show(); // closed into the tray: a dialog needs its window
+    if (!win.isVisible()) win[TEST_DRIVEN ? 'showInactive' : 'show'](); // closed into the tray: a dialog needs its window
     const crash = kind === 'crash';
     const buttons = crash ? ['Reload', 'Reload without reopening the last session', 'Quit'] : ['Wait', 'Reload', 'Quit'];
     const quitIndex = buttons.length - 1;
@@ -494,7 +511,7 @@ function start(): void {
    * its size (it is never shrunk to make room).
    */
   function placementDisplay(size: { width: number; height: number }): Electron.Display | null {
-    const want = process.env.CODADO_WINDOW_DISPLAY ?? (app.commandLine.hasSwitch('remote-debugging-port') ? 'secondary' : '');
+    const want = process.env.CODADO_WINDOW_DISPLAY ?? (TEST_DRIVEN || app.commandLine.hasSwitch('remote-debugging-port') ? 'secondary' : '');
     if (!want || want === 'primary') return null;
     const all = screen.getAllDisplays();
     const primary = screen.getPrimaryDisplay();
@@ -520,7 +537,6 @@ function start(): void {
       { defaultWidth: 1440, defaultHeight: 900, minWidth: 900, minHeight: 600 },
     );
     const target = saved.bounds ? null : placementDisplay(fitted);
-    const testDriven = app.commandLine.hasSwitch('remote-debugging-port');
     const bounds = target ? centerIn(fitted, target.workArea) : fitted;
     const headerHeight = (s.density === 'compact' ? 48 : 56) * s.zoom;
     const win = new BrowserWindow({
@@ -528,6 +544,8 @@ function start(): void {
       minWidth: 900,
       minHeight: 600,
       show: false,
+      // Not even a click gives a test's window the keyboard: someone may be typing elsewhere.
+      focusable: !TEST_DRIVEN,
       title: 'codado',
       icon: appIcon(256),
       backgroundColor: windowBackground(dark),
@@ -543,6 +561,9 @@ function start(): void {
         sandbox: true,
         nodeIntegration: false,
         nodeIntegrationInWorker: false,
+        // Node stays off everywhere (sandbox). This runs the preload in the canvas's frames too, where
+        // all it does is take WebRTC away.
+        nodeIntegrationInSubFrames: true,
         webSecurity: true,
         allowRunningInsecureContent: false,
         webviewTag: false,
@@ -560,14 +581,15 @@ function start(): void {
     // with, which made it grow on every launch. Hidden and not yet maximized: converge on the
     // saved rect (window-state.ts), so save -> restore -> save is a fixed point.
     settleBounds(win, bounds);
-    if (saved.maximized) win.maximize();
+    // Maximizing shows and activates the window.
+    if (saved.maximized && !TEST_DRIVEN) win.maximize();
 
     let shown = false;
     const show = () => {
       if (shown || win.isDestroyed()) return;
       shown = true;
       // A test-driven (or explicitly placed) window must not take focus from what the user is doing.
-      if (target || testDriven) win.showInactive();
+      if (target || TEST_DRIVEN || app.commandLine.hasSwitch('remote-debugging-port')) win.showInactive();
       else win.show();
     };
     win.once('ready-to-show', show);
@@ -727,6 +749,10 @@ function start(): void {
     contents.on('will-redirect', (e, url) => {
       if (!isAppUrl(url)) e.preventDefault();
     });
+    // The canvas's page stays among its own files.
+    contents.on('will-frame-navigate', (e) => {
+      if (!e.isMainFrame && !/^(?:codado-canvas|about|blob|data):/.test(e.url)) e.preventDefault();
+    });
     contents.on('will-attach-webview', (e) => e.preventDefault());
   });
 
@@ -740,6 +766,7 @@ function start(): void {
 
   void app.whenReady().then(() => {
     const ses = session.defaultSession;
+    protocol.handle(CANVAS_SCHEME, (req) => canvas.serve(req));
     if (!DEV_URL) {
       protocol.handle('app', serveApp);
       // The page has no business on the network: daemon traffic goes through main. This filter
@@ -747,7 +774,7 @@ function start(): void {
       // by the IP handling policy and the preload). Requests the browser process makes for itself
       // (Linux spellcheck dictionaries) carry no webContents.
       ses.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] }, (details, cb) => {
-        cb({ cancel: details.webContentsId !== undefined });
+        cb({ cancel: details.webContentsId !== undefined && !(inCanvas(details.frame) && canvasMayLoad(details.url, details.method)) });
       });
     }
     const clipboardPermission = (p: string) => p === 'clipboard-read' || p === 'clipboard-sanitized-write';
@@ -833,6 +860,7 @@ function start(): void {
       },
       sessionCwds: (options) => link.sessionCwds(undefined, options),
       attachmentStore: path.join(dataDir(), 'blobs'),
+      canvas,
       updates: {
         getState: () => updater.getState(),
         check: () => updater.check(),
@@ -879,6 +907,12 @@ function start(): void {
     link.stop();
     tray.destroy();
   });
+}
+
+/** A request of the canvas pane's page (or a frame inside it), not of the app's own. */
+function inCanvas(frame: Electron.WebFrameMain | null | undefined): boolean {
+  for (let f = frame ?? null; f; f = f.parent) if (f.parent && f.url.startsWith(`${CANVAS_SCHEME}:`)) return true;
+  return false;
 }
 
 /** app://codado/<path> → dist/<path>, never outside dist, with the security headers. */

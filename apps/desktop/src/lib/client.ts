@@ -21,6 +21,7 @@
  * Owner: data lane.
  */
 import type { Bridge, Connection, OrderedResult, RequestOptions } from './bridge';
+import { emitTerminalOutput } from './terminals';
 import { emitBrowserViewEvent, isBrowserViewEvent } from './browserView';
 import type { ConnectionStatus } from './ipc-contract';
 import { ProtocolError } from './protocol/schemas';
@@ -204,6 +205,7 @@ export class Client {
         // The browser pane's live view (./browserView.ts): not session history, so never held or
         // dropped by the store while a snapshot loads.
         if (isBrowserViewEvent(ev)) return emitBrowserViewEvent(ev);
+        if (ev.type === 'terminal_output') return emitTerminalOutput(ev);
         this.s.push(ev, ord);
         switch (ev.type) {
           case 'models_updated':

@@ -611,7 +611,7 @@ impl StreamTask {
             other => self.profile.retry_class(other)?,
         };
         match err {
-            ProviderError::Http { retry_after: Some(after), .. } => (*after <= MAX_RETRY_AFTER).then_some(*after),
+            ProviderError::Http { retry_after: Some(after), .. } => (*after <= MAX_RETRY_AFTER).then(|| retry::spread(*after)),
             _ => Some(self.backoff.delay(self.retries + 1, class)),
         }
     }

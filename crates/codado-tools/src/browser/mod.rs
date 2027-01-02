@@ -14,10 +14,10 @@
 mod actions;
 mod args;
 mod captcha;
-mod cdp;
+pub(crate) mod cdp;
 mod devtools;
 mod engine;
-mod keys;
+pub(crate) mod keys;
 pub mod launch;
 pub mod logins;
 mod secrets;
@@ -92,6 +92,11 @@ impl BrowserSettings {
         self.inner.write().unwrap_or_else(|e| e.into_inner()).daemon_port = Some(port);
     }
 
+    /// See [`Self::offline_for_tests`].
+    pub(crate) fn offline(&self) -> bool {
+        self.inner.read().unwrap_or_else(|e| e.into_inner()).offline
+    }
+
     pub fn data_dir(&self) -> Option<PathBuf> {
         self.inner.read().unwrap_or_else(|e| e.into_inner()).data_dir.clone()
     }
@@ -117,7 +122,7 @@ impl BrowserSettings {
         self.data_dir().map_or(0.0, |d| solver::Spend::new(&d).today())
     }
 
-    fn daemon_port(&self) -> Option<u16> {
+    pub(crate) fn daemon_port(&self) -> Option<u16> {
         self.inner.read().unwrap_or_else(|e| e.into_inner()).daemon_port
     }
 }

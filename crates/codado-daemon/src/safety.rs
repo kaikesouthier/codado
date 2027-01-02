@@ -98,6 +98,8 @@ const BUILTIN: &[&str] = &[
     "web_search",
     "webfetch",
     "ask_user",
+    "canvas",
+    "memory",
     "task",
     "agent_read",
     "agent_send",
@@ -114,7 +116,7 @@ const BUILTIN: &[&str] = &[
 /// read). `untrusted` is what the call's own check found (a shell command that fetches).
 pub(crate) fn brings_untrusted_content(tool: &str, targets: Option<&[PathBuf]>, cwd: &Path, input: &Value, untrusted: bool) -> bool {
     match tool {
-        "webfetch" | "web_search" | "browser" | "git" | "job_output" | "agent_read" | "agent_wait" => true,
+        "webfetch" | "web_search" | "browser" | "git" | "job_output" | "terminal" | "agent_read" | "agent_wait" => true,
         "shell" => untrusted,
         // An agent's report comes back in the result only when the call waits for it.
         "task" => input.get("wait").and_then(Value::as_bool).unwrap_or(false),

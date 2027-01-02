@@ -417,18 +417,7 @@ fn auto_shell() -> Option<(PathBuf, ShellKind)> {
         if let Some(p) = find_git_bash() {
             return Some((p, ShellKind::Bash));
         }
-        let pf = std::env::var_os("ProgramFiles").map(PathBuf::from);
-        if let Some(p) = which("pwsh")
-            .or_else(|| pf.map(|d| d.join("PowerShell").join("7").join("pwsh.exe")).filter(|p| p.is_file()))
-        {
-            return Some((p, ShellKind::Pwsh));
-        }
-        let sys = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        let ps = sys.join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe");
-        if ps.is_file() {
-            return Some((ps, ShellKind::WindowsPowerShell));
-        }
-        which("powershell").map(|p| (p, ShellKind::WindowsPowerShell))
+        find_powershell()
     } else {
         if let Some(p) = which("bash") {
             return Some((p, ShellKind::Bash));
@@ -438,8 +427,25 @@ fn auto_shell() -> Option<(PathBuf, ShellKind)> {
     }
 }
 
+/// PowerShell 7 when installed, else (on Windows) the one that comes with it.
+pub(crate) fn find_powershell() -> Option<(PathBuf, ShellKind)> {
+    if !cfg!(windows) {
+        return which("pwsh").map(|p| (p, ShellKind::Pwsh));
+    }
+    let pf = std::env::var_os("ProgramFiles").map(PathBuf::from);
+    if let Some(p) = which("pwsh").or_else(|| pf.map(|d| d.join("PowerShell").join("7").join("pwsh.exe")).filter(|p| p.is_file())) {
+        return Some((p, ShellKind::Pwsh));
+    }
+    let sys = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let ps = sys.join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+    if ps.is_file() {
+        return Some((ps, ShellKind::WindowsPowerShell));
+    }
+    which("powershell").map(|p| (p, ShellKind::WindowsPowerShell))
+}
+
 /// Git Bash on Windows, never the WSL launcher (`System32\bash.exe`).
-fn find_git_bash() -> Option<PathBuf> {
+pub(crate) fn find_git_bash() -> Option<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     for var in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
         if let Some(v) = std::env::var_os(var) {

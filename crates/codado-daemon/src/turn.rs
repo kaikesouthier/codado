@@ -516,6 +516,22 @@ impl Turn {
                 }
             }
         }
+        let stopped = async {
+            tokio::select! {
+                _ = self.ctl.cancel.cancelled() => {}
+                _ = self.ctl.boundary.cancelled() => {}
+                // A stopping daemon waits for running turns; this one goes on with the next daemon.
+                _ = self.ctl.park.cancelled() => self.ctl.boundary.cancel(),
+            }
+        };
+        if crate::agents::wait_for_place(&self.hub, &self.shared, stopped).await {
+            // What its parent said and read meanwhile counts.
+            self.deliver(|q| q.delivery == Delivery::Steer).await;
+            if self.shared.lock().session.parent_id.as_ref().is_some_and(|p| self.hub.safety_downloads(p).untrusted()) {
+                self.hub.safety_downloads(&self.shared.id).set_untrusted(true);
+                self.untrusted.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         self.ensure_context().await;
         let max_steps = self.profile().max_steps.unwrap_or(self.hub.config().limits.max_steps).max(1);
         let mut steps = 0u32;
@@ -752,7 +768,11 @@ impl Turn {
             // Captured on the next turn instead; an abort must not wait for git.
             _ = self.ctl.cancel.cancelled() => return,
         };
-        let text = prompt::render_context(&env);
+        let mut text = prompt::render_context(&env);
+        if let Some(notes) = self.hub.memory_block(&cwd, self.profile().tools.get(codado_tools::memory::NAME).is_some()).await {
+            text.push('\n');
+            text.push_str(&notes);
+        }
         let mut g = self.shared.lock();
         let meta = session::ensure_object(&mut g.session.meta);
         meta.insert(META_CONTEXT.to_owned(), json!({ "text": text, "captured_at": now_ms() }));
@@ -821,6 +841,7 @@ impl Turn {
             } else {
                 crate::compact::OnSummaryFailure::GiveUp
             },
+            put_back: crate::compact::PutBack::Everything,
         };
         match crate::compact::compact_session(&self.hub, &self.shared, &self.media, params, self.ctl.cancel.clone()).await {
             Ok(done) => {
@@ -891,10 +912,10 @@ impl Turn {
                 retried.extend(priced(self.request_usage(&end, true, mi, &built.meta), built.info.as_ref()));
                 self.reset_message(mi).await;
                 let window = crate::compact::effective_context_window(built.info.as_ref());
-                let keep_budget_tokens = if overflow_attempts == 1 {
-                    crate::compact::overflow_keep_budget(window)
+                let (keep_budget_tokens, put_back) = if overflow_attempts == 1 {
+                    (crate::compact::overflow_keep_budget(window), crate::compact::PutBack::Names)
                 } else {
-                    0
+                    (0, crate::compact::PutBack::Nothing)
                 };
                 self.notice(
                     NoticeLevel::Warn,
@@ -907,6 +928,7 @@ impl Turn {
                     force: true,
                     up_to_index: Some(mi),
                     on_failure: crate::compact::OnSummaryFailure::Fallback,
+                    put_back,
                 };
                 match crate::compact::compact_session(&self.hub, &self.shared, &self.media, params, self.ctl.cancel.clone()).await {
                     Ok(done) => {
@@ -950,6 +972,7 @@ impl Turn {
                     force: true,
                     up_to_index: Some(mi),
                     on_failure: crate::compact::OnSummaryFailure::Fallback,
+                    put_back: crate::compact::PutBack::Everything,
                 };
                 match crate::compact::compact_session(&self.hub, &self.shared, &self.media, params, self.ctl.cancel.clone()).await {
                     Ok(done) => {
@@ -1154,8 +1177,9 @@ impl Turn {
     }
 
     /// How long to wait before asking again after `end`: the provider is unavailable for now, and
-    /// it has answered in this session before (else a wrong address or a local server that is off
-    /// would look like an outage). `None`: the step ends with its error.
+    /// it has answered before, in this session or the ones that started it (else a wrong address or
+    /// a local server that is off would look like an outage), or it tells an agent that it is asked
+    /// too much. `None`: the step ends with its error.
     fn outage_wait(&self, outage: &mut Outage, end: &StreamEnd, model: &ModelRef, mi: usize) -> Option<Duration> {
         let gave_up = match (&end.error, end.finish) {
             // The provider ended the answer itself with an error it did not explain, or the stream
@@ -1168,11 +1192,19 @@ impl Turn {
         if end.finish.is_some_and(|f| f != FinishReason::Error) {
             return None;
         }
-        let answered = self.shared.lock().messages[..mi].iter().any(|m| {
-            m.model.as_ref().is_some_and(|x| x.provider == model.provider)
-                && matches!(m.finish, Some(FinishReason::Stop | FinishReason::ToolCalls | FinishReason::Length))
-        });
-        if !answered {
+        let answers = |messages: &[Message]| {
+            messages.iter().any(|m| {
+                m.model.as_ref().is_some_and(|x| x.provider == model.provider)
+                    && matches!(m.finish, Some(FinishReason::Stop | FinishReason::ToolCalls | FinishReason::Length))
+            })
+        };
+        let answered = || {
+            answers(&self.shared.lock().messages[..mi])
+                || self.hub.agents.above(&self.shared.id).iter().any(|a| self.hub.live_shared(a).is_some_and(|s| answers(&s.lock().messages)))
+        };
+        // Many agents started together may all be told to come back later; a chat's first message says so at once.
+        let agent = !self.hub.agents.above(&self.shared.id).is_empty();
+        if !(end.too_many && agent) && !answered() {
             return None;
         }
         outage.next(retry_after, end.started, limit)
@@ -1319,6 +1351,7 @@ impl Turn {
             Some(Err(e)) => {
                 self.provider_failed(provider.id(), &e);
                 s.outage = outage_of(&e);
+                s.too_many = is_too_many(&e);
                 s.context_overflow = e.is_context_overflow();
                 s.garbled_output = e.is_garbled_output();
                 s.garbled_repetition = e.is_garbled_repetition();
@@ -1342,6 +1375,7 @@ impl Turn {
                             self.provider_failed(provider.id(), &e);
                         }
                         s.outage = outage_of(&e);
+                        s.too_many = is_too_many(&e);
                         s.context_overflow = e.is_context_overflow();
                         s.garbled_output = e.is_garbled_output();
                         s.garbled_repetition = e.is_garbled_repetition();
@@ -1856,6 +1890,7 @@ impl Turn {
                 &call.call_id,
                 canonical_tool_name(&call.name),
             ),
+            memory: config.memory.enabled.then(|| codado_tools::MemoryStore::new(&self.hub.data_dir, &cwd)),
             images,
         };
         let message_id = mid.clone();
@@ -2822,6 +2857,12 @@ struct StreamEnd {
     /// The provider is unavailable for now (see `ProviderError::is_outage`), with the wait it
     /// asked for (zero when it named none).
     outage: Option<Duration>,
+    /// The provider takes no more requests for now (429), for instance with many agents at work.
+    too_many: bool,
+}
+
+fn is_too_many(e: &ProviderError) -> bool {
+    matches!(e, ProviderError::Http { status: 429, .. })
 }
 
 fn outage_of(e: &ProviderError) -> Option<Duration> {
@@ -2870,6 +2911,7 @@ impl StreamEnd {
                 request_rejected: false,
                 context_overflow: false,
                 outage: None,
+                too_many: false,
             }
         } else {
             StreamEnd { usage: None, started: false, ..self }
@@ -2911,6 +2953,7 @@ struct Streamer<'a> {
     request_rejected: bool,
     context_overflow: bool,
     outage: Option<Duration>,
+    too_many: bool,
     /// The provider, and when the request went out (for its health: latency to the first byte).
     provider_id: String,
     started: Instant,
@@ -2935,6 +2978,7 @@ impl<'a> Streamer<'a> {
             request_rejected: false,
             context_overflow: false,
             outage: None,
+            too_many: false,
             provider_id: provider_id.to_owned(),
             started: Instant::now(),
             answered: false,
@@ -3102,6 +3146,7 @@ impl<'a> Streamer<'a> {
             request_rejected: self.request_rejected,
             context_overflow: self.context_overflow,
             outage: self.outage,
+            too_many: self.too_many,
         }
     }
 }

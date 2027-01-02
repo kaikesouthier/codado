@@ -37,7 +37,7 @@ export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
  * The agent tools (`task`, `agent_read`, `agent_wait`, …) are outlined cards too, though some only
  * read: their header links to the agent and shows its live status.
  */
-export const MUTATING_TOOLS: ReadonlySet<string> = new Set(['edit', 'write', 'shell', 'job_kill', 'task', 'ask_user', 'agent_send', 'agent_stop', 'agent_manage', 'agent_delete', 'agent_merge', 'agent_board', 'desktop', 'browser']);
+export const MUTATING_TOOLS: ReadonlySet<string> = new Set(['edit', 'write', 'shell', 'job_kill', 'task', 'ask_user', 'agent_send', 'agent_stop', 'agent_manage', 'agent_delete', 'agent_merge', 'agent_board', 'desktop', 'browser', 'canvas']);
 
 /** The `desktop` tool and the names models call it by (the daemon maps them to `desktop`). */
 const DESKTOP_TOOL_NAMES: ReadonlySet<string> = new Set(['desktop', 'computer', 'computer_use', 'screen']);
@@ -88,6 +88,9 @@ const VERBS: Record<string, { live: string; done: string; act: string }> = {
   agent_board: { live: 'Using the board', done: 'Board', act: 'Board' },
   desktop: { live: 'Controlling', done: 'Controlled', act: 'Control' },
   browser: { live: 'Browsing', done: 'Browsed', act: 'Browse' },
+  canvas: { live: 'Looking at', done: 'Looked at', act: 'Look at' },
+  memory: { live: 'Using memory', done: 'Memory', act: 'Memory' },
+  terminal: { live: 'Reading the terminal', done: 'Read the terminal', act: 'Read the terminal' },
 };
 
 /**
@@ -132,6 +135,9 @@ export function toolDisplayName(name: string): string {
     agent_board: 'Board',
     desktop: 'Desktop',
     browser: 'Browser',
+    canvas: 'Canvas',
+    memory: 'Memory',
+    terminal: 'Terminal',
   };
   return own(map, name) ?? name;
 }
@@ -280,7 +286,7 @@ export function browserHost(input: string): string | null {
 }
 
 /** The tools whose screenshots show above the call's text (image attachments on the output). */
-const SHOT_TOOLS: ReadonlySet<string> = new Set(['desktop', 'browser']);
+const SHOT_TOOLS: ReadonlySet<string> = new Set(['desktop', 'browser', 'canvas']);
 
 /** The screenshots (and zooms) a `desktop` or `browser` call returned, in order. */
 export function toolShots(part: ToolCallPart): AttachmentMeta[] {
@@ -456,6 +462,10 @@ export function toolMeta(part: ToolCallPart): string {
       if (md.stopped === 'site') bits.push('stopped: new site');
       else if (md.stopped === 'dialog') bits.push('stopped: dialog');
       return bits.join(' · ');
+    }
+    case 'canvas': {
+      const n = metadataOf<{ canvas?: { problems?: number } }>(part).canvas?.problems;
+      return typeof n !== 'number' ? '' : n > 0 ? plural(n, 'thing to fix', 'things to fix') : 'looks clean';
     }
     case 'ask_user': {
       const md = metadataOf<{ answer?: unknown }>(part);

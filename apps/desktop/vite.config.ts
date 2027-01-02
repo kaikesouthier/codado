@@ -19,7 +19,7 @@ const CSP = [
   "worker-src 'self' blob:",
   "object-src 'none'",
   "base-uri 'none'",
-  "frame-src 'none'",
+  'frame-src codado-canvas:',
   "form-action 'none'",
 ].join('; ');
 

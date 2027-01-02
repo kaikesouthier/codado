@@ -118,6 +118,7 @@ pub fn test_ctx(cwd: &Path) -> ToolCtx {
         user_note: None,
         mode: codado_core::PermissionMode::default(),
         history: None,
+        memory: None,
         images: crate::ImageTally::default(),
     }
 }

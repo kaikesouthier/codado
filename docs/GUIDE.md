@@ -172,7 +172,7 @@ url = "https://mcp.linear.app/mcp"   # signs in with OAuth from Settings › MCP
 |---|---|---|
 | `config.toml` (providers, default model, permissions, limits) | `%APPDATA%\codado\` | `~/.config/codado/` |
 | Provider and search keys (`.env`, written by Settings or by hand) | `%APPDATA%\codado\.env` | `~/.config/codado/.env` |
-| Sessions database, attachments, saved output, logs | `%LOCALAPPDATA%\codado\` | `~/.local/share/codado/` |
+| Sessions database, attachments, saved output, logs, what codado remembers (`memory/`) | `%LOCALAPPDATA%\codado\` | `~/.local/share/codado/` |
 | Desktop app window state and settings, and its log of window crashes and freezes (`logs/window.log`) | `%APPDATA%\codado-desktop\` | `~/.config/codado-desktop/` |
 
 `CODADO_HOME=<dir>` moves everything under one folder. Without a `config.toml` the defaults apply:
@@ -192,7 +192,7 @@ started there uses another `config.toml` and other sessions (`codado` warns when
 |---|---|
 | `codado-core` | shared types: sessions, messages and parts, the protocol, the config schema |
 | `codado-provider` | the streaming client: SSE parsing, provider profiles, retries, model catalog, prices |
-| `codado-tools` | the 27 tools, path safety, output caps, background jobs, web search, desktop control, the browser |
+| `codado-tools` | the 30 tools, path safety, output caps, background jobs, web search, desktop control, the browser, the user's terminals, the canvas, memory |
 | `codado-store` | SQLite on a single writer thread, content-addressed blobs, full-text search |
 | `codado-daemon` | the session actors, agent loop, permissions, compaction, agents, WebSocket server |
 | `codado-client` | the WebSocket client the CLI and TUI use |
@@ -200,11 +200,13 @@ started there uses another `config.toml` and other sessions (`codado` warns when
 | `codado` | the `codado` binary: TUI, headless runs, daemon control |
 
 `apps/desktop` is the Electron app: the main process holds the daemon connection, the sandboxed
-page renders it. The 27 tools: files (`read`, `write`, `edit`, `file_outline`, `find_symbol`,
+page renders it. The 30 tools: files (`read`, `write`, `edit`, `file_outline`, `find_symbol`,
 `grep`, `glob`, `list`), execution (`shell`, `job_output`, `job_kill`, `git`), the web
-(`web_search`, `webfetch`), planning (`todo`, `ask_user`), agents (`task`, `agent_read`,
+(`web_search`, `webfetch`), planning (`todo`, `ask_user`), notes
+for later sessions (`memory`), agents (`task`, `agent_read`,
 `agent_send`, `agent_wait`, `agent_stop`, `agent_manage`, `agent_delete`, `agent_merge`,
-`agent_board`; agents can work in their own git worktrees) and, when you turn it
+`agent_board`; agents can work in their own git worktrees), your own terminals (`terminal`),
+designs (`canvas`: what a page or poster looks like and what is wrong with it) and, when you turn it
 on, desktop control (`desktop`: screenshots, mouse and keyboard on your own apps) and a web
 browser (`browser`: sign-ins, forms and captchas in a real Chromium, shown live in a pane of the
 desktop app or popped out as its own window; the console, requests and JavaScript of the web app

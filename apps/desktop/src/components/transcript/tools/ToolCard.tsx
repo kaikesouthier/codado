@@ -61,7 +61,7 @@ function defaultOpen(part: ToolCallPart, latest: boolean, turnOpen: boolean): bo
     return part.state === 'completed' && latest && turnOpen;
   }
   // The latest desktop or browser call of a running turn shows what it saw.
-  if (part.name === 'desktop' || part.name === 'browser') return part.state === 'completed' && latest && turnOpen;
+  if (part.name === 'desktop' || part.name === 'browser' || part.name === 'canvas') return part.state === 'completed' && latest && turnOpen;
   if (part.name === 'edit' || part.name === 'write') {
     // The language server found errors: the user sees them without opening the card.
     if (part.state === 'completed' && diagnosticErrors(diagnosticsOf(part)) > 0) return true;
@@ -225,7 +225,7 @@ export const ToolCard = memo(function ToolCard({ part, uiKey, cwd, latest = fals
   const agents = useKnownSessions(agentIds);
   const sent = agentSendMessage(part);
   const pageUrl = browserUrl(part);
-  const shotTool = part.name === 'desktop' || part.name === 'browser';
+  const shotTool = part.name === 'desktop' || part.name === 'browser' || part.name === 'canvas';
   // An `agent_*` call about known agents names them (their descriptions) instead of their ids; "all
   // agents" / "running agents" (no ids given) stay as they are.
   const plainTarget = headerTarget(part, cwd);

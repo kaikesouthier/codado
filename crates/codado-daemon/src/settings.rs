@@ -82,7 +82,7 @@ const DEEPSEEK_ADDRESS: &str = "https://api.deepseek.com";
 /// Fields of `update_config` a provider entry may change.
 const PROVIDER_FIELDS: &[&str] = &["model_filter", "curate_models", "discover_models"];
 /// Top-level fields `update_config` may change (`ui` with everything below it).
-const TOP_FIELDS: &[&str] = &["ui", "default_model", "default_effort", "permission_mode", "resume_on_start", "providers", "search", "desktop", "browser", "safety", "lsp"];
+const TOP_FIELDS: &[&str] = &["ui", "default_model", "default_effort", "permission_mode", "resume_on_start", "providers", "search", "desktop", "browser", "safety", "lsp", "memory"];
 /// Fields of `[safety]` `update_config` may change: the user's own Settings › Safety. Only a
 /// client of the daemon sends `update_config`; no tool can, and config.toml itself is one of
 /// codado's own files, which the safety limits never let the agent change.
@@ -409,6 +409,17 @@ pub(crate) fn check_patch(patch: &Value, providers: &BTreeMap<String, ProviderCo
             "search" => check_search_patch(value)?,
             "safety" => check_safety_patch(value)?,
             "lsp" => check_lsp_patch(value)?,
+            "memory" => {
+                let Some(fields) = value.as_object() else { return Err(forbidden("memory")) };
+                for (field, v) in fields {
+                    if field != "enabled" {
+                        return Err(forbidden(&format!("memory.{field}")));
+                    }
+                    if !(v.is_boolean() || v.is_null()) {
+                        return Err(HubError::Invalid("`memory.enabled` is true or false".into()));
+                    }
+                }
+            }
             // Only the switch: which apps are off-limits is for config.toml, by hand.
             "desktop" => check_desktop_patch(value)?,
             "browser" => check_browser_patch(value)?,
@@ -2452,6 +2463,7 @@ mod tests {
             json!({"providers": {"deepseek": {"model_filter": null}}}),
             json!({"lsp": {"enabled": false, "warnings": true, "trusted_dirs": [if cfg!(windows) { "K:\\work\\app" } else { "/home/dev/app" }]}}),
             json!({"lsp": {"trusted_dirs": null, "enabled": null}}),
+            json!({"memory": {"enabled": false}}),
             json!({}),
         ] {
             check_patch(&ok, &p).unwrap_or_else(|e| panic!("{ok}: {e}"));
@@ -2473,6 +2485,7 @@ mod tests {
             (json!({"lsp": {"servers": {"rust": {"command": ["evil.exe"]}}}}), "lsp.servers"),
             (json!({"lsp": {"max_servers": 40}}), "lsp.max_servers"),
             (json!({"lsp": null}), "lsp"),
+            (json!({"memory": {"dir": "C:\\x"}}), "memory.dir"),
         ] {
             match check_patch(&bad, &p) {
                 Err(HubError::ForbiddenField(m)) => assert!(m.contains(field), "{m} should name {field}"),

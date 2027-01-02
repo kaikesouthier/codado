@@ -7,6 +7,7 @@
 import { BrowserWindow, clipboard, dialog, ipcMain, Notification, shell, type IpcMainEvent, type IpcMainInvokeEvent, type NativeImage } from 'electron';
 import { promises as fsp } from 'node:fs';
 import path from 'node:path';
+import type { CanvasFiles } from './canvas-files';
 import {
   IPC,
   type AppSettings,
@@ -64,6 +65,8 @@ export interface NativeContext {
   sessionCwds?(options?: { refresh?: boolean }): Promise<readonly string[] | null>;
   /** `readImage`: the daemon's attachment store (`<data>/blobs`), or null. */
   attachmentStore?: string | null;
+  /** The canvas pane's designs (canvas-files.ts). */
+  canvas?: CanvasFiles;
 }
 
 export function windowState(win: BrowserWindow): WindowState {
@@ -291,6 +294,15 @@ export function registerNativeHandlers(ctx: NativeContext): void {
       return readLocalImage(p, cwd, { knownCwds, attachmentStore: ctx.attachmentStore ?? null });
     });
   });
+
+  // -- the canvas pane's live page (canvas-files.ts has the rules) ---------------------------
+  handle(IPC.canvasShow, async (_e, p: unknown, cwd: unknown): Promise<{ url: string; version: number } | null> => {
+    if (!ctx.canvas || !ctx.sessionCwds || typeof cwd !== 'string' || isNetworkPath(cwd)) return null;
+    let known = await ctx.sessionCwds().catch(() => null);
+    if (known && !knowsCwd(known, cwd)) known = (await ctx.sessionCwds({ refresh: true }).catch(() => null)) ?? known;
+    return ctx.canvas.show(p, cwd, known);
+  });
+  handle(IPC.canvasVersion, async (_e, url: unknown): Promise<number | null> => (await ctx.canvas?.version(url)) ?? null);
 
   // -- clipboard (Electron 44: async W3C-style clipboard.read() → ClipboardItem[]) -------------
   handle(IPC.readClipboardImage, async (): Promise<ClipboardImage | null> => {

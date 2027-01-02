@@ -184,6 +184,9 @@ export interface Bridge {
    * attachment store. Null when refused or missing; `path` is the real path read.
    */
   readImage?(path: string, cwd?: string): Promise<LocalImageFile | null>;
+  /** The canvas pane's live page (Electron only; see `CodadoPreloadApi.canvasShow`). */
+  canvasShow?(path: string, cwd: string): Promise<{ url: string; version: number } | null>;
+  canvasVersion?(url: string): Promise<number | null>;
 
   /** OS notification; clicking it focuses the window and fires `onNotificationClick(sessionId)`. */
   notify(title: string, body: string, sessionId?: SessionId | null): Promise<void>;

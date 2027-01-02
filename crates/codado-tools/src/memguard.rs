@@ -2,7 +2,8 @@
 //!
 //! Every process tree codado starts (commands, background jobs, MCP and language servers) is known
 //! here. A thread watches the memory the computer has left and stops the largest tree, but only when
-//! almost nothing is left **and** that tree alone uses at least half the RAM ([`runaway`]). On
+//! almost nothing is left **and** that tree alone uses at least half the RAM, or all of them together
+//! do (many agents building at once) and it is the largest ([`runaway`]). On
 //! Windows each tree's job object also has a ceiling that follows what is left ([`ceiling`]), so a
 //! jump between two looks fails inside the command and not in codado, whose own failed allocation
 //! would end it. Ordinary heavy builds never meet either. `limits.memory_guard = false` turns it off.
@@ -39,7 +40,9 @@ fn runaway(mem: Memory, used: &[u64]) -> Option<usize> {
         return None;
     }
     let (i, most) = used.iter().copied().enumerate().max_by_key(|(_, u)| *u)?;
-    (most >= mem.ram / 2 && most > 0).then_some(i)
+    // Many at once: the largest makes room for the others. A small one would not.
+    let together = used.iter().sum::<u64>() >= mem.ram / 2 && most >= mem.ram / 32;
+    (most > 0 && (most >= mem.ram / 2 || together)).then_some(i)
 }
 
 pub(crate) fn size(bytes: u64) -> String {
@@ -49,7 +52,11 @@ pub(crate) fn size(bytes: u64) -> String {
 const ADVICE: &str = "Find what makes it use so much before running it again, or give it a limit of its own (node: --max-old-space-size=4096)";
 
 fn stopped_note(mem: Memory, used: u64) -> String {
-    format!("stopped by codado: the computer was almost out of memory ({} of RAM) and this command was using {}. {ADVICE}", size(mem.ram), size(used))
+    let (ram, used_text) = (size(mem.ram), size(used));
+    if used < mem.ram / 2 {
+        return format!("stopped by codado: the computer was almost out of memory ({ram} of RAM) with several commands running, and this one was using the most ({used_text}). Run it again when fewer heavy commands run at once");
+    }
+    format!("stopped by codado: the computer was almost out of memory ({ram} of RAM) and this command was using {used_text}. {ADVICE}")
 }
 
 #[cfg(windows)]

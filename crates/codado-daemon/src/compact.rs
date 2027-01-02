@@ -83,6 +83,7 @@ CRITICAL RULES:
 - Preserve the FULL active implementation plan, architecture design, and step-by-step roadmap. \
   Never drop planned steps that have not been completed yet.
 - Clearly distinguish between COMPLETED work, CURRENT work in progress, and REMAINING next steps.
+- Record every decision made, by the user or by you, with its reason in a few words, so it is not reopened or undone.
 - Record exact file paths, function/struct/type names, line numbers, commands run, and test results.
 - Preserve any unresolved errors, failed approaches (so the agent does not repeat them), and open questions.
 - When an earlier checkpoint is provided, merge and update its contents with the newer turns so no \
@@ -95,6 +96,7 @@ CRITICAL RULES:
 
 Required sections:
 ## Goal & User Requirements
+## Decisions & Reasons
 ## Active Plan & Architecture
 ## Completed Work
 ## Current Work in Progress
@@ -937,14 +939,14 @@ pub(crate) async fn summarize_for_agent(
     let since: Vec<Message> = slice.iter().filter(|m| !m.discarded && m.seq >= first_kept).cloned().collect();
     if since.is_empty() {
         return match prev {
-            Some(c) => Ok(AgentContext { text: scrub_secrets(&c.checkpoint, &secrets), key, usage: None, fallback: None }),
+            Some(c) => Ok(AgentContext { text: scrub_secrets(crate::documents::split(&c.checkpoint).0, &secrets), key, usage: None, fallback: None }),
             None => Err("this session has no conversation to summarize yet".to_owned()),
         };
     }
     let registry = hub.providers();
     let provider = registry.get(&model.provider);
     let info = registry.model_info(&model);
-    let prev_text = prev.as_ref().map(|c| c.checkpoint.as_str());
+    let prev_text = prev.as_ref().map(|c| crate::documents::split(&c.checkpoint).0);
     let prompt = scrub_secrets(&render_summarizer_prompt(&model, prev_text, &since, &todos, watch.as_ref(), None, summary_input_chars(effective_context_window(info.as_ref()))), &secrets);
     let summary = match &provider {
         Some(p) => summarize(p.as_ref(), &model, prompt, summary_max_tokens(info.as_ref()), &hub.install_id, &shared.id, cancel.clone()).await,
@@ -975,6 +977,17 @@ pub(crate) enum OnSummaryFailure {
     GiveUp,
 }
 
+/// What a compaction puts back after its checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PutBack {
+    /// The project's documents and the list of notes.
+    Everything,
+    /// The documents by name only: the request was too long, whatever the window is said to be.
+    Names,
+    /// Nothing: it was still too long.
+    Nothing,
+}
+
 pub(crate) struct CompactParams {
     pub focus: Option<String>,
     /// Target token budget for recent messages kept verbatim.
@@ -987,6 +1000,7 @@ pub(crate) struct CompactParams {
     /// (`None` when compacting outside a step or before creating the assistant placeholder).
     pub up_to_index: Option<usize>,
     pub on_failure: OnSummaryFailure,
+    pub put_back: PutBack,
 }
 
 /// What a compaction did.
@@ -1107,7 +1121,7 @@ pub(crate) async fn compact_session(
     };
 
     let secrets = hub.secret_values();
-    let prev_checkpoint_text = prev_compaction.as_ref().map(|c| c.checkpoint.as_str());
+    let prev_checkpoint_text = prev_compaction.as_ref().map(|c| crate::documents::split(&c.checkpoint).0);
     let prompt_text = scrub_secrets(
         &render_summarizer_prompt(&model, prev_checkpoint_text, &to_summarize, &todos, watch.as_ref(), params.focus.as_deref(), summary_input_chars(effective_context_window(info.as_ref()))),
         &secrets,
@@ -1143,7 +1157,33 @@ pub(crate) async fn compact_session(
         .collect();
     let running_jobs = hub.jobs.running(&shared.id);
     summary_body.push_str(&build_deterministic_state_block(&all_compacted, &todos, watch.as_ref(), &running_jobs));
-    let summary_body = scrub_secrets(&summary_body, &secrets);
+    // The project's documents the agent had read go back in, as they are now.
+    let put_back = params.put_back;
+    let documents = if put_back == PutBack::Nothing {
+        None
+    } else {
+        let cwd = std::path::PathBuf::from(&shared.lock().session.cwd);
+        let kept: Vec<Message> = messages_snapshot.iter().filter(|m| m.seq >= new_first_kept_seq).cloned().collect();
+        let instructions = crate::prompt::read_instructions(&cwd).await;
+        let window = if put_back == PutBack::Names { 0 } else { effective_context_window(info.as_ref()) };
+        tokio::task::spawn_blocking(move || {
+            let rules = instructions.as_ref().map(|i| (i.source.as_str(), i.text.as_str(), !i.cut));
+            crate::documents::collect(&all_compacted, &kept, &cwd, rules, window)
+        })
+        .await
+        .unwrap_or_default()
+        .map(|d| crate::documents::render(&d))
+    };
+    // The list of its notes too: those it saved since the session started are not in the context block.
+    let notes = if put_back == PutBack::Nothing {
+        None
+    } else {
+        let session = shared.lock().session.clone();
+        let has_tool = hub.profile_for(&session).tools.get(codado_tools::memory::NAME).is_some();
+        hub.memory_block(&session.cwd, has_tool).await
+    };
+    let documents = (documents.is_some() || notes.is_some()).then(|| documents.into_iter().chain(notes).collect::<Vec<_>>().join("\n"));
+    let summary_body = scrub_secrets(&crate::documents::join(&summary_body, documents.as_deref()), &secrets);
 
     // The text goes into a blob the session row names (deleted with the session); the meta that
     // every client receives carries only its digest. Should the blob store fail, the text stays

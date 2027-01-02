@@ -182,7 +182,7 @@ impl Tool for EditTool {
         if let (Some(history), Some(edit)) = (&ctx.history, change.edit.take()) {
             history.record(edit).await;
         }
-        ToolOutput::ok(message).with_metadata(change.metadata(&path))
+        ToolOutput::ok(message + crate::canvas::reminder(&ctx.session_id, &path)).with_metadata(change.metadata(&path))
     }
 }
 

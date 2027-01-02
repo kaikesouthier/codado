@@ -72,6 +72,11 @@ import type {
   BrowserStatusResult,
   BrowserInputEvent,
   BrowserViewState,
+  TerminalInfo,
+  TerminalListResult,
+  ListMemoriesResult,
+  MemoryKind,
+  MemoryNote,
   RevealBrowserLoginResult,
   SetSolverKeyResult,
   TestSolverResult,
@@ -2435,6 +2440,74 @@ export async function browserInput(sessionId: SessionId, input: BrowserInputEven
 /** Pop the session's browser out as its own window (`popped: true`) or dock it back in the pane. The state afterwards. */
 export async function browserWindow(sessionId: SessionId, popped: boolean): Promise<BrowserViewState | null> {
   return client.callOptional({ type: 'browser_window', session_id: sessionId, popped });
+}
+
+// ---- the user's terminals (components/terminal) ----
+
+interface TerminalSize {
+  cols: number;
+  rows: number;
+}
+
+/** The notes sessions keep for later ones (`null` on a daemon without memory). */
+export async function listMemories(): Promise<ListMemoriesResult | null> {
+  return client.callOptional({ type: 'list_memories' });
+}
+
+/** Write a note; one of the same name and project is replaced. As stored. */
+export async function saveMemory(note: { project: string | null; name: string; description: string; kind: MemoryKind; text: string }): Promise<MemoryNote> {
+  return client.call({ type: 'save_memory', ...note });
+}
+
+export async function deleteMemory(project: string | null, name: string): Promise<void> {
+  await client.call({ type: 'delete_memory', project, name });
+}
+
+/** A session's terminals and the shells this computer has (`null` on a daemon without terminals). */
+export async function terminalList(sessionId: SessionId): Promise<TerminalListResult | null> {
+  return client.callOptional({ type: 'terminal_list', session_id: sessionId });
+}
+
+/** How many terminals of any session have something running (0 when the daemon cannot tell). */
+export async function busyTerminals(): Promise<number> {
+  const r = await client.callOptional({ type: 'terminal_list', session_id: null }).catch(() => null);
+  return r?.terminals.length ?? 0;
+}
+
+/** Open a terminal in the session's folder (`shell` null: the default one). */
+export async function terminalOpen(sessionId: SessionId, shell: string | null, size: TerminalSize): Promise<TerminalInfo | null> {
+  return client.callOptional({ type: 'terminal_open', session_id: sessionId, shell, ...size });
+}
+
+/** Type a command at a free prompt of that shell, in a new terminal when there is none. */
+export async function terminalRun(sessionId: SessionId, command: string, shell: string | null, size: TerminalSize): Promise<TerminalInfo | null> {
+  return client.callOptional({ type: 'terminal_run', session_id: sessionId, command, shell, ...size });
+}
+
+/** Get a terminal's output here (lib/terminals.ts), what it printed so far first. */
+export async function terminalAttach(id: string, cols: number, rows: number): Promise<TerminalInfo | null> {
+  return client.callOptional({ type: 'terminal_attach', terminal_id: id, cols, rows });
+}
+
+export async function terminalClose(id: string): Promise<void> {
+  await client.callOptional({ type: 'terminal_close', terminal_id: id });
+}
+
+/** These four never throw: the terminal may have ended, and its panel says so. */
+export function terminalDetach(id: string): void {
+  client.callOptional({ type: 'terminal_detach', terminal_id: id }).catch(() => {});
+}
+
+export function terminalAck(id: string, offset: number): void {
+  client.callOptional({ type: 'terminal_ack', terminal_id: id, offset }).catch(() => {});
+}
+
+export function terminalInput(id: string, data: string): void {
+  client.callOptional({ type: 'terminal_input', terminal_id: id, data }).catch(() => {});
+}
+
+export function terminalResize(id: string, cols: number, rows: number): void {
+  client.callOptional({ type: 'terminal_resize', terminal_id: id, cols, rows }).catch(() => {});
 }
 
 /** Whether this client shows the browser in its pane (main sends it in Electron; tests, the dev page). */

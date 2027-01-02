@@ -358,7 +358,7 @@ mod tests {
 
     #[test]
     fn only_changes_are_announced() {
-        let rules = |t: &str| Instructions { source: "AGENTS.md".into(), text: t.into() };
+        let rules = |t: &str| Instructions { source: "AGENTS.md".into(), text: t.into(), cut: false };
         let (first, told) = turn_start_note(&Announced::default(), &start(&[], Some(&rules("Use tabs."))));
         assert!(first.contains("Permission mode: auto"));
         assert!(!first.contains("Use tabs."), "the context block has them: {first}");

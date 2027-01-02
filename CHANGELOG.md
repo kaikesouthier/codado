@@ -5,6 +5,43 @@ and versions follow [Semantic Versioning](https://semver.org/) (see [docs/VERSIO
 
 ## [Unreleased]
 
+## [0.9.0] - 2027-01-02
+
+### Added
+
+- **A real terminal.** Ctrl+` opens your own shells under the chat: PowerShell, Command Prompt or Git Bash, in
+  tabs, in the session's folder. They keep running when you close the window. Commands an agent gives you have a
+  Run button that runs them there, and the agent can read what came out when you ask about it.
+- **The canvas: agents see what they design.** For pages, posters, logos and screens an agent now looks at its
+  work in a hidden browser while it makes it, at desktop and phone size, while scrolling and clicking, and is told
+  what is wrong: text that is cut off, covered or too faint, pictures that did not load, a page too wide for a
+  phone. A design guide helps it choose a direction first. You see the page live beside the chat (Ctrl+Shift+D),
+  with every version, and can point at something to talk about it.
+- **Memory.** codado now writes down what was decided and why, how you like things done and what went wrong
+  before, and knows it in the next session. Notes are kept per project or about you, saved on your computer.
+  Settings › Memory shows them all: read, correct, delete or add one, or turn memory off.
+
+### Changed
+
+- **32 agents at once.** A session now runs up to 32 agents instead of 4, and more than that wait in line and
+  start by themselves as others finish, instead of being refused. Agents a provider turned away together no
+  longer all try again at the same moment, and one a provider has no room for yet waits for it. To choose another
+  number, set `max_subagents` under `[limits]` in config.toml.
+
+### Fixed
+
+- **Your project's rules survive a compaction.** When a long chat is summarized, the rules and context files the
+  agent had read come back with it, freshly read from disk, whatever they are called and whichever folder they
+  are in. Before, only AGENTS.md (or CLAUDE.md) stayed and the rest was forgotten.
+- **Searching large folders on Windows is much faster**, above all the first time. A search that would take
+  minutes stops after about 45 seconds and says it is incomplete, instead of hanging.
+- **Many heavy commands at once no longer fill the memory.** The memory guard now also looks at all running
+  commands together, not only at each one.
+
+### Security
+
+- Updated the libraries that read web pages and talk to the Linux desktop, which had known vulnerabilities.
+
 ## [0.8.3] - 2026-12-27
 
 ### Added

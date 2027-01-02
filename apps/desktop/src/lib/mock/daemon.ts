@@ -61,6 +61,8 @@ import { relativeToCwd } from '../format';
 import { countDiff } from '../tools';
 import { fakeScreenshot } from './png';
 import { isMcpCommand, MockMcp } from './mcp';
+import { isMemoryCommand, MockMemory } from './memory';
+import { isTerminalCommand, MockTerminals } from './terminals';
 import { buildWorld, MOCK_PRESETS, mkSession, mockId, output, S1_LIVE_CONTINUATION, S1_LIVE_THINKING, type MockSessionState, type MockWorld, type Scenario } from './fixtures';
 
 export interface MockDaemonOptions {
@@ -329,6 +331,14 @@ export class MockDaemon {
     this.timers.clear();
     for (const c of this.turns.values()) c.abort();
   }
+
+  /** The notes of the `memory` tool. */
+  readonly memory = new MockMemory();
+  /** The user's terminals (tests read `terminals.ran`). */
+  readonly terminals = new MockTerminals(
+    (ev) => this.defer(() => this.emit(ev)),
+    (id) => this.world.sessions.get(id)?.session.cwd ?? '',
+  );
 
   private emit(ev: Event): void {
     if (this.stopped) return;
@@ -1090,6 +1100,8 @@ export class MockDaemon {
   private dispatch(cmd: Command): unknown {
     const w = this.world;
     if (isMcpCommand(cmd)) return (this.mcp ??= new MockMcp((ev) => this.emit(ev), w.now)).handle(cmd);
+    if (isTerminalCommand(cmd)) return this.terminals.handle(cmd);
+    if (isMemoryCommand(cmd)) return this.memory.handle(cmd);
     switch (cmd.type) {
       case 'hello':
         return {
@@ -1262,7 +1274,7 @@ export class MockDaemon {
           throw new ProtocolError({ code: 'stale', message: 'the settings changed since this change was made; read them again and retry' });
         // The daemon's allowlist (crates/codado-daemon/src/settings.rs `check_patch`).
         const p = cmd.patch as Record<string, unknown>;
-        const allowed = new Set(['ui', 'default_model', 'default_effort', 'permission_mode', 'resume_on_start', 'providers', 'search', 'desktop', 'browser', 'safety', 'lsp']);
+        const allowed = new Set(['ui', 'default_model', 'default_effort', 'permission_mode', 'resume_on_start', 'providers', 'search', 'desktop', 'browser', 'safety', 'lsp', 'memory']);
         for (const k of Object.keys(p)) if (!allowed.has(k)) throw new ProtocolError({ code: 'forbidden_field', message: `${k} cannot be changed from a client; edit config.toml by hand` });
         checkDesktopPatch(p.desktop);
         checkBrowserPatch(p.browser);

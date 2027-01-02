@@ -42,6 +42,22 @@ pub struct Config {
     /// The file history behind "rewind files" (docs/CHECKPOINTS_PLAN.md). Not in [`ConfigView`]:
     /// a config.toml setting only.
     pub checkpoints: CheckpointsConfig,
+    /// The notes sessions keep for later ones (the `memory` tool, docs/MEMORY_PLAN.md).
+    pub memory: MemoryConfig,
+}
+
+/// `[memory]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MemoryConfig {
+    /// Off: sessions neither see nor save notes. The saved ones stay.
+    pub enabled: bool,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
 }
 
 impl Default for Config {
@@ -94,6 +110,7 @@ impl Default for Config {
             mcp: crate::mcp::McpConfig::default(),
             lsp: LspConfig::default(),
             checkpoints: CheckpointsConfig::default(),
+            memory: MemoryConfig::default(),
         }
     }
 }
@@ -529,8 +546,8 @@ pub struct Limits {
     pub checkpoint_ms: u64,
     pub max_output_tokens: Option<u32>,
     /// The most agents running at once anywhere in a session's whole agent tree (the root session
-    /// is not an agent and is not counted). A `task` call beyond it is refused: the model waits for
-    /// one (`agent_wait`) or stops one (`agent_stop`) first.
+    /// is not an agent and is not counted). Agents the session starts beyond it wait in line and
+    /// start as others finish; an agent's own `task` call beyond it is refused.
     pub max_subagents: u32,
     /// How deep agents may nest. 1 lets a session start agents but they cannot start their own; a
     /// higher value lets agents spawn teammates that many levels deep; 0 turns agents off. The
@@ -567,9 +584,9 @@ impl Default for Limits {
             delta_flush_ms: 8,
             checkpoint_ms: 500,
             max_output_tokens: None,
-            max_subagents: 4,
+            max_subagents: 32,
             max_agent_depth: 3,
-            agent_wakes: 64,
+            agent_wakes: 200,
             outage_wait_secs: 12 * 60 * 60,
             memory_guard: true,
         }
@@ -647,6 +664,8 @@ pub struct ConfigView {
     /// Read-only for clients (config.toml only).
     #[serde(default)]
     pub checkpoints: CheckpointsConfig,
+    #[serde(default)]
+    pub memory: MemoryConfig,
     /// Counts the changes of the configuration in effect since the daemon started (a client's
     /// change, or a hand edit of config.toml the daemon reloaded). `update_config` with
     /// `base_revision` is refused (`stale`) once it moved on, so a list built from an older copy
@@ -797,6 +816,7 @@ impl ConfigView {
             safety: config.safety.clone(),
             lsp: config.lsp.redacted(),
             checkpoints: config.checkpoints.clone(),
+            memory: config.memory.clone(),
             revision: 0,
             notices: Vec::new(),
         }
