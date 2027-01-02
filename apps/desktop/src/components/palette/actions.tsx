@@ -5,6 +5,7 @@
 import {
   Archive,
   BellOff,
+  Bot,
   Columns2,
   Copy,
   Cpu,
@@ -31,6 +32,7 @@ import {
   type LucideIcon,
   SquareTerminal,
 } from 'lucide-react';
+import { isAgentSession } from '@/lib/agents';
 import { setAppSettings, setUnread, type SessionCounts } from '@/lib/api';
 import type { AppSettings } from '@/lib/bridge';
 import type { Session } from '@/lib/protocol/types';
@@ -43,6 +45,7 @@ import { toggleTerminalPanel } from '../terminal/terminalState';
 import { store } from '@/lib/store/store';
 import { MODE_MENU_KEY, openModelPicker, openSettings, RENAME_KEY } from '../app/route';
 import { startCompaction } from '../app/compaction';
+import { agentModelsSupported } from '../models/agentModels';
 import { forkWholeSession, rewindLastTurn } from '../transcript/messageActions';
 import { pushToast } from '../app/toastStore';
 import { exportTranscript } from '../composer/exportTranscript';
@@ -80,6 +83,7 @@ export function paletteActions(ctx: ActionContext): PaletteAction[] {
   if (s) {
     out.push(
       { id: 'model', label: 'Change model…', keywords: 'provider llm', icon: Cpu, shortcut: 'Ctrl+M', run: () => openModelPicker('composer', 'session') },
+      ...(agentModelsSupported(store.config) && !isAgentSession(s) ? [{ id: 'agent-models', label: 'Models for agents…', keywords: 'subagent task llm', icon: Bot, run: () => openModelPicker('composer', 'session', true) }] : []),
       { id: 'effort', label: 'Cycle reasoning effort', keywords: 'thinking', icon: Gauge, shortcut: 'Ctrl+E', run: () => cycleEffort(s.id) },
       { id: 'mode', label: 'Change permission mode…', keywords: 'auto ask read-only accept edits', icon: Shield, shortcut: 'Ctrl+Shift+M', run: () => setUiValue(MODE_MENU_KEY, true) },
       { id: 'rename', label: 'Rename session', keywords: 'title', icon: Pencil, shortcut: 'F2', run: () => setUiValue(RENAME_KEY, s.id) },

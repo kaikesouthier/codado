@@ -5,7 +5,9 @@
 use crate::app::{Action, ActionResult};
 use crate::commands::McpCmd;
 use codado_client::Client;
-use codado_core::mcp::{ListMcpServersResult, McpScope, McpServerState, McpServerStatus, McpTransportKind, ToolSearchMode};
+use codado_core::mcp::{ListMcpServersResult, McpPromptInfo, McpScope, McpServerState, McpServerStatus, McpTransportKind, ToolSearchMode};
+use codado_core::{Delivery, SessionId};
+use std::collections::BTreeMap;
 
 fn state_word(s: &McpServerStatus) -> &'static str {
     match s.state {
@@ -226,10 +228,125 @@ pub(crate) async fn decide(client: &Client, project: &str, name: &str, allow: bo
     }
 }
 
+/// Words of a command line: spaces separate, double quotes group.
+fn words(text: &str) -> Vec<String> {
+    let (mut out, mut cur, mut quoted, mut started) = (Vec::new(), String::new(), false, false);
+    for c in text.chars() {
+        match c {
+            '"' => (quoted, started) = (!quoted, true),
+            c if c.is_whitespace() && !quoted => {
+                if std::mem::take(&mut started) {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c => {
+                cur.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        out.push(cur);
+    }
+    out
+}
+
+/// A prompt's arguments from what was typed: `name=value`, or values in the prompt's order. A
+/// prompt with one argument takes the whole text.
+fn prompt_arguments(p: &McpPromptInfo, typed: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    let named = |w: &str| w.split_once('=').filter(|(k, _)| p.arguments.iter().any(|a| a.name == *k)).map(|(k, v)| (k.to_owned(), v.to_owned()));
+    if let [only] = p.arguments.as_slice()
+        && !typed.is_empty()
+        && !words(typed).iter().any(|w| named(w).is_some())
+    {
+        let whole = words(typed);
+        out.insert(only.name.clone(), if whole.len() == 1 { whole[0].clone() } else { typed.to_owned() });
+        return Ok(out);
+    }
+    let mut free = Vec::new();
+    for w in words(typed) {
+        match named(&w) {
+            Some((k, v)) => _ = out.insert(k, v),
+            None => free.push(w),
+        }
+    }
+    let mut free = free.into_iter();
+    for a in &p.arguments {
+        if !out.contains_key(&a.name)
+            && let Some(v) = free.next()
+        {
+            out.insert(a.name.clone(), v);
+        }
+    }
+    let usage = || {
+        let args: Vec<String> = p.arguments.iter().map(|a| if a.required { format!("<{}>", a.name) } else { format!("[{}]", a.name) }).collect();
+        format!("usage: /{}:{} {}", p.server, p.name, args.join(" ")).trim_end().to_owned()
+    };
+    if let Some(extra) = free.next() {
+        return Err(format!("`{extra}` is one value too many; {}", usage()));
+    }
+    if let Some(a) = p.arguments.iter().find(|a| a.required && out.get(&a.name).is_none_or(|v| v.trim().is_empty())) {
+        return Err(format!("`{}` is missing; {}", a.name, usage()));
+    }
+    Ok(out)
+}
+
+/// `/server:prompt arguments`: the prompt goes out as the user's message. When anything fails, what
+/// was typed comes back to the composer.
+pub async fn send_prompt(client: &Client, sid: &SessionId, server: &str, prompt: &str, args: &str, typed: String) -> Vec<ActionResult> {
+    match try_send_prompt(client, sid, server, prompt, args).await {
+        Ok(notes) => notes.into_iter().map(ActionResult::Info).collect(),
+        Err(e) => vec![ActionResult::PastedText(typed), ActionResult::Error(e)],
+    }
+}
+
+async fn try_send_prompt(client: &Client, sid: &SessionId, server: &str, prompt: &str, args: &str) -> Result<Vec<String>, String> {
+    let plain = |e: codado_client::ClientError| e.to_string();
+    let mut context = client.list_mcp_context(sid).await.map_err(plain)?;
+    // A server that is just starting gets the time a person would wait for it.
+    for _ in 0..60 {
+        if !context.starting.iter().any(|s| s == server) || context.prompts.iter().any(|p| p.server == server && p.name == prompt) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        context = client.list_mcp_context(sid).await.map_err(plain)?;
+    }
+    let Some(p) = context.prompts.iter().find(|p| p.server == server && p.name == prompt) else {
+        let has: Vec<&str> = context.prompts.iter().filter(|p| p.server == server).map(|p| p.name.as_str()).collect();
+        return Err(if has.is_empty() {
+            format!("there is no running MCP server {server} with prompts (see /mcp)")
+        } else {
+            format!("{server} has no prompt \"{prompt}\"; it has: {}", has.join(", "))
+        });
+    };
+    let filled = client.get_mcp_prompt(sid, server, prompt, prompt_arguments(p, args)?).await.map_err(plain)?;
+    let attachments = filled.attachments.into_iter().map(|a| a.id).collect();
+    client.send_message(sid, filled.text, attachments, Delivery::Queue).await.map_err(plain)?;
+    Ok(filled.notes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use codado_core::mcp::{McpServerView, McpValueView};
+    use codado_core::mcp::{McpArgument, McpServerView, McpValueView};
+
+    #[test]
+    fn prompt_arguments_go_by_name_or_by_place() {
+        let arg = |name: &str, required| McpArgument { name: name.into(), required, ..Default::default() };
+        let two = McpPromptInfo { server: "t".into(), name: "greet".into(), arguments: vec![arg("name", true), arg("tone", false)], ..Default::default() };
+        let got = |p: &McpPromptInfo, s: &str| prompt_arguments(p, s).map(|m| m.into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(","));
+        assert_eq!(got(&two, "\"Ada L\" warm").unwrap(), "name=Ada L,tone=warm");
+        assert_eq!(got(&two, "tone=warm Ada").unwrap(), "name=Ada,tone=warm");
+        assert_eq!(got(&two, "x=1").unwrap(), "name=x=1", "only the prompt's own names count");
+        assert_eq!(got(&two, "").unwrap_err(), "`name` is missing; usage: /t:greet <name> [tone]");
+        assert_eq!(got(&two, "a b c").unwrap_err(), "`c` is one value too many; usage: /t:greet <name> [tone]");
+        let one = McpPromptInfo { server: "t".into(), name: "ask".into(), arguments: vec![arg("q", true)], ..Default::default() };
+        assert_eq!(got(&one, "why is it slow?").unwrap(), "q=why is it slow?");
+        let none = McpPromptInfo { server: "t".into(), name: "go".into(), ..Default::default() };
+        assert_eq!(got(&none, "").unwrap(), "");
+        assert!(got(&none, "x").unwrap_err().ends_with("usage: /t:go"));
+    }
 
     #[test]
     fn the_list_says_what_runs_and_how_to_approve_it() {

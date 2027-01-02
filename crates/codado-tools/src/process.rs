@@ -88,6 +88,22 @@ impl ProcessTree {
         self.0.kill();
     }
 
+    /// A tree with no process in it.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self::watched(TreeCore {
+            pid: 0,
+            finished: AtomicBool::new(true),
+            #[cfg(windows)]
+            job: None,
+            over_memory: OnceLock::new(),
+        })
+    }
+
+    pub(crate) fn core(&self) -> &Arc<TreeCore> {
+        &self.0
+    }
+
     pub(crate) fn has_live_processes(&self) -> bool {
         self.0.has_live_processes()
     }
@@ -164,7 +180,7 @@ impl TreeCore {
     }
 
     /// Whether any process of the tree is still alive (best effort; false when unknown).
-    fn has_live_processes(&self) -> bool {
+    pub(crate) fn has_live_processes(&self) -> bool {
         if self.finished.load(Ordering::Acquire) {
             return false;
         }

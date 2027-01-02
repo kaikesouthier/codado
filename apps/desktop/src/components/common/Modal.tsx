@@ -74,6 +74,10 @@ export function Modal({ open, onOpenChange, title, hideTitle, children, classNam
           onOpenAutoFocus={onOpenAutoFocus}
           onCloseAutoFocus={onClose}
           onKeyDown={onKeyDown}
+          // Radix hears Esc before anything inside: a field that cancels something of its own says so.
+          onEscapeKeyDown={(e) => {
+            if (e.target instanceof Element && e.target.closest('[data-own-escape]')) e.preventDefault();
+          }}
           style={style}
           className={cx('fixed z-(--z-modal) animate-fade-in rounded-xl border border-border bg-raised shadow-pop outline-none', className)}
         >

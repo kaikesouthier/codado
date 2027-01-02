@@ -12,10 +12,12 @@
 //! - `tool`: the tools the model sees, and how results are rendered;
 //! - `project`: `.mcp.json` and the user's trust decisions;
 //! - `auth`: OAuth tokens and sign-in;
+//! - `context`: what a person puts into a message (prompts, resources);
 //! - `commands`: what Settings › MCP and the TUI call (`list_mcp_servers`...).
 
 mod auth;
 mod commands;
+mod context;
 pub(crate) mod project;
 pub(crate) mod server;
 pub(crate) mod tool;
@@ -255,7 +257,7 @@ impl McpManager {
 
     /// The servers a session in `cwd` uses (enabled, approved), and the names of its project's
     /// servers that wait for the user's approval.
-    fn visible(&self, cwd: Option<&Path>) -> (Vec<Arc<Server>>, Vec<String>) {
+    pub(crate) fn visible(&self, cwd: Option<&Path>) -> (Vec<Arc<Server>>, Vec<String>) {
         self.prune_projects();
         let config = self.config();
         let mut out = Vec::new();
@@ -337,6 +339,7 @@ impl McpManager {
             return (base, pending);
         }
         for s in &servers {
+            s.add_root(cwd);
             s.ensure_started();
         }
         if let Some(cancel) = wait {

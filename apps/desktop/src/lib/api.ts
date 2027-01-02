@@ -15,6 +15,7 @@ import { AttachmentDrafts, placeholderMeta, useDrafts, type AttachmentDraft, typ
 import { getBridge, type AppSettings, type BridgePickedFile, type ConnectionInfo, type ConnectionStatus, type DaemonRestartPlan, type DaemonRestartResult, type RequestOptions, type RestartDaemonResult } from './bridge';
 import { client, Client, COMPACT_TIMEOUT_MS } from './client';
 import { canRetryTurn, sessionGlyph, sessionLine2, turnDurationMs, type Line2, type StatusGlyphKind } from './derive';
+import { readMcpResource } from './mcp';
 import { baseName, displayPath, findModel, recencyGroup, sshHost, type RecencyGroup } from './format';
 import type {
   AgentGroup,
@@ -74,6 +75,9 @@ import type {
   BrowserViewState,
   TerminalInfo,
   TerminalListResult,
+  AgentType,
+  AgentTypesResult,
+  AgentTypeView,
   ListMemoriesResult,
   MemoryKind,
   MemoryNote,
@@ -1524,20 +1528,30 @@ export interface ComposerSendOptions {
   draftKey?: string;
 }
 
+/** `notes`: what was cut or left out of the attached MCP resources, in plain words. */
+export type ComposerSendResult = SendResult & { notes?: string[] };
+
+/** Reads attached MCP resources, as they are now. One that fails rejects: the message is not sent without it. */
+async function readResources(sid: SessionId, list: ReturnType<AttachmentDrafts['unreadOf']>): Promise<{ read: Map<string, AttachmentId[]>; notes: string[] }> {
+  const got = await Promise.all(list.map((r) => readMcpResource({ sessionId: sid }, r.server, r.uri)));
+  return { read: new Map(list.map((r, i) => [r.localId, got[i]!.attachments.map((a) => a.id)])), notes: got.flatMap((g) => g.notes) };
+}
+
 /**
- * Send what a composer holds: waits for its uploads, sends the text with the uploaded
+ * Send what a composer holds: waits for its uploads, reads its MCP resources, sends the text with the uploaded
  * attachments, and removes those drafts only when the send succeeded (or went to the outbox).
  * The batch is the drafts present when Send was pressed: chips added while it waits (the next
  * message's screenshot) are neither sent nor cleared.
  */
-export async function sendComposer(sid: SessionId, text: string, opts: ComposerSendOptions = {}): Promise<SendResult> {
+export async function sendComposer(sid: SessionId, text: string, opts: ComposerSendOptions = {}): Promise<ComposerSendResult> {
   const key = opts.draftKey ?? sid;
   const batch = attachmentDrafts.localIds(key);
   await attachmentDrafts.settledIds(batch);
-  const ids = attachmentDrafts.readyIdsOf(batch);
+  const { read, notes } = await readResources(sid, attachmentDrafts.unreadOf(batch));
+  const ids = attachmentDrafts.readyIdsOf(batch, read);
   const r = await client.send(sid, text, ids, opts.delivery ?? 'queue', opts.keepTools);
   attachmentDrafts.removeMany(batch, { deferRevoke: true });
-  return r;
+  return notes.length ? { ...r, notes } : r;
 }
 
 /**
@@ -1694,6 +1708,8 @@ export interface QueuedItem {
   status: QueuedStatus;
   local: boolean;
   error: string | null;
+  /** The quick reply to it, while it waits. */
+  quickReply: string | null;
 }
 
 /** A note the daemon queued itself (for the model's next turn): nothing the user can edit or steer. */
@@ -1703,7 +1719,7 @@ function isDaemonNote(q: QueuedMessage): boolean {
 
 function mergeQueued(allDaemon: readonly QueuedMessage[], local: readonly LocalQueued[], exact: boolean): QueuedItem[] {
   const daemon = allDaemon.filter((q) => !isDaemonNote(q));
-  const out: QueuedItem[] = daemon.map((q) => ({ id: q.id, text: q.text, attachments: q.attachments, delivery: q.delivery, keepTools: !!q.keep_tools, origin: q.origin, created_at: q.created_at, status: 'queued', local: false, error: null }));
+  const out: QueuedItem[] = daemon.map((q) => ({ id: q.id, text: q.text, attachments: q.attachments, delivery: q.delivery, keepTools: !!q.keep_tools, origin: q.origin, created_at: q.created_at, status: 'queued', local: false, error: null, quickReply: q.quick_reply ?? null }));
   if (!local.length) return out;
   const ids = new Set(daemon.map((q) => q.id));
   // A send in flight (or whose outcome is unknown) whose daemon entry already arrived (the upsert
@@ -1731,6 +1747,7 @@ function mergeQueued(allDaemon: readonly QueuedMessage[], local: readonly LocalQ
       // `unconfirmed` (checking whether a dropped send arrived) reads as "sending…".
       status: l.state === 'sent' ? 'queued' : l.state === 'unconfirmed' ? 'sending' : l.state,
       local: true,
+      quickReply: null,
       error: l.error,
     });
   }
@@ -2461,6 +2478,26 @@ export async function saveMemory(note: { project: string | null; name: string; d
 
 export async function deleteMemory(project: string | null, name: string): Promise<void> {
   await client.call({ type: 'delete_memory', project, name });
+}
+
+/** The agent types: built in, the user's, and those of the folder `project` (`null` on an older daemon). */
+export async function listAgentTypes(project: string | null): Promise<AgentTypesResult | null> {
+  return client.callOptional({ type: 'list_agent_types', project });
+}
+
+/** Write a type (`replaces`, `path`: the name and the file it had; null = a new one). As stored. */
+export async function saveAgentType(project: string | null, replaces: string | null, path: string | null, agentType: AgentType): Promise<AgentTypeView> {
+  return client.call({ type: 'save_agent_type', project, replaces, path, agent_type: agentType });
+}
+
+/** `path`: its file as listed (two files can say the same name). */
+export async function deleteAgentType(project: string | null, name: string, path: string | null): Promise<void> {
+  await client.call({ type: 'delete_agent_type', project, name, path });
+}
+
+/** Approve or refuse a project's type; `path` and `fingerprint` are the file and the content that was shown. */
+export async function trustAgentType(project: string, name: string, path: string | null, allow: boolean, fingerprint: string | null): Promise<AgentTypeView> {
+  return client.call({ type: 'trust_agent_type', project, name, path, allow, fingerprint });
 }
 
 /** A session's terminals and the shells this computer has (`null` on a daemon without terminals). */

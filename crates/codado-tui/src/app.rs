@@ -61,6 +61,8 @@ pub enum Action {
     AllowAlwaysWide { request_id: RequestId, pattern: String },
     /// `/mcp …` for the session's directory (its project's `.mcp.json` servers).
     Mcp { cwd: String, op: McpCmd },
+    /// `/server:prompt …`: fills the prompt in and sends it.
+    McpPrompt { session_id: SessionId, server: String, prompt: String, args: String, typed: String },
     /// Approve or refuse a project's MCP server after the user saw its entry (`fingerprint`).
     TrustMcp { project: String, name: String, allow: bool, fingerprint: String },
     SetModel { session_id: SessionId, model: ModelRef, effort: Option<Effort> },
@@ -1347,6 +1349,13 @@ impl App {
             SlashCommand::Thinking => self.toggle_reasoning(),
             SlashCommand::Tools => self.toggle_tools(),
             SlashCommand::Help => self.overlay = Some(Overlay::Help { scroll: 0 }),
+            SlashCommand::McpPrompt { server, prompt, args, typed } => match sid {
+                Some(session_id) => out.push(Action::McpPrompt { session_id, server, prompt, args, typed }),
+                None => {
+                    self.composer.editor.paste(&typed);
+                    self.notice(NoticeLevel::Warn, "no session is open yet".into());
+                }
+            },
             SlashCommand::Mcp(op) => out.push(Action::Mcp { cwd: self.session_cwd(), op }),
             SlashCommand::Quit => {
                 self.quit = true;
@@ -1609,6 +1618,11 @@ impl App {
 /// placeholder can go.
 fn delivered_text(e: &Event, is_user: impl Fn(&MessageId) -> bool) -> Option<&str> {
     match e {
+        // The daemon announces a delivered message whole.
+        Event::MessageStarted { message, .. } if message.role == Role::User => message.parts.iter().find_map(|p| match p {
+            Part::Text { text } => Some(text.as_str()),
+            _ => None,
+        }),
         Event::PartStarted { message_id, part: Part::Text { text }, .. }
         | Event::PartUpdated { message_id, part: Part::Text { text }, .. } => is_user(message_id).then_some(text.as_str()),
         _ => None,

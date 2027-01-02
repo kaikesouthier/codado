@@ -16,7 +16,7 @@ Write it down in your answer in a few lines:
 Then ask: would I have made the same thing for any other brief? If yes, change it. What gives generic work away: purple-to-blue gradients, a centred headline with two buttons over three equal cards, emoji as icons, glass panels, everything rounded with the same soft shadow, a pill label above every heading, Inter for everything, cream with a serif and terracotta, near-black with one neon accent, stats and testimonials nobody asked for.
 
 ## 3. Build
-- One self-contained HTML file (CSS and SVG inside) unless the project needs otherwise. Put colours, type sizes and spacing in CSS variables.
+- One self-contained HTML file (CSS and SVG inside) unless the project needs otherwise. A page loads the files of its own folder and the usual font and library hosts (Google Fonts, jsDelivr, unpkg, cdnjs, Unsplash); other addresses are not loaded. Put colours, type sizes and spacing in CSS variables.
 - **Hierarchy**: one thing is clearly first, one second. Make size differences big (1.5x or more) or do not make them. Squint: the order must still read.
 - **Spacing**: multiples of 4 or 8. Things that belong together sit closer than things that do not. Be generous around the main thing.
 - **Alignment**: few edges, shared by many elements. Left-align text longer than two lines.

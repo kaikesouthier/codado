@@ -141,7 +141,7 @@ pub(crate) fn estimate_cut_off(
     let ctx = ConvertCtx {
         model: &model,
         supports_images: false,
-        withhold_images: false,
+        images: crate::converter::Images::All,
         context,
         compaction: compaction.as_ref(),
         media: &cache,

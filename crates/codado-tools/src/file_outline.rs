@@ -36,10 +36,7 @@ fn schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "path": {
-                "type": "string",
-                "description": "Source file to outline"
-            }
+            "path": {"type": "string"}
         },
         "required": ["path"],
         "additionalProperties": false
@@ -94,10 +91,8 @@ impl Tool for FileOutlineTool {
         ToolSpec {
             name: "file_outline".to_owned(),
             description: format!(
-                "List the declarations in a source file (types, functions, methods, traits, interfaces, enums, \
-                 modules, constants) with their line numbers and nesting, without reading the whole file. Use it \
-                 on large files first, then read the lines you need with offset/limit. Supports {SUPPORTED}; for \
-                 other files use grep or read."
+                "The types, functions, methods and constants a source file declares, with line numbers. Use it first on \
+                 a large file, then read only the lines you need. {SUPPORTED}."
             ),
             parameters: schema(),
         }

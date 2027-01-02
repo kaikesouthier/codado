@@ -22,7 +22,11 @@ pub use codado_core::protocol::AgentKind as SubagentKind;
 /// Normalized request passed from the `task` tool to the daemon's agent runner.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubagentRequest {
+    /// The plain kind; what `type_name` names may be another.
     pub kind: SubagentKind,
+    /// `kind` as the call has it when it is not plainly `explore` or `general`: an agent type, or
+    /// another word for one of the two (the runner knows the types).
+    pub type_name: Option<String>,
     pub description: String,
     pub prompt: String,
     /// An agent of this session to continue instead of starting one (the old `session_id`
@@ -42,10 +46,10 @@ pub struct SubagentRequest {
     pub carry_changes: bool,
 }
 
-/// `agent_merge`: what to do with an agent's git worktree.
+/// `agent_merge`: what to do with the git worktrees of some of the session's agents.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentMergeRequest {
-    pub agent_id: String,
+    pub targets: AgentTargets,
     pub action: codado_core::protocol::WorktreeAction,
 }
 
@@ -174,6 +178,13 @@ pub trait SubagentRunner: Send + Sync {
     async fn delete_agent(&self, targets: AgentTargets, ctx: ToolCtx) -> ToolOutput {
         let _ = (targets, ctx);
         ToolOutput::error(AGENTS_UNAVAILABLE)
+    }
+
+    /// What an `agent_merge` of these agents is about, a line each, for the user who is asked. The
+    /// call then takes no agent of `all` that is not among them.
+    fn merge_lines(&self, targets: &AgentTargets) -> Vec<String> {
+        let _ = targets;
+        Vec::new()
     }
 
     async fn merge_agent(&self, req: AgentMergeRequest, ctx: ToolCtx) -> ToolOutput {

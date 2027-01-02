@@ -61,10 +61,10 @@ fn schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "path": {"type": "string", "description": "File to edit: absolute, or relative to the working directory"},
-            "old_string": {"type": "string", "description": "Exact text to replace, copied from the file (without read's line-number prefix)"},
-            "new_string": {"type": "string", "description": "Replacement text (must differ from old_string)"},
-            "replace_all": {"type": "boolean", "default": false, "description": "Replace every occurrence instead of requiring exactly one"}
+            "path": {"type": "string"},
+            "old_string": {"type": "string"},
+            "new_string": {"type": "string"},
+            "replace_all": {"type": "boolean", "description": "Replace every occurrence"}
         },
         "required": ["path", "old_string", "new_string"],
         "additionalProperties": false
@@ -76,15 +76,9 @@ impl Tool for EditTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "edit".to_owned(),
-            description: "Replace text in a file. old_string must match the file exactly, including \
-                indentation and blank lines, and must occur exactly once unless replace_all is true; include \
-                enough surrounding lines to make it unique. Copy old_string from read output WITHOUT the \
-                line-number prefix (number + tab). Read the file before editing it. Line endings (LF/CRLF), \
-                BOM and encoding are preserved automatically; write plain \\n newlines. If there is no exact \
-                match, matching is retried treating typographic quotes, dashes and unicode spaces as ASCII, \
-                then ignoring trailing whitespace on each line; the result says when that happened. Use \
-                replace_all for renames across a file. To create a new file use write (or edit with an \
-                empty old_string on a path that does not exist)."
+            description: "Replace text in a file you have read. old_string must match exactly one place, with its indentation and \
+                blank lines but without read's line numbers: add surrounding lines to make it unique, or set replace_all. Line \
+                endings and encoding are kept, so write plain \\n. An empty old_string creates a new file."
                 .to_owned(),
             parameters: schema(),
         }

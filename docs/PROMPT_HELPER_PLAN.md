@@ -30,7 +30,7 @@ marked `meta.prompt_helper`, left out of `list_sessions`, and deleted when the p
 from a crash are deleted when the daemon starts (older than a day).
 
 **It can look at the project.** A small read-only tool set (`read`, `grep`, `glob`, `list`,
-`file_outline`, `find_symbol`, `git`) replaces guesses and needless questions: it finds the stack in
+`file_outline`, `git`) replaces guesses and needless questions: it finds the stack in
 `package.json` instead of writing `[Insert Tech Stack]`. No web, no writes, no agents, at most 8 steps.
 It never asks permission: anything that would ask is denied, so a panel can never hang on a prompt.
 

@@ -1,11 +1,13 @@
 import { memo, useState } from 'react';
 import { sendMessage, useActivity, useModels, useNotices, useNow, useSession } from '@/lib/api';
+import { waitsForProvider } from '@/lib/agents';
 import { STALL_MS } from '@/lib/derive';
 import { formatElapsed, modelLabel, providerTile, splitModelRef } from '@/lib/format';
 import type { Notice } from '@/lib/api';
 import type { SessionId } from '@/lib/protocol/types';
 import { Spinner, cx } from '../common';
 import { InlineNotice } from './InlineNotice';
+import { useWatchable } from './OpenCards';
 import type { Row } from './rows';
 
 type StatusRowModel = Extract<Row, { kind: 'status' }>;
@@ -44,14 +46,16 @@ function LiveStatus({ sessionId, row }: { sessionId: SessionId; row: StatusRowMo
   const [retrying, setRetrying] = useState(false);
   const shown = turnNotices(notices, row.since);
   const lastToken = activity?.last_token_at ?? null;
-  const stalled = session?.status === 'running' && activity?.kind !== 'tool' && lastToken != null && now - lastToken >= STALL_MS;
+  const busy = session?.status === 'running' && waitsForProvider(activity);
+  const stalled = session?.status === 'running' && !busy && activity?.kind !== 'tool' && lastToken != null && now - lastToken >= STALL_MS;
   // "streaming · 84 tok/s" only while tokens actually flow (not during tools or approvals).
   const streaming = session?.status === 'running' && (activity?.kind === 'text' || activity?.kind === 'thinking');
   const rate = streaming && activity?.tokens_per_sec && !stalled && !row.waiting ? Math.round(activity.tokens_per_sec) : null;
   const provider = session ? providerTile(splitModelRef(session.model).provider).label : 'The provider';
   const model = session ? modelLabel(models, session.model) : '';
 
-  const lines = shown.length > 0 || stalled || row.waiting || rate != null;
+  const watch = useWatchable(sessionId);
+  const lines = shown.length > 0 || stalled || row.waiting || busy || rate != null || watch;
   if (!lines) return null;
   const waitElapsed = Math.max(0, now - row.since);
   return (
@@ -80,14 +84,14 @@ function LiveStatus({ sessionId, row }: { sessionId: SessionId; row: StatusRowMo
             }
           />
         ) : null}
-        {row.waiting && !stalled ? (
+        {(row.waiting || busy) && !stalled ? (
           <div className="tx-notice">
             <span className="tx-notice-glyph">
               {/* Fills toward the stall notice; stays the running color (waiting is not a timeout). */}
               <Spinner size={12} decorative className="text-st-running" progress={Math.min(1, waitElapsed / STALL_MS)} />
             </span>
             <span className="tx-notice-text">
-              Waiting for {model || 'the model'}
+              {busy ? `Waiting: ${provider} takes no more requests for now` : `Waiting for ${model || 'the model'}`}
               {activity?.step && activity.step > 1 ? (
                 <>
                   <span aria-hidden className="tx-sep">
@@ -96,12 +100,21 @@ function LiveStatus({ sessionId, row }: { sessionId: SessionId; row: StatusRowMo
                   <span>step {activity.step}</span>
                 </>
               ) : null}
-              <span aria-hidden className="tx-sep">
-                ·
-              </span>
-              <span className="tnum">{formatElapsed(waitElapsed)}</span>
+              {row.waiting ? (
+                <>
+                  <span aria-hidden className="tx-sep">
+                    ·
+                  </span>
+                  <span className="tnum">{formatElapsed(waitElapsed)}</span>
+                </>
+              ) : null}
             </span>
           </div>
+        ) : null}
+        {watch ? (
+          <button type="button" className="tx-link-btn" onClick={watch.open}>
+            {watch.label}
+          </button>
         ) : null}
         {rate != null ? (
           <div className="tx-streaming tnum">

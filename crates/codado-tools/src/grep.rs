@@ -41,6 +41,9 @@ struct GrepArgs {
     offset: Option<i64>,
     #[serde(default)]
     multiline: bool,
+    /// `pattern` is an identifier: the search of `find_symbol`, which this replaced in the list of tools.
+    #[serde(default)]
+    symbol: bool,
 }
 
 const ALIASES: &[(&str, &str)] = &[
@@ -72,16 +75,17 @@ fn schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "pattern": {"type": "string", "description": "Regular expression (Rust/ripgrep syntax). Escape special characters for a literal search, e.g. `fn main\\(\\)` or `\\{`"},
-            "path": {"type": "string", "description": "File or directory to search (default: the working directory)"},
-            "glob": {"type": "string", "description": "Only search files matching this glob, e.g. `*.rs`, `src/**/*.{ts,tsx}`, `!*.min.js`; comma-separate several"},
-            "type": {"type": "string", "description": "Only search files of this ripgrep type, e.g. `rust`, `py`, `js`, `ts`, `go`, `java`, `md`"},
-            "case_insensitive": {"type": "boolean", "default": false, "description": "Ignore case"},
-            "output_mode": {"type": "string", "enum": ["files_with_matches", "content", "count"], "default": "files_with_matches", "description": "files_with_matches: matching file paths; content: matching lines as path:line:text; count: matches per file"},
-            "context": {"type": "integer", "minimum": 0, "maximum": 20, "description": "Lines of context before and after each match (content mode)"},
-            "head_limit": {"type": "integer", "minimum": 1, "description": "Maximum entries to return: files, or matching lines in content mode (default and maximum 500)"},
-            "offset": {"type": "integer", "minimum": 0, "description": "Skip this many entries first (for paging through many results)"},
-            "multiline": {"type": "boolean", "default": false, "description": "Let the pattern span lines (`.` also matches newlines)"}
+            "pattern": {"type": "string", "description": "Escape special characters for literal text: `fn main\\(\\)`"},
+            "path": {"type": "string", "description": "File or folder (default: the working directory)"},
+            "glob": {"type": "string", "description": "Only these files: `*.rs`, `src/**/*.{ts,tsx}`, `!*.min.js`; commas between several"},
+            "type": {"type": "string", "description": "Only this ripgrep type: rust, py, ts"},
+            "case_insensitive": {"type": "boolean"},
+            "output_mode": {"type": "string", "enum": ["files_with_matches", "content", "count"], "default": "files_with_matches"},
+            "context": {"type": "integer", "minimum": 0, "maximum": 20, "description": "Lines around each match (content)"},
+            "head_limit": {"type": "integer", "minimum": 1},
+            "offset": {"type": "integer", "minimum": 0, "description": "Results to skip"},
+            "multiline": {"type": "boolean", "description": "Let the pattern span lines"},
+            "symbol": {"type": "boolean", "description": "pattern is one whole name in source files: its exact case; definitions first, then uses (offset and head_limit page these)"}
         },
         "required": ["pattern"],
         "additionalProperties": false
@@ -100,13 +104,9 @@ impl Tool for GrepTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "grep".to_owned(),
-            description: "Search file contents with a regular expression (ripgrep engine and syntax). Respects \
-                .gitignore and skips hidden and binary files. output_mode: files_with_matches (default) lists \
-                matching files; content shows matching lines as `path:line:text` (context lines as \
-                `path-line-text`); count gives matches per file. Narrow with path, glob (e.g. `*.rs`, \
-                `src/**/*.{ts,tsx}`) or type (e.g. `rust`, `py`). Results are sorted by path and capped by \
-                head_limit (max 500); when more exist, page with offset or narrow the search. Paths are \
-                relative to the searched directory. Use this instead of running grep or rg in the shell."
+            description: "Search file contents with a regular expression (ripgrep syntax), without .gitignored, hidden and binary \
+                files. To find where a function, type or variable is defined and used, give its name with symbol: true. \
+                Returns matching files, or with output_mode content the lines as `path:line:text`; at most 500, page with offset."
                 .to_owned(),
             parameters: schema(),
         }
@@ -147,6 +147,11 @@ impl Tool for GrepTool {
             Ok(a) => a,
             Err(e) => return ToolOutput::error(e),
         };
+        if args.symbol {
+            let filters = Filters { glob: args.glob, file_type: args.file_type };
+            let page = crate::find_symbol::Page { skip: args.offset.unwrap_or(0).max(0) as usize, max: args.head_limit.map(|n| n.clamp(1, 500) as usize) };
+            return crate::find_symbol::search(&args.pattern, args.path.as_deref(), None, filters, Some(page), &ctx).await;
+        }
         let root = ctx.resolve(args.path.as_deref().unwrap_or("."));
         if crate::is_network_path(&root) {
             return ToolOutput::error(network_path_error(&root));
@@ -312,6 +317,56 @@ fn threads_for(cores: usize, running: usize) -> usize {
     (cores / running.max(1)).max(1)
 }
 
+/// The `glob` and `type` arguments: which files of a walk are searched.
+#[derive(Default)]
+pub(crate) struct Filters {
+    pub glob: Option<String>,
+    pub file_type: Option<String>,
+}
+
+impl Filters {
+    pub fn apply(&self, wb: &mut ignore::WalkBuilder, root: &Path) -> Result<(), String> {
+        if let Some(glob) = self.glob.as_deref().filter(|g| !g.trim().is_empty()) {
+            let mut ob = ignore::overrides::OverrideBuilder::new(root);
+            if cfg!(windows) {
+                let _ = ob.case_insensitive(true);
+            }
+            for g in split_globs(glob) {
+                let g = if cfg!(windows) { g.replace('\\', "/") } else { g };
+                if let Err(e) = ob.add(&g) {
+                    return Err(format!("Error: invalid glob `{g}`: {e}"));
+                }
+            }
+            match ob.build() {
+                Ok(o) => {
+                    wb.overrides(o);
+                }
+                Err(e) => return Err(format!("Error: invalid glob: {e}")),
+            }
+        }
+        if let Some(t) = self.file_type.as_deref().filter(|t| !t.trim().is_empty()) {
+            let mut tb = ignore::types::TypesBuilder::new();
+            tb.add_defaults();
+            let known = tb.definitions().iter().any(|d| d.name() == t.trim());
+            if !known {
+                let names: Vec<String> = tb.definitions().iter().map(|d| d.name().to_owned()).take(60).collect();
+                return Err(format!(
+                    "Error: unknown file type `{t}`. Known types include: {}. Or use glob instead.",
+                    names.join(", ")
+                ));
+            }
+            tb.select(t.trim());
+            match tb.build() {
+                Ok(types) => {
+                    wb.types(types);
+                }
+                Err(e) => return Err(format!("Error: invalid type: {e}")),
+            }
+        }
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn grep_blocking(
     args: &GrepArgs,
@@ -347,42 +402,9 @@ fn grep_blocking(
     let base: PathBuf = if meta.is_dir() { root.to_path_buf() } else { cwd.to_path_buf() };
 
     let mut wb = walk_builder(root, false, false, filter.clone());
-    if let Some(glob) = args.glob.as_deref().filter(|g| !g.trim().is_empty()) {
-        let mut ob = ignore::overrides::OverrideBuilder::new(root);
-        if cfg!(windows) {
-            let _ = ob.case_insensitive(true);
-        }
-        for g in split_globs(glob) {
-            let g = if cfg!(windows) { g.replace('\\', "/") } else { g };
-            if let Err(e) = ob.add(&g) {
-                return ToolOutput::error(format!("Error: invalid glob `{g}`: {e}"));
-            }
-        }
-        match ob.build() {
-            Ok(o) => {
-                wb.overrides(o);
-            }
-            Err(e) => return ToolOutput::error(format!("Error: invalid glob: {e}")),
-        }
-    }
-    if let Some(t) = args.file_type.as_deref().filter(|t| !t.trim().is_empty()) {
-        let mut tb = ignore::types::TypesBuilder::new();
-        tb.add_defaults();
-        let known = tb.definitions().iter().any(|d| d.name() == t.trim());
-        if !known {
-            let names: Vec<String> = tb.definitions().iter().map(|d| d.name().to_owned()).take(60).collect();
-            return ToolOutput::error(format!(
-                "Error: unknown file type `{t}`. Known types include: {}. Or use glob instead.",
-                names.join(", ")
-            ));
-        }
-        tb.select(t.trim());
-        match tb.build() {
-            Ok(types) => {
-                wb.types(types);
-            }
-            Err(e) => return ToolOutput::error(format!("Error: invalid type: {e}")),
-        }
+    let filters = Filters { glob: args.glob.clone(), file_type: args.file_type.clone() };
+    if let Err(e) = filters.apply(&mut wb, root) {
+        return ToolOutput::error(e);
     }
     let share = read_share();
     wb.threads(share.threads);

@@ -177,6 +177,7 @@ pub fn synthesized_model(provider_id: &str, model_id: &str) -> ModelInfo {
         effort_levels: Vec::new(),
         pricing: None,
         source: "synthesized".to_owned(),
+        context_source: Some(codado_core::ContextSource::Assumed),
     }
 }
 
@@ -198,6 +199,7 @@ impl Entry {
                 output_per_mtok: output,
             }),
             source: "builtin".to_owned(),
+            context_source: None,
         }
     }
 }

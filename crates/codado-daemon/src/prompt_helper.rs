@@ -270,6 +270,7 @@ mod tests {
             effort_levels: Vec::new(),
             pricing: price.map(|p| Pricing { input_per_mtok: p, cache_hit_per_mtok: 0.0, output_per_mtok: p }),
             source: String::new(),
+            context_source: None,
         }
     }
 

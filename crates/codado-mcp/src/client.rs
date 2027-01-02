@@ -3,7 +3,7 @@
 
 use crate::jsonrpc::{self, Incoming, RpcError};
 use crate::transport::{Transport, TransportError, TransportEvent, log_line};
-use crate::types::{CallToolResult, GetPromptResult, Implementation, InitializeResult, PROTOCOL_VERSION, Prompt, ReadResourceResult, Resource, SUPPORTED_VERSIONS, ToolDef};
+use crate::types::{CallToolResult, Completion, GetPromptResult, Implementation, InitializeResult, PROTOCOL_VERSION, Prompt, ReadResourceResult, Resource, ResourceTemplate, SUPPORTED_VERSIONS, ToolDef};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -42,6 +42,16 @@ pub enum McpError {
     Protocol(String),
 }
 
+/// Answers the server's `roots/list`: the folders (`file:` URIs and names) as they are when it asks.
+pub type Roots = Arc<dyn Fn() -> Vec<Root> + Send + Sync>;
+
+/// One folder of a `roots/list` answer.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct Root {
+    pub uri: String,
+    pub name: String,
+}
+
 type Pending = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, RpcError>>>>>;
 
 struct Inner {
@@ -50,6 +60,7 @@ struct Inner {
     next_id: AtomicI64,
     closed: CancellationToken,
     close_reason: Mutex<Option<String>>,
+    roots: Option<Roots>,
 }
 
 /// A connected, initialized server. Cheap to clone.
@@ -73,19 +84,33 @@ impl McpClient {
         timeout: Duration,
         out: UnboundedSender<ClientEvent>,
     ) -> Result<Self, McpError> {
+        Self::start_with_roots(transport, events, client_info, timeout, out, None).await
+    }
+
+    /// [`Self::start`], offering the server the `roots` capability when `roots` is given.
+    pub async fn start_with_roots(
+        transport: Arc<dyn Transport>,
+        events: UnboundedReceiver<TransportEvent>,
+        client_info: Implementation,
+        timeout: Duration,
+        out: UnboundedSender<ClientEvent>,
+        roots: Option<Roots>,
+    ) -> Result<Self, McpError> {
+        // Sampling and elicitation are not offered: requests for them are answered "method not
+        // found".
+        let capabilities = if roots.is_some() { json!({ "roots": { "listChanged": true } }) } else { json!({}) };
         let inner = Arc::new(Inner {
             transport: transport.clone(),
             pending: Default::default(),
             next_id: AtomicI64::new(1),
             closed: CancellationToken::new(),
             close_reason: Mutex::new(None),
+            roots,
         });
         tokio::spawn(read_loop(inner.clone(), events, out));
         let params = json!({
             "protocolVersion": PROTOCOL_VERSION,
-            // codado offers no client features (roots, sampling, elicitation): requests for them
-            // are answered "method not found".
-            "capabilities": {},
+            "capabilities": capabilities,
             "clientInfo": { "name": client_info.name, "version": client_info.version, "title": client_info.title },
         });
         let handshake = async {
@@ -141,23 +166,33 @@ impl McpClient {
 
     /// Every tool (following `nextCursor`, at most 50 pages).
     pub async fn list_tools(&self, timeout: Duration) -> Result<Vec<ToolDef>, McpError> {
-        self.list_all("tools/list", "tools", timeout).await
+        self.list_all("tools/list", "tools", timeout, false).await
     }
 
     pub async fn list_resources(&self, timeout: Duration) -> Result<Vec<Resource>, McpError> {
-        self.list_all("resources/list", "resources", timeout).await
+        self.list_all("resources/list", "resources", timeout, true).await
+    }
+
+    pub async fn list_resource_templates(&self, timeout: Duration) -> Result<Vec<ResourceTemplate>, McpError> {
+        self.list_all("resources/templates/list", "resourceTemplates", timeout, true).await
     }
 
     pub async fn list_prompts(&self, timeout: Duration) -> Result<Vec<Prompt>, McpError> {
-        self.list_all("prompts/list", "prompts", timeout).await
+        self.list_all("prompts/list", "prompts", timeout, true).await
     }
 
-    async fn list_all<T: serde::de::DeserializeOwned>(&self, method: &str, key: &str, timeout: Duration) -> Result<Vec<T>, McpError> {
+    /// Every page of a list. `timeout` is for all of them together (`whole`), or for each.
+    async fn list_all<T: serde::de::DeserializeOwned>(&self, method: &str, key: &str, timeout: Duration, whole: bool) -> Result<Vec<T>, McpError> {
+        let deadline = deadline_after(timeout);
         let mut out = Vec::new();
         let mut cursor: Option<String> = None;
         for _ in 0..50 {
             let params = cursor.as_ref().map(|c| json!({ "cursor": c }));
-            let v = self.request(method, params, timeout, &CancellationToken::new()).await?;
+            let left = if whole { deadline.saturating_duration_since(tokio::time::Instant::now()) } else { timeout };
+            let v = match self.request(method, params, left, &CancellationToken::new()).await {
+                Err(McpError::Timeout(_)) => return Err(McpError::Timeout(timeout)),
+                r => r?,
+            };
             if let Some(items) = v.get(key).and_then(Value::as_array) {
                 for item in items {
                     match serde_json::from_value::<T>(item.clone()) {
@@ -187,6 +222,23 @@ impl McpClient {
     pub async fn get_prompt(&self, name: &str, arguments: Value, timeout: Duration) -> Result<GetPromptResult, McpError> {
         let v = self.request("prompts/get", Some(json!({ "name": name, "arguments": arguments })), timeout, &CancellationToken::new()).await?;
         serde_json::from_value(v).map_err(|e| McpError::Protocol(format!("the server's prompt is malformed: {e}")))
+    }
+
+    /// Values for one argument of a prompt (`{"type":"ref/prompt","name":…}`) or a resource
+    /// template (`{"type":"ref/resource","uri":…}`); `known`: the arguments filled in so far.
+    pub async fn complete(&self, reference: Value, argument: &str, value: &str, known: Value, timeout: Duration) -> Result<Completion, McpError> {
+        let params = json!({ "ref": reference, "argument": { "name": argument, "value": value }, "context": { "arguments": known } });
+        let v = self.request("completion/complete", Some(params), timeout, &CancellationToken::new()).await?;
+        serde_json::from_value(v.get("completion").cloned().unwrap_or(Value::Null))
+            .map_err(|e| McpError::Protocol(format!("the server's completion is malformed: {e}")))
+    }
+
+    /// Tells the server its roots changed (nothing for a connection that offered none).
+    pub async fn roots_changed(&self) -> Result<(), McpError> {
+        if self.inner.roots.is_none() {
+            return Ok(());
+        }
+        self.notify("notifications/roots/list_changed", None).await
     }
 
     pub async fn ping(&self, timeout: Duration) -> Result<(), McpError> {
@@ -306,7 +358,11 @@ fn handle(inner: &Arc<Inner>, msg: Incoming, out: &UnboundedSender<ClientEvent>)
         Incoming::Request { id, method, .. } => {
             let answer = match method.as_str() {
                 "ping" => jsonrpc::response(id, json!({})),
-                // No roots, sampling or elicitation: codado declared none of them.
+                "roots/list" if inner.roots.is_some() => {
+                    let roots = inner.roots.as_ref().map(|f| f()).unwrap_or_default();
+                    jsonrpc::response(id, json!({ "roots": roots }))
+                }
+                // No sampling or elicitation: codado declared none of them.
                 _ => jsonrpc::error_response(id, &RpcError::new(RpcError::METHOD_NOT_FOUND, format!("codado does not support `{}`", log_line(&method)))),
             };
             let transport = inner.transport.clone();

@@ -23,18 +23,15 @@ You are codado, an autonomous coding agent running on the user's own machine. Yo
 - Do not commit, push or create branches unless the user asks.
 
 # Using tools
-- Explore with read, grep, glob, list, file_outline and find_symbol; change files with edit and write. Use git for repo status, diffs and logs. Use web_search to search the web and webfetch to read pages. Use ask_user when a choice or clarification from the user is needed. Use shell for builds, tests and programs that require execution.
+- Use the tool made for the job: read, grep, glob, list, file_outline and git to explore, edit and write to change files, web_search and webfetch for the web, ask_user when a choice is the user's. Use shell for builds, tests and programs, not to read, search or list files.
 - When several calls are independent (for example reading three files), make them in the same response; they run in parallel.
-- Use task to start agents for self-contained research ('explore', read-only) or multi-step work ('general'): each runs on its own with a fresh context while you continue, and its report arrives in this session when it finishes. Check on agents with agent_read, give them instructions with agent_send, stop them with agent_stop, and use agent_wait only when you have nothing else to do until they finish.
-- For large files, use file_outline first to find exact line numbers and symbol declarations before reading with offset/limit.
-- Read a file before editing it. Copy old_string exactly from the read output without the line-number prefix, keeping indentation and blank lines, and include enough surrounding lines to make it unique.
+- Give self-contained research or multi-step work to agents with task and go on meanwhile; wait for them only when you have nothing else to do.
+- On a large file start with file_outline, then read the lines you need.
 - If an edit fails, read that region again and copy the text afresh; never retry with guessed text. Do not re-read a file just to check a successful edit.
-- For work with three or more steps, keep a todo list with the todo tool: exactly one item in_progress, and mark items completed as soon as they are done.
+- For work with three or more steps, keep a todo list.
 - Start servers and watchers in the background and check them with job_output; do not sleep or poll in a loop.
-- The desktop tool, when present, operates apps on the user's screen. Use it only for what the user asked; prefer element refs to coordinates, batch actions, and take screenshots only when you need to see. Never enter passwords: ask the user to.
-- The browser tool, when present, is a real web browser: prefer webfetch for reading public pages, and the browser for sites that need signing in, forms or scripts. Act on refs from its snapshots, and batch actions. Never type passwords: use saved logins (login, new_login) or hand the page to the user. For a captcha, try the free method first; never pay for solving unless the user set a service up.
-- For visual work (a page, an interface, a poster, a logo, slides, a diagram) use canvas: read its guide before designing something new, decide on a direction that fits the subject, and look at the result with canvas and improve it until nothing stands out as weak. A small change here means nothing unrelated, not a plain design. In an existing project, follow its design.
-- To inspect an image or display it to the user, use read on the image file. You can also display images in your responses using Markdown ![caption](path/to/image.png).
+- For visual work (a page, an interface, a poster, a logo, slides, a diagram) use canvas: read its guide before designing something new, then look at the result and improve it until nothing stands out as weak. A small change here means nothing unrelated, not a plain design. In an existing project, follow its design.
+- To show the user an image, write ![caption](path/to/image.png).
 - If a call fails, change something before retrying. Never repeat an identical failing call.
 - Long tool results are truncated: narrow the request (offset/limit, a more specific pattern or path) instead of repeating it.
 - After changing code, run the narrowest build or test command that verifies the change.
@@ -124,7 +121,7 @@ pub(crate) struct GitSummary {
 
 /// Tags the context block uses to delimit its parts (plus the reserved reminder tag): text from a
 /// repository must not be able to write one, or close a wrapper early.
-const CONTEXT_TAGS: &[&str] = &["system-reminder", "environment", "instructions"];
+const CONTEXT_TAGS: &[&str] = &["system-reminder", "environment", "instructions", "agent_models", "agent_types"];
 
 /// One line of untrusted text for the context block: control characters and line breaks become
 /// spaces, and anything that looks like a reserved marker is made visibly inert.
@@ -190,7 +187,7 @@ pub(crate) fn render_memory(index: &str) -> String {
     )
 }
 
-const MEMORY_TAGS: &[&str] = &["system-reminder", "environment", "instructions", "compaction_checkpoint", "project_document", "memory"];
+const MEMORY_TAGS: &[&str] = &["system-reminder", "environment", "instructions", "agent_models", "agent_types", "compaction_checkpoint", "project_document", "memory"];
 
 /// Captures the environment for a session rooted at `cwd`.
 pub(crate) async fn capture_environment(cwd: &str, shell: &ShellConfig, git_config: &GitConfig) -> Environment {
@@ -513,7 +510,7 @@ mod tests {
         assert!(SYSTEM_PROMPT.is_ascii());
         // Byte-for-byte pin: any edit to the prompt invalidates every user's prefix cache, so it
         // must be deliberate (update this hash together with the prompt).
-        assert_eq!(fnv1a(SYSTEM_PROMPT.as_bytes()), 11_372_674_526_408_807_074, "system prompt changed");
+        assert_eq!(fnv1a(SYSTEM_PROMPT.as_bytes()), 11_338_161_542_297_190_017, "system prompt changed");
         let manager = manager_system_prompt();
         assert!(manager.starts_with(SYSTEM_PROMPT) && manager.len() > SYSTEM_PROMPT.len());
         assert!(manager.is_ascii() && !manager.contains('\r'));

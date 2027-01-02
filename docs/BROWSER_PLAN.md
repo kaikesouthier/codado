@@ -132,13 +132,16 @@ browser {
 }
 ```
 
+The schema names the actions and arguments in one line each; `guide: true` returns what they all do
+(`crates/codado-tools/src/browser/guide.md`), so that the explanations cost nothing until a model asks.
+
 | action | arguments | notes |
 |---|---|---|
 | `navigate` | `url` | `http(s)` only; waits for the load |
 | `back`, `forward`, `reload` | — | |
 | `snapshot` | `query?`, `max?` | the accessibility tree, compact, with refs `e1…`; iframes included |
 | `text` | `offset?` | the page as Markdown (the `webfetch` converter), paged |
-| `screenshot` | `full_page?`, `ref?` | mid-batch capture; the end-of-batch one is the flag |
+| `screenshot` | `full_page?`, `ref?`, `save?` | mid-batch capture; the end-of-batch one is the flag. `save` also writes it as a new .png in the working directory (never over a file: `name-2.png`); asked every time where writes are asked, not for read-only agents |
 | `click` | `ref` or `at`, `button?`, `count?`, `modifiers?` | scrolled into view, refused when covered |
 | `hover` | `ref` or `at` | |
 | `type` | `text`, `ref?` | real key events into the focused field (or `ref`) |

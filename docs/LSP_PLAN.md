@@ -21,7 +21,7 @@ files the change broke. The model fixes them in its next step, without a build.
 - The desktop tool card and the TUI show the result; the desktop's Settings › Language servers
   shows which servers were found and which run, and holds the switch and the trusted folders.
 - Out of scope, for later: go-to-definition and references through the language server for
-  `find_symbol`; code actions and quick fixes; formatting; installing servers from Settings
+  `grep` with `symbol: true`; code actions and quick fixes; formatting; installing servers from Settings
   (see "Decisions for the user").
 
 ## Where it lives

@@ -653,7 +653,7 @@ fn parse_action(v: &Value, index: usize) -> Result<(Action, bool), String> {
         "" => return Err(format!("action {} has no `action` (screenshot, elements, click, type, key, scroll, drag, set_value, invoke, wait_for...)", index + 1)),
         other => {
             return Err(format!(
-                "action {}: unknown action `{other}`. Actions: screenshot, zoom, elements, windows, apps, activate, click, move, drag, scroll, type, key, set_value, invoke, wait, wait_for.",
+                "action {}: unknown action `{other}`. Actions: screenshot, zoom, elements, windows, apps, activate, click, move, drag, scroll, type, key, set_value, invoke, wait, wait_for (each explained by `guide: true`).",
                 index + 1
             ));
         }
@@ -662,6 +662,11 @@ fn parse_action(v: &Value, index: usize) -> Result<(Action, bool), String> {
 }
 
 /// Parses a call. Accepts a single action at the top level (`{"action": "screenshot"}`) too.
+/// `guide: true`: the call only asks how the tool works; nothing else in it is done.
+pub(crate) fn asks_guide(input: &Value) -> bool {
+    input.as_object().and_then(|o| get(o, &["guide"])).and_then(as_bool).unwrap_or(false)
+}
+
 pub fn parse(input: &Value) -> Result<Batch, String> {
     let o = match input {
         Value::Object(o) => o.clone(),

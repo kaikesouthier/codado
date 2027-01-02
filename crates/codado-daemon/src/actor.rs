@@ -6,18 +6,19 @@ use crate::compact::Compacted;
 use crate::converter::MediaCache;
 use crate::forks;
 use crate::hub::{HubError, HubInner, HubResult, RewindRequest};
+use crate::quick_reply;
 use crate::session::{self, SessionShared};
 use crate::turn::{self, StopReason, TurnCtl, TurnKind, TurnOutcome};
 use codado_core::protocol::{
     DiscardMessagesResult, DiscardScope, EraseMessagesResult, RestoreMessagesResult, RewindFilesResult,
 };
-use codado_core::protocol::{AllowRule, CompactSessionResult, Event, NoticeLevel, SendResult, SessionSnapshot, ShutdownMode};
+use codado_core::protocol::{AllowRule, CompactSessionResult, Event, NoticeLevel, PROMPT_HELPER_META_KEY, SendResult, SessionSnapshot, ShutdownMode};
 use codado_core::{Delivery, Effort, MessageId, MessageOrigin, ModelRef, PermissionMode, QueuedMessage, SessionId, SessionStatus};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::{JoinError, JoinHandle};
+use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -160,6 +161,13 @@ struct RunningCompaction {
     reply: CompactReply,
 }
 
+/// The quick reply being asked for (`quick_reply`): one at a time, for every message it covers.
+struct Asking {
+    number: u64,
+    cancel: CancellationToken,
+    covers: Vec<MessageId>,
+}
+
 /// Queues a note for the model naming background jobs codado stopped: it still believes they run.
 fn queue_jobs_note(shared: &SessionShared, jobs: &[codado_tools::JobInfo], why: &str) {
     if jobs.is_empty() {
@@ -180,6 +188,7 @@ fn queue_jobs_note(shared: &SessionShared, jobs: &[codado_tools::JobInfo], why: 
         created_at: codado_core::now_ms(),
         client_msg_id: None,
         keep_tools: false,
+        quick_reply: None,
     });
     g.upserted();
 }
@@ -206,6 +215,11 @@ pub(crate) struct Actor {
     wakeful: HashSet<MessageId>,
     /// The user pressed Stop and has not written since: a background job that ends starts no turn.
     stopped_by_user: bool,
+    asking: Option<Asking>,
+    /// Requests for quick replies still out: `asking`'s, and replaced ones that only report what
+    /// they cost.
+    replies: JoinSet<quick_reply::Done>,
+    replies_asked: u64,
 }
 
 enum Next {
@@ -227,6 +241,9 @@ impl Actor {
             last_activity: Instant::now(),
             wakeful: HashSet::new(),
             stopped_by_user: false,
+            asking: None,
+            replies: JoinSet::new(),
+            replies_asked: 0,
         }
     }
 
@@ -238,6 +255,7 @@ impl Actor {
                 biased;
                 outcome = join_turn(&mut self.turn) => self.on_turn_end(outcome).await,
                 done = join_compaction(&mut self.compaction) => self.on_compaction_end(done).await,
+                Some(done) = self.replies.join_next(), if !self.replies.is_empty() => self.on_quick_reply(done).await,
                 cmd = self.rx.recv() => match cmd {
                     Some(cmd) => {
                         self.last_activity = Instant::now();
@@ -274,6 +292,11 @@ impl Actor {
             if !self.busy()
                 && let Some(stopping) = self.stopping.take()
             {
+                // Cancelled, so this only waits for what they cost.
+                self.drop_quick_reply();
+                while let Some(done) = self.replies.join_next().await {
+                    self.on_quick_reply(done).await;
+                }
                 // Only now: a turn that went on until here still had them.
                 let jobs = self.hub.jobs.running(&self.shared.id);
                 queue_jobs_note(&self.shared, &jobs, "codado restarted, which stopped these background jobs");
@@ -308,6 +331,63 @@ impl Actor {
         self.turn.is_some() || self.compaction.is_some()
     }
 
+    /// Asks for a quick reply to `new` and to whatever still waits for one (a request already out is
+    /// replaced: one reply for several messages sent in a row). Only while a turn runs.
+    fn ask_quick_reply(&mut self, new: Option<MessageId>) {
+        let mut covers = self.drop_quick_reply();
+        covers.extend(new);
+        {
+            let g = self.shared.lock();
+            if self.turn.is_none() || !self.hub.config().quick_reply || g.session.meta.get(PROMPT_HELPER_META_KEY).is_some() {
+                return;
+            }
+            covers.retain(|id| quick_reply::unanswered(&g, id));
+        }
+        if covers.is_empty() {
+            return;
+        }
+        self.replies_asked += 1;
+        let (number, cancel) = (self.replies_asked, CancellationToken::new());
+        let (hub, shared, media) = (self.hub.clone(), self.shared.clone(), self.media.clone());
+        self.replies.spawn(quick_reply::ask(hub, shared, media, number, covers.clone(), cancel.clone()));
+        self.asking = Some(Asking { number, cancel, covers });
+    }
+
+    /// Gives up the quick reply being asked for, or held; returns the messages it was for.
+    fn drop_quick_reply(&mut self) -> Vec<MessageId> {
+        let held = self.shared.lock().held_reply.take().map_or_else(Vec::new, |h| h.covers);
+        match self.asking.take() {
+            Some(a) => {
+                a.cancel.cancel();
+                a.covers
+            }
+            None => held,
+        }
+    }
+
+    async fn on_quick_reply(&mut self, done: Result<quick_reply::Done, JoinError>) {
+        let done = match done {
+            Ok(done) => done,
+            Err(e) => {
+                tracing::error!(session = %self.shared.id, "quick reply task failed: {e}");
+                return;
+            }
+        };
+        if let Some(asking) = self.asking.take_if(|a| a.number == done.number)
+            && let Some(text) = done.text
+        {
+            quick_reply::place(&mut self.shared.lock(), asking.covers, text);
+        }
+        if let Some((model, usage)) = done.usage {
+            let header = quick_reply::count(&mut self.shared.lock(), &model, &usage);
+            if let Some(header) = header
+                && let Err(e) = self.shared.store.update_message_header(&header).await
+            {
+                tracing::error!(session = %self.shared.id, "cannot persist message header: {e}");
+            }
+        }
+    }
+
     fn start_turn(&mut self, kind: TurnKind) {
         let ctl = Arc::new(TurnCtl::new());
         {
@@ -334,6 +414,11 @@ impl Actor {
             TurnOutcome::Failed(format!("internal error: {e}"))
         });
         let shutting_down = self.stopping.is_some();
+        // An agent whose report lacks parts its type asks for goes on to write them (once): queued
+        // here, so that its turn runs on and nobody takes the incomplete report meanwhile.
+        if outcome != TurnOutcome::Interrupted {
+            crate::agents::check_report(&self.hub, &self.shared, outcome == TurnOutcome::Completed);
+        }
         let has_queue = session::has_pending_input(&self.shared.lock().session);
         // User input still queued when a turn ends asks for the next turn, whatever ended this
         // one: an abort already handed back everything queued before it (see `take_user_queue`),
@@ -349,6 +434,8 @@ impl Actor {
         } else if outcome == TurnOutcome::Completed && !stopping && self.try_wake() {
             // An agent's report arrived while the turn ran and was not delivered before it ended.
         } else {
+            // Nothing is left that a quick reply would run beside.
+            self.drop_quick_reply();
             let status = match &outcome {
                 TurnOutcome::Interrupted => SessionStatus::Interrupted,
                 TurnOutcome::Failed(_) => SessionStatus::Error,
@@ -391,6 +478,7 @@ impl Actor {
         }
         self.stopped_by_user = true;
         self.wakeful.clear();
+        self.drop_quick_reply();
         let returned = self.take_user_queue();
         match (&self.turn, &self.compaction) {
             (Some(t), _) => {
@@ -580,12 +668,14 @@ impl Actor {
             return Err(HubError::NotFound(format!("queued message {id} not found (it may have been delivered already)")));
         };
         let promote = matches!(edit, QueueEdit::Promote);
+        let mine = g.session.queued[pos].origin == MessageOrigin::User;
         match edit {
             QueueEdit::Text(text) => {
                 if text.trim().is_empty() && g.session.queued[pos].attachments.is_empty() {
                     return Err(HubError::Invalid("message is empty".into()));
                 }
                 g.session.queued[pos].text = text;
+                g.session.queued[pos].quick_reply = None;
             }
             QueueEdit::Remove => {
                 g.session.queued.remove(pos);
@@ -598,6 +688,10 @@ impl Actor {
         g.touch();
         g.upserted();
         drop(g);
+        // The words a quick reply answers changed, or are gone.
+        if mine && !promote {
+            self.ask_quick_reply(Some(id.clone()));
+        }
         // "Steer now" on a queued message: a long shell call of the running turn moves to the background.
         if promote && let Some(t) = &self.turn {
             t.ctl.detach_tools();
@@ -962,6 +1056,8 @@ impl Actor {
                 }
                 let note = session::is_daemon_note(&msg.origin);
                 let steer_now = delivery == Delivery::Steer && msg.origin == MessageOrigin::User && !msg.keep_tools;
+                // An interrupt starts a turn that answers at once.
+                let quick = (msg.origin == MessageOrigin::User && delivery != Delivery::Interrupt).then(|| id.clone());
                 g.session.queued.push(msg);
                 g.touch();
                 match &self.turn {
@@ -994,6 +1090,9 @@ impl Actor {
                             t.ctl.detach_tools();
                         }
                         let _ = reply.send(Ok(SendResult { message_id: id, queued, duplicate: false }));
+                        if quick.is_some() {
+                            self.ask_quick_reply(quick);
+                        }
                     }
                 }
             }
@@ -1032,6 +1131,7 @@ impl Actor {
             ActorCmd::DesktopStop => {
                 if let Some(t) = &self.turn {
                     t.ctl.stop(StopReason::Abort);
+                    self.drop_quick_reply();
                     self.notice(NoticeLevel::Info, "Stopped: the desktop stop hotkey was pressed. Desktop control stays paused until you send a message.".to_owned());
                 }
             }
@@ -1114,6 +1214,7 @@ impl Actor {
                     }
                     let _ = reply.send(Err(HubError::SessionNotFound(self.shared.id.clone())));
                 }
+                self.replies.shutdown().await;
                 let result = self.hub.finish_delete(&self.shared).await;
                 for (w, returned) in self.abort_waiters.drain(..) {
                     let _ = w.send(Ok(returned));
@@ -1159,6 +1260,7 @@ impl Actor {
                         created_at: codado_core::now_ms(),
                         client_msg_id: None,
                         keep_tools: false,
+                        quick_reply: None,
                     };
                     let mut g = self.shared.lock();
                     // An agent's session answers its parent once: it waits for its jobs itself.
@@ -1223,6 +1325,7 @@ impl Actor {
                     None => true,
                     Some(s) => rank(mode) > rank(s.mode),
                 };
+                self.drop_quick_reply();
                 let stopping = self.stopping.get_or_insert(Stopping { mode, replies: Vec::new(), grace_until: None });
                 stopping.replies.push(reply);
                 // Every mode ends a compaction now: the summary is not worth holding up the stop
@@ -1325,6 +1428,7 @@ mod tests {
             created_at: 0,
             client_msg_id: None,
             keep_tools: false,
+            quick_reply: None,
         }
     }
 

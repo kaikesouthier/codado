@@ -44,8 +44,8 @@ fn schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "path": {"type": "string", "description": "File to create or overwrite: absolute, or relative to the working directory"},
-            "content": {"type": "string", "description": "The complete new content of the file"}
+            "path": {"type": "string"},
+            "content": {"type": "string", "description": "The whole new content"}
         },
         "required": ["path", "content"],
         "additionalProperties": false
@@ -57,11 +57,8 @@ impl Tool for WriteTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "write".to_owned(),
-            description: "Create a file, or replace the entire content of an existing one. Missing parent \
-                directories are created. Overwriting an existing file requires that you read it earlier in \
-                this session and that it has not changed since. To change part of a file, use edit instead \
-                (cheaper and safer). An existing file keeps its line endings (LF or CRLF) and encoding \
-                (BOM, UTF-16, or Windows-1252 for files that are not UTF-8); write plain \\n newlines in content."
+            description: "Create a file, or replace all of an existing one that you read before in this session. Missing \
+                folders are created; line endings and encoding are kept, so write plain \\n. To change part of a file use edit."
                 .to_owned(),
             parameters: schema(),
         }

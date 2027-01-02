@@ -178,6 +178,8 @@ fn provider_edit(args: &ProviderEditArgs) -> anyhow::Result<ProviderEdit> {
         model_filter: if args.no_filter { Some(Vec::new()) } else { (!args.filters.is_empty()).then(|| args.filters.clone()) },
         curate_models: flag(args.curate, args.no_curate),
         discover_models: flag(args.discover, args.no_discover),
+        max_concurrent: args.max_concurrent,
+        requests_per_minute: args.requests_per_minute,
     })
 }
 
@@ -194,7 +196,7 @@ async fn edit(client: &Client, args: ProviderEditArgs) -> anyhow::Result<ExitCod
         None
     };
     if edit == ProviderEdit::default() && key.is_none() {
-        anyhow::bail!("nothing to change: pass --url, --header, --remove-header, --filter, --no-filter, --curate, --discover (or --no-…), or a key");
+        anyhow::bail!("nothing to change: pass --url, --header, --remove-header, --filter, --no-filter, --curate, --discover (or --no-…), --max-concurrent, --requests-per-minute, or a key");
     }
     let r = client
         .update_provider(&args.id, edit, key.as_deref(), args.force)

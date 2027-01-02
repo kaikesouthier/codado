@@ -139,6 +139,7 @@ fn removal_note_message(text: String, removed_at: i64) -> Option<QueuedMessage> 
         created_at: codado_core::now_ms(),
         client_msg_id: Some(format!("{REMOVAL_NOTE_PREFIX}{removed_at}")),
         keep_tools: false,
+        quick_reply: None,
     })
 }
 

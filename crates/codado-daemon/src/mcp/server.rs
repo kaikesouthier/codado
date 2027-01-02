@@ -15,10 +15,11 @@ use codado_mcp::names::{self, ExpandError};
 use codado_mcp::transport::http::{HttpSpec, HttpTransport};
 use codado_mcp::transport::legacy_sse::LegacySseTransport;
 use codado_mcp::transport::stdio::{StdioSpec, StdioTransport};
-use codado_mcp::types::{CallToolResult, Implementation, InitializeResult, ToolDef};
+use codado_mcp::client::Root;
+use codado_mcp::types::{CallToolResult, Implementation, InitializeResult, Prompt, Resource, ResourceTemplate, ToolDef};
 use codado_mcp::{ClientEvent, McpClient, McpError, Transport, TransportError};
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -49,6 +50,11 @@ const RELIST_INTERVAL: Duration = Duration::from_secs(2);
 /// request carries the schemas, so one huge schema would crowd out the conversation.
 pub(crate) const MAX_SCHEMA_BYTES: usize = 64 * 1024;
 
+/// Folders a server is told about (`roots`): the latest ones it was used in. Far more than the
+/// agents that can run at once, each of which may have a worktree: with fewer, their folders would
+/// push each other out at every step, and each time the server would be told.
+const MAX_ROOTS: usize = 512;
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// What the manager gives a server to resolve its configuration with.
@@ -75,8 +81,9 @@ struct St {
     tools: Arc<Vec<ToolDef>>,
     /// Bumped whenever `tools` changes.
     tools_gen: u64,
-    resources: u32,
-    prompts: u32,
+    lists: Arc<Lists>,
+    /// The lists of this connection are still being read for the first time.
+    lists_pending: bool,
     init: Option<InitializeResult>,
     pid: Option<u32>,
     started_at: Option<i64>,
@@ -92,6 +99,14 @@ struct St {
     url: Option<String>,
 }
 
+/// What a server offers a person besides tools.
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct Lists {
+    pub prompts: Vec<Prompt>,
+    pub resources: Vec<Resource>,
+    pub templates: Vec<ResourceTemplate>,
+}
+
 pub(crate) struct Server {
     pub key: ServerKey,
     pub config: McpServerConfig,
@@ -102,6 +117,8 @@ pub(crate) struct Server {
     env: Env,
     st: Mutex<St>,
     log: Mutex<VecDeque<String>>,
+    /// Where it is used (`roots`). Locked before `st` when both are.
+    roots: Arc<Mutex<Folders>>,
     /// Bumped on every state change; waiters watch it.
     version: watch::Sender<u64>,
     stop: CancellationToken,
@@ -110,6 +127,8 @@ pub(crate) struct Server {
 impl Server {
     pub fn new(key: ServerKey, config: McpServerConfig, fingerprint: String, env: Env, restarts: u32) -> Arc<Self> {
         let state = if config.enabled { McpServerState::Stopped } else { McpServerState::Disabled };
+        // A project's server is told its project, where it runs anyway, and nothing else.
+        let roots = Folders { dirs: key.project.iter().cloned().collect(), changes: 0 };
         Arc::new(Self {
             key,
             config,
@@ -118,6 +137,7 @@ impl Server {
             env,
             st: Mutex::new(St { state, restarts, ..Default::default() }),
             log: Mutex::new(VecDeque::new()),
+            roots: Arc::new(Mutex::new(roots)),
             version: watch::channel(0).0,
             stop: CancellationToken::new(),
         })
@@ -131,6 +151,52 @@ impl Server {
     pub fn tools(&self) -> (Arc<Vec<ToolDef>>, u64) {
         let st = lock(&self.st);
         (st.tools.clone(), st.tools_gen)
+    }
+
+    /// The prompts and resources of the running server.
+    pub fn lists(&self) -> Arc<Lists> {
+        let st = lock(&self.st);
+        if st.state == McpServerState::Ready { st.lists.clone() } else { Arc::default() }
+    }
+
+    /// Whether it runs, but not all its prompts and resources are known yet.
+    pub fn lists_pending(&self) -> bool {
+        let st = lock(&self.st);
+        st.state == McpServerState::Ready && st.lists_pending
+    }
+
+    /// Whether the server suggests argument values.
+    pub fn completes(&self) -> bool {
+        lock(&self.st).init.as_ref().is_some_and(|i| i.capabilities.has_completions())
+    }
+
+    /// Whether the server is told the folders it is used in: a program on this computer that is a
+    /// project's, or has `roots = true`. To a remote server they would say only how this computer
+    /// is laid out.
+    fn offers_roots(&self) -> bool {
+        self.config.roots.unwrap_or(self.key.project.is_some()) && self.config.transport_kind() == McpTransportKind::Stdio
+    }
+
+    /// The server is used in `cwd` (by a turn, or for a prompt or resource a person asked for, not
+    /// for a list they look at): one of its `roots` from now on. A project's server keeps to its
+    /// project.
+    pub fn add_root(&self, cwd: &Path) {
+        if !self.offers_roots() || self.key.project.is_some() {
+            return;
+        }
+        let client = {
+            let mut roots = lock(&self.roots);
+            if !roots.add(cwd) {
+                return;
+            }
+            // None while it starts: `serve` tells it then.
+            lock(&self.st).client.clone()
+        };
+        if let Some(client) = client {
+            tokio::spawn(async move {
+                let _ = client.roots_changed().await;
+            });
+        }
     }
 
     pub fn instructions(&self) -> Option<String> {
@@ -244,9 +310,9 @@ impl Server {
             }
             self.set(|st| st.state = McpServerState::Starting);
             match self.connect().await {
-                Ok((client, events)) => {
+                Ok((client, events, told)) => {
                     let up = Instant::now();
-                    let why = self.serve(client, events).await;
+                    let why = self.serve(client, events, told).await;
                     let Some(why) = why else { break };
                     if up.elapsed() >= STABLE_AFTER {
                         failures = 0;
@@ -320,20 +386,33 @@ impl Server {
     }
 
     /// Runs a connected server until its connection ends (`Some(why)`) or it is stopped (`None`).
-    async fn serve(&self, client: McpClient, mut events: mpsc::UnboundedReceiver<ClientEvent>) -> Option<String> {
-        if let Err(e) = self.refresh_lists(&client, true).await {
+    /// `told`: the changes of its `roots` from before it connected.
+    async fn serve(&self, client: McpClient, mut events: mpsc::UnboundedReceiver<ClientEvent>, told: u64) -> Option<String> {
+        if let Err(e) = self.refresh_tools(&client).await {
             client.close().await;
             return Some(format!("listing its tools failed: {}", self.mask(&e.to_string())));
         }
         let init = client.init().clone();
-        self.set(|st| {
-            st.state = McpServerState::Ready;
-            st.error = None;
-            st.pid = client.pid();
-            st.started_at = Some(now_ms());
-            st.init = Some(init);
-            st.client = Some(client.clone());
-        });
+        let moved = {
+            // A folder added from here on is announced by `add_root`, one added before by us.
+            let roots = lock(&self.roots);
+            self.set(|st| {
+                st.state = McpServerState::Ready;
+                st.error = None;
+                st.pid = client.pid();
+                st.started_at = Some(now_ms());
+                st.init = Some(init);
+                st.client = Some(client.clone());
+                st.lists_pending = true;
+            });
+            roots.changes != told
+        };
+        if moved {
+            let _ = client.roots_changed().await;
+        }
+        // What a person may ask for is read while the tools are in use already: a server that is
+        // slow to list its resources, or never does, holds up nothing.
+        let mut reading: Option<futures::future::BoxFuture<'_, ()>> = Some(Box::pin(self.refresh_context(&client)));
         // Change notifications are gathered: the lists are read again once the burst is over, and
         // at most every RELIST_INTERVAL.
         let mut last_list = tokio::time::Instant::now();
@@ -346,6 +425,7 @@ impl Server {
             }
         };
         loop {
+            let busy = reading.is_some();
             let ev = tokio::select! {
                 _ = self.stop.cancelled() => {
                     client.close().await;
@@ -354,15 +434,24 @@ impl Server {
                 () = wait(relist) => {
                     relist = None;
                     last_list = tokio::time::Instant::now();
-                    if let Err(e) = self.refresh_lists(&client, false).await {
+                    if let Err(e) = self.refresh_tools(&client).await {
                         self.push_log(&format!("[codado] listing the tools again failed: {e}"));
                     }
                     continue;
                 }
-                () = wait(recount) => {
+                () = async {
+                    match reading.as_mut() {
+                        Some(r) => r.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    reading = None;
+                    continue;
+                }
+                () = wait(recount), if !busy => {
                     recount = None;
                     last_list = tokio::time::Instant::now();
-                    let _ = self.refresh_counts(&client).await;
+                    reading = Some(Box::pin(self.refresh_context(&client)));
                     continue;
                 }
                 ev = events.recv() => ev,
@@ -381,7 +470,7 @@ impl Server {
         }
     }
 
-    async fn refresh_lists(&self, client: &McpClient, counts: bool) -> Result<(), McpError> {
+    async fn refresh_tools(&self, client: &McpClient) -> Result<(), McpError> {
         let mut tools = if client.init().capabilities.has_tools() { client.list_tools(LIST_TIMEOUT).await? } else { Vec::new() };
         tools.retain(|t| {
             let size = serde_json::to_string(&t.input_schema).map_or(0, |s| s.len());
@@ -401,24 +490,42 @@ impl Server {
                 st.tools_gen += 1;
             }
         });
-        if counts {
-            let _ = self.refresh_counts(client).await;
-        }
         Ok(())
     }
 
-    async fn refresh_counts(&self, client: &McpClient) -> Result<(), McpError> {
-        let caps = client.init().capabilities.clone();
-        let resources = if caps.has_resources() { client.list_resources(LIST_TIMEOUT).await.map(|r| r.len()).unwrap_or(0) } else { 0 };
-        let prompts = if caps.has_prompts() { client.list_prompts(LIST_TIMEOUT).await.map(|p| p.len()).unwrap_or(0) } else { 0 };
-        self.set(|st| {
-            st.resources = u32::try_from(resources).unwrap_or(u32::MAX);
-            st.prompts = u32::try_from(prompts).unwrap_or(u32::MAX);
-        });
-        Ok(())
+    /// Reads the prompts, resources and templates (again), each in at most [`LIST_TIMEOUT`]. One is
+    /// shown as soon as it is there; one that cannot be read stays as it was.
+    async fn refresh_context(&self, client: &McpClient) {
+        let caps = &client.init().capabilities;
+        let (has_prompts, has_resources) = (caps.has_prompts(), caps.has_resources());
+        let kept = |what: &str, e: McpError| self.push_log(&format!("[codado] listing its {what} failed: {e}"));
+        tokio::join!(
+            async {
+                match if has_prompts { client.list_prompts(LIST_TIMEOUT).await } else { Ok(Vec::new()) } {
+                    Ok(v) => self.set(|st| Arc::make_mut(&mut st.lists).prompts = v),
+                    Err(e) => kept("prompts", e),
+                }
+            },
+            async {
+                match if has_resources { client.list_resources(LIST_TIMEOUT).await } else { Ok(Vec::new()) } {
+                    Ok(v) => self.set(|st| Arc::make_mut(&mut st.lists).resources = v),
+                    Err(e) => kept("resources", e),
+                }
+            },
+            async {
+                match if has_resources { client.list_resource_templates(LIST_TIMEOUT).await } else { Ok(Vec::new()) } {
+                    Ok(v) => self.set(|st| Arc::make_mut(&mut st.lists).templates = v),
+                    // Many servers with resources have no templates, and say so this way.
+                    Err(McpError::Rpc(_)) => self.set(|st| Arc::make_mut(&mut st.lists).templates = Vec::new()),
+                    Err(e) => kept("resource templates", e),
+                }
+            },
+        );
+        self.set(|st| st.lists_pending = false);
     }
 
-    async fn connect(&self) -> Result<(McpClient, mpsc::UnboundedReceiver<ClientEvent>), Failure> {
+    /// The connection, its events, and how often its `roots` had changed before it.
+    async fn connect(&self) -> Result<(McpClient, mpsc::UnboundedReceiver<ClientEvent>, u64), Failure> {
         let resolved = self.resolve().map_err(Failure::Config)?;
         {
             let mut st = lock(&self.st);
@@ -449,8 +556,13 @@ impl Server {
         let info = Implementation { name: "codado".into(), version: env!("CARGO_PKG_VERSION").into(), title: Some("codado".into()) };
         let timeout = self.config.startup_timeout();
         let (out_tx, out_rx) = mpsc::unbounded_channel();
-        match McpClient::start(transport, rx, info, timeout, out_tx).await {
-            Ok(client) => Ok((client, out_rx)),
+        let told = lock(&self.roots).changes;
+        let roots = self.offers_roots().then(|| {
+            let roots = self.roots.clone();
+            Arc::new(move || root_list(&lock(&roots).dirs)) as codado_mcp::client::Roots
+        });
+        match McpClient::start_with_roots(transport, rx, info, timeout, out_tx, roots).await {
+            Ok(client) => Ok((client, out_rx, told)),
             Err(McpError::Transport(e)) => Err(self.transport_failure(e)),
             Err(e) => Err(Failure::Start(self.mask(&e.to_string()))),
         }
@@ -542,6 +654,33 @@ impl Server {
         }
     }
 
+    /// The connection, for something a person asked for: waits while the server starts. `Err` says
+    /// in plain words why there is none.
+    pub async fn connection(&self, limit: Duration) -> Result<McpClient, String> {
+        self.wait_started(limit, &CancellationToken::new()).await;
+        let st = lock(&self.st);
+        match (&st.client, st.state) {
+            (Some(c), McpServerState::Ready) => Ok(c.clone()),
+            (_, McpServerState::NeedsAuth) => Err(format!("{} needs you to sign in (Settings › MCP).", self.key.name)),
+            (_, state) => {
+                let why = st.error.as_deref().map(|e| format!(": {e}")).unwrap_or_default();
+                let secrets = clean_secrets(st.secrets.clone());
+                Err(mask(&format!("{} is not running ({}){why}", self.key.name, state_word(state)), &secrets))
+            }
+        }
+    }
+
+    /// What went wrong with a person's request, in plain words and with secrets masked.
+    pub fn plain_error(&self, e: &McpError) -> String {
+        let why = match e {
+            McpError::Rpc(e) => codado_mcp::transport::log_line(&e.message),
+            McpError::Timeout(t) => format!("no answer within {} s", t.as_secs()),
+            McpError::Transport(TransportError::Unauthorized { .. }) => "it needs you to sign in again (Settings › MCP)".to_owned(),
+            e => e.to_string(),
+        };
+        self.mask(&why)
+    }
+
     /// Calls a tool. `Err` is the text of an error result (secrets masked).
     pub async fn call(&self, tool: &str, arguments: serde_json::Value, cancel: &CancellationToken) -> Result<CallToolResult, CallError> {
         let startup = self.config.startup_timeout();
@@ -628,8 +767,8 @@ impl Server {
             error: st.error.as_deref().map(|e| mask(e, &secrets)),
             config: view,
             tools,
-            resources: st.resources,
-            prompts: st.prompts,
+            resources: u32::try_from(st.lists.resources.len()).unwrap_or(u32::MAX),
+            prompts: u32::try_from(st.lists.prompts.len()).unwrap_or(u32::MAX),
             server_name: init.map(|i| cut(&i.server_info.name, 200)).filter(|s| !s.is_empty()),
             server_version: init.map(|i| cut(&i.server_info.version, 100)).filter(|s| !s.is_empty()),
             protocol_version: init.map(|i| i.protocol_version.clone()),
@@ -647,6 +786,48 @@ impl Server {
         self.push_log(&format!("[codado] {why}"));
         self.set(|st| st.error = Some(why.to_owned()));
     }
+}
+
+/// The folders a server is used in, latest last.
+#[derive(Default)]
+struct Folders {
+    dirs: VecDeque<PathBuf>,
+    /// Bumped when a folder is added.
+    changes: u64,
+}
+
+impl Folders {
+    /// Notes that the server is used in `dir`; `false` when it was known (only its place among the
+    /// latest changes). When there are too many, the ones that are gone make room first.
+    fn add(&mut self, dir: &Path) -> bool {
+        if let Some(i) = self.dirs.iter().position(|d| d == dir) {
+            let d = self.dirs.remove(i);
+            self.dirs.extend(d);
+            return false;
+        }
+        if self.dirs.len() >= MAX_ROOTS {
+            self.dirs.retain(|d| d.is_dir());
+        }
+        while self.dirs.len() >= MAX_ROOTS {
+            self.dirs.pop_front();
+        }
+        self.dirs.push_back(dir.to_path_buf());
+        self.changes += 1;
+        true
+    }
+}
+
+/// The `roots/list` answer: the folders that still exist, latest first.
+fn root_list(dirs: &VecDeque<PathBuf>) -> Vec<Root> {
+    dirs.iter()
+        .rev()
+        .filter(|d| d.is_dir())
+        .filter_map(|d| {
+            let uri = url::Url::from_file_path(d).ok()?.to_string();
+            let name = d.file_name().map_or_else(|| d.display().to_string(), |n| n.to_string_lossy().into_owned());
+            Some(Root { uri, name })
+        })
+        .collect()
 }
 
 pub(crate) enum CallError {
@@ -742,6 +923,22 @@ pub(crate) fn state_word(state: McpServerState) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_folders_of_many_agents_do_not_push_each_other_out() {
+        let root = tempfile::tempdir().unwrap();
+        let live: Vec<PathBuf> = (0..200).map(|i| root.path().join(format!("live{i}"))).collect();
+        live.iter().for_each(|d| std::fs::create_dir(d).unwrap());
+        let mut f = Folders::default();
+        // Twice around: the second time every folder is known, so the server is told nothing.
+        assert!(live.iter().all(|d| f.add(d)));
+        assert!(!live.iter().any(|d| f.add(d)));
+        assert_eq!(f.changes, 200);
+        // Worktrees that are gone make room before a folder that is still there.
+        (0..MAX_ROOTS * 2).for_each(|i| assert!(f.add(&root.path().join(format!("gone{i}")))));
+        assert!(live.iter().all(|d| f.dirs.contains(d)) && f.dirs.len() <= MAX_ROOTS);
+        assert_eq!(root_list(&f.dirs).len(), 200);
+    }
 
     #[test]
     fn tool_patterns_match_like_globs() {

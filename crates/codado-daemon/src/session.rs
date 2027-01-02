@@ -52,6 +52,9 @@ pub(crate) struct SessionState {
     /// (`checkpoint_blob`), so the text is not broadcast with every `session_upserted`; it is
     /// loaded with the session (see `HubInner::spawn_actor`) and set by `compact_session`.
     pub checkpoint: Option<String>,
+    /// A quick reply that waits until it is clear whether the turn's step answers the message
+    /// itself (see `quick_reply::settle`).
+    pub held_reply: Option<crate::quick_reply::Held>,
     co: Coalescer,
 }
 
@@ -90,6 +93,7 @@ impl SessionShared {
             activity: Activity::default(),
             context: None,
             checkpoint: None,
+            held_reply: None,
             co: Coalescer::new(Duration::from_millis(10)),
         }
     }
@@ -107,6 +111,7 @@ impl SessionShared {
                 activity: Activity::default(),
                 context: None,
                 checkpoint: None,
+                held_reply: None,
                 co: Coalescer::new(flush_every),
             }),
         }

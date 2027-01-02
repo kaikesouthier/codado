@@ -38,8 +38,8 @@ fn schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "path": {"type": "string", "description": "Directory to list (default: the working directory)"},
-            "depth": {"type": "integer", "minimum": 1, "maximum": 10, "description": "How many levels deep to list (default 2)"}
+            "path": {"type": "string", "description": "Default: the working directory"},
+            "depth": {"type": "integer", "minimum": 1, "maximum": 10, "description": "Levels (default 2)"}
         },
         "additionalProperties": false
     })
@@ -50,11 +50,8 @@ impl Tool for ListTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "list".to_owned(),
-            description: "List a directory as an indented tree (directories first, marked with a trailing /), \
-                default depth 2. Skips .gitignored entries and does not descend into .git, node_modules, \
-                target and similar directories. Large trees are cut at 500 entries, keeping the shallow \
-                levels; directories whose contents are not shown carry an entry count. Use glob to find \
-                files by pattern."
+            description: "List a folder as a tree, without .gitignored files and the contents of node_modules, target and the like; \
+                at most 500 entries."
                 .to_owned(),
             parameters: schema(),
         }

@@ -96,6 +96,7 @@ mod tests {
             effort_levels: vec![],
             pricing: None,
             source: "discovered".into(),
+            context_source: None,
         }
     }
 

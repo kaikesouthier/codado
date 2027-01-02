@@ -151,6 +151,8 @@ export interface QueuedMessage {
   client_msg_id?: string | null;
   /** With `steer`: running commands go on and the message waits for them ("Steer now" moves them to the background). */
   keep_tools?: boolean;
+  /** The quick reply the user got to it (docs/QUICK_REPLY.md); on delivery it moves into the message. */
+  quick_reply?: string | null;
 }
 
 export interface TodoItem {
@@ -245,12 +247,18 @@ export interface AttachmentPart {
   attachment: AttachmentMeta;
 }
 
+/** On a user message sent during a turn: the short answer codado gave at once, beside the turn (docs/QUICK_REPLY.md). */
+export interface QuickReplyPart {
+  type: 'quick_reply';
+  text: string;
+}
+
 /** Any part type this client does not know (serde `#[serde(other)]`). */
 export interface UnknownPart {
   type: 'unknown';
 }
 
-export type Part = TextPart | ReasoningPart | ToolCallPart | AttachmentPart | UnknownPart;
+export type Part = TextPart | ReasoningPart | ToolCallPart | AttachmentPart | QuickReplyPart | UnknownPart;
 export type PartType = Part['type'];
 
 export interface Message {
@@ -340,6 +348,8 @@ export interface ModelInfo {
   pricing: Pricing | null;
   /** "builtin", "discovered", "config". */
   source: string;
+  /** Set when the provider does not tell the context size: codado's assumption, or the user's correction. */
+  context_source?: 'assumed' | 'user' | null;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -519,6 +529,9 @@ export interface ProviderConfigView {
   discover_models: boolean;
   model_filter: string[];
   curate_models: boolean;
+  /** The most requests at once, and in a minute; null: no limit. Absent from daemons that would not save them. */
+  max_concurrent?: number | null;
+  requests_per_minute?: number | null;
   has_api_key: boolean;
   /** "…" + last 4 chars, or null. Keys are never sent to clients. */
   api_key_hint: string | null;
@@ -726,10 +739,14 @@ export interface ConfigView {
   default_effort: Effort;
   permission_mode: PermissionMode;
   resume_on_start: boolean;
+  /** A message sent during a turn gets a short answer at once. Absent from daemons without it. */
+  quick_reply?: boolean;
   providers: Record<string, ProviderConfigView>;
   shell: ShellConfig;
   limits: Limits;
   ui: UiConfig;
+  /** The models agents of new chats may use; absent on an older daemon. */
+  agent_models?: ModelRef[];
   /** The tables below are always present after validation (optional for hand-built fixtures). */
   permissions?: PermissionsConfig;
   webfetch?: WebfetchConfig;
@@ -742,6 +759,8 @@ export interface ConfigView {
   checkpoints?: CheckpointsConfig;
   /** `[memory]`: whether sessions keep notes for later ones (absent from daemons without memory). */
   memory?: MemoryConfig;
+  /** `[ssh]`: agents share one SSH connection per server (config.toml only; docs/SHARED_SSH_PLAN.md). */
+  ssh?: { share: boolean };
   /**
    * One more for every change of the settings in effect (a client's, or a hand edit of config.toml
    * the daemon reloaded). `update_config` with `base_revision` is refused (`stale`) once it moved on.
@@ -783,7 +802,7 @@ export interface CheckpointsConfig {
 
 /**
  * JSON merge-patch accepted by `update_config`. Field allowlist (anything else → `forbidden_field`):
- * `ui.*`, `default_model`, `default_effort`, `permission_mode`, `resume_on_start`,
+ * `ui.*`, `default_model`, `default_effort`, `permission_mode`, `resume_on_start`, `quick_reply`,
  * `providers.<id>.{model_filter, curate_models, discover_models}`, `search.*`,
  * `desktop.{enabled, signal, whole_screen, allow_apps, deny_apps}` (app names, never paths),
  * `browser.{enabled, headless, idle_minutes, solver, daily_cap_usd, insecure}` (never `browser.path`),
@@ -795,8 +814,11 @@ export interface ConfigPatch {
   default_effort?: Effort | null;
   permission_mode?: PermissionMode | null;
   resume_on_start?: boolean | null;
+  quick_reply?: boolean | null;
   ui?: { [K in keyof UiConfig]?: UiConfig[K] | null } | null;
-  providers?: Record<string, { model_filter?: string[] | null; curate_models?: boolean | null; discover_models?: boolean | null }>;
+  providers?: Record<string, { model_filter?: string[] | null; curate_models?: boolean | null; discover_models?: boolean | null; context_sizes?: Record<string, number | null> | null }>;
+  /** The models agents of new chats may use; empty = the chat's own model. */
+  agent_models?: ModelRef[] | null;
   search?: { [K in keyof SearchConfig]?: SearchConfig[K] | null };
   desktop?: { enabled?: boolean | null; signal?: DesktopSignal | null; whole_screen?: boolean | null; allow_apps?: string[] | null; deny_apps?: string[] | null };
   browser?: { enabled?: boolean | null; headless?: boolean | null; idle_minutes?: number | null; solver?: CaptchaSolver | null; daily_cap_usd?: number | null; insecure?: boolean | null };
@@ -853,6 +875,9 @@ export interface ProviderEdit {
   model_filter?: string[] | null;
   curate_models?: boolean | null;
   discover_models?: boolean | null;
+  /** Requests at once / in a minute; 0 removes the limit. */
+  max_concurrent?: number | null;
+  requests_per_minute?: number | null;
 }
 
 /** `update_provider`: saved or not, and the connection test (null when only model-list settings changed). */
@@ -1034,6 +1059,67 @@ export interface McpServerEdit {
 export interface ListMcpServersResult {
   servers: McpServerStatus[];
   tool_search: ToolSearchMode;
+}
+
+export interface McpArgument {
+  name: string;
+  title: string | null;
+  description: string;
+  required: boolean;
+}
+
+/** A prompt of a running MCP server (`/server:name`). */
+export interface McpPromptInfo {
+  server: string;
+  name: string;
+  title: string | null;
+  description: string;
+  arguments: McpArgument[];
+  /** The server suggests values (`complete_mcp_argument`). */
+  completes: boolean;
+}
+
+export interface McpResourceInfo {
+  server: string;
+  uri: string;
+  name: string;
+  title: string | null;
+  description: string;
+  mime: string | null;
+  size: number | null;
+}
+
+/** A family of resources: the app fills in the RFC 6570 `uri_template`. */
+export interface McpTemplateInfo {
+  server: string;
+  uri_template: string;
+  name: string;
+  title: string | null;
+  description: string;
+  mime: string | null;
+  completes: boolean;
+}
+
+/** `list_mcp_context`: what the running servers of a session (or folder) offer for a message. */
+export interface ListMcpContextResult {
+  prompts: McpPromptInfo[];
+  resources: McpResourceInfo[];
+  templates: McpTemplateInfo[];
+  /** Servers still starting, or still telling what they have: an `mcp_status` event says when to ask again. */
+  starting: string[];
+}
+
+/** `get_mcp_prompt`: the text and attachments of a message, not sent yet. */
+export interface McpPromptResult {
+  text: string;
+  attachments: AttachmentMeta[];
+  notes: string[];
+}
+
+/** `read_mcp_resource`: the resource stored as attachments for `send_message`. */
+export interface McpResourceResult {
+  attachments: AttachmentMeta[];
+  notes: string[];
 }
 
 /** `desktop_activity`: the latest `desktop` calls, newest first (at most 100, since the daemon started). */
@@ -1540,6 +1626,61 @@ export interface AgentMeta {
   reported_seq: number | null;
   /** The agent works in a git worktree of its own (`task { worktree: true }`); null: in its lead's folder. */
   worktree: AgentWorktree | null;
+  /** Its type, as it was when it started (`null`: a plain explore or general agent). */
+  type?: AgentType | null;
+  /** The parts its report should have and has not, after codado asked once more. */
+  missing?: string[];
+  /** Its type's limits it passed, in words (they only warn). */
+  over?: string[];
+}
+
+// ---- agent types (docs/AGENT_TYPES.md) ----------------------------------------------------------
+
+export interface AgentTypeLimits {
+  steps?: number | null;
+  usd?: number | null;
+  minutes?: number | null;
+}
+
+/** A kind of agent: what it may use, what it must deliver and how it works. */
+export interface AgentType {
+  name: string;
+  description: string;
+  base: AgentKind;
+  models?: ModelRef[];
+  /** A model that holds at least this many tokens. */
+  context?: number | null;
+  effort?: Effort | null;
+  /** The only tools it keeps of its base's; empty = all. */
+  tools?: string[];
+  /** The parts its report must have. */
+  result?: string[];
+  limits?: AgentTypeLimits;
+  /** null = as the chat is set. */
+  worktree?: boolean | null;
+  instructions?: string;
+}
+
+export type AgentTypeSource = 'built_in' | 'user' | 'project';
+export type AgentTypeState = 'active' | 'pending' | 'denied' | 'broken';
+
+export interface AgentTypeView extends AgentType {
+  source: AgentTypeSource;
+  state: AgentTypeState;
+  path?: string | null;
+  fingerprint?: string | null;
+  problem?: string | null;
+  /** Another type of the same name is used instead. */
+  overridden?: boolean;
+}
+
+export interface AgentTypesResult {
+  types: AgentTypeView[];
+  user_dir: string;
+  project_dir?: string | null;
+  /** Tools of a `general` and of an `explore` agent. */
+  tools: string[];
+  read_tools: string[];
 }
 
 // ---- agent worktrees and groups (docs/AGENT_WORKTREES_PLAN.md, docs/CONNECTED_AGENTS_PLAN.md) --
@@ -1610,6 +1751,8 @@ export interface AgentOptions {
   worktrees: boolean;
   /** The manager disposition (top-level sessions): orchestrate agents, rarely interrupt. */
   manager: boolean;
+  /** The models the session's agents may use; absent or empty = no list (the session's own model). */
+  models?: ModelRef[];
 }
 
 /** One post on an agent group's board. */
@@ -1999,6 +2142,11 @@ export type Command =
   /** Write a note; one of the same name and project is replaced. */
   | { type: 'save_memory'; project?: string | null; name: string; description: string; kind: MemoryKind; text: string }
   | { type: 'delete_memory'; project?: string | null; name: string }
+  /** The agent types; `project`: a folder whose own ones count too. */
+  | { type: 'list_agent_types'; project?: string | null }
+  | { type: 'save_agent_type'; project?: string | null; replaces?: string | null; path?: string | null; agent_type: AgentType }
+  | { type: 'delete_agent_type'; project?: string | null; name: string; path?: string | null }
+  | { type: 'trust_agent_type'; project: string; name: string; path?: string | null; allow: boolean | null; fingerprint?: string | null }
   /** Open a terminal in the session's folder (`shell`: `powershell`, `bash`, `cmd`; null: the default). */
   | { type: 'terminal_open'; session_id: SessionId; shell?: string | null; cols: number; rows: number }
   | { type: 'terminal_list'; session_id: SessionId | null }
@@ -2101,12 +2249,26 @@ export type Command =
   /** Starts signing in to a remote server: open `url` in the browser. */
   | { type: 'mcp_sign_in'; name: string; project?: string | null }
   | { type: 'mcp_sign_out'; name: string; project?: string | null }
+  | { type: 'list_mcp_context'; session_id?: SessionId | null; cwd?: string | null }
+  | { type: 'get_mcp_prompt'; session_id?: SessionId | null; cwd?: string | null; server: string; name: string; arguments?: Record<string, string> }
+  | { type: 'read_mcp_resource'; session_id?: SessionId | null; cwd?: string | null; server: string; uri: string }
+  | {
+      type: 'complete_mcp_argument';
+      session_id?: SessionId | null;
+      cwd?: string | null;
+      server: string;
+      prompt?: string | null;
+      template?: string | null;
+      argument: string;
+      value: string;
+      arguments?: Record<string, string>;
+    }
   /** What an agent changed in its git worktree. */
   | { type: 'agent_worktree_diff'; session_id: SessionId }
   /** Merge, keep or discard an agent's worktree (the user decides: no prompt). */
   | { type: 'resolve_agent_worktree'; session_id: SessionId; action: WorktreeAction }
   /** A session's agent defaults; a field left out keeps its value. */
-  | { type: 'set_agent_options'; session_id: SessionId; worktrees?: boolean; manager?: boolean }
+  | { type: 'set_agent_options'; session_id: SessionId; worktrees?: boolean; manager?: boolean; models?: ModelRef[] }
   /** The agent group of a session: root, board, recent links. */
   | { type: 'get_agent_group'; session_id: SessionId };
 
@@ -2157,6 +2319,10 @@ export interface CommandResults {
   list_memories: ListMemoriesResult;
   save_memory: MemoryNote;
   delete_memory: EmptyResult;
+  list_agent_types: AgentTypesResult;
+  save_agent_type: AgentTypeView;
+  delete_agent_type: EmptyResult;
+  trust_agent_type: AgentTypeView;
   terminal_open: TerminalInfo;
   terminal_list: TerminalListResult;
   terminal_attach: TerminalInfo;
@@ -2207,6 +2373,10 @@ export interface CommandResults {
   trust_mcp_server: { server: McpServerStatus };
   mcp_sign_in: { url: string };
   mcp_sign_out: EmptyResult;
+  list_mcp_context: ListMcpContextResult;
+  get_mcp_prompt: McpPromptResult;
+  read_mcp_resource: McpResourceResult;
+  complete_mcp_argument: { values: string[] };
   agent_worktree_diff: AgentWorktreeDiff;
   resolve_agent_worktree: ResolveWorktreeResult;
   set_agent_options: AgentOptions;
@@ -2242,6 +2412,10 @@ export const OPTIONAL_COMMANDS = [
   'list_memories',
   'save_memory',
   'delete_memory',
+  'list_agent_types',
+  'save_agent_type',
+  'delete_agent_type',
+  'trust_agent_type',
   'terminal_open',
   'terminal_list',
   'terminal_attach',
@@ -2292,6 +2466,10 @@ export const OPTIONAL_COMMANDS = [
   'trust_mcp_server',
   'mcp_sign_in',
   'mcp_sign_out',
+  'list_mcp_context',
+  'get_mcp_prompt',
+  'read_mcp_resource',
+  'complete_mcp_argument',
   'agent_worktree_diff',
   'resolve_agent_worktree',
   'set_agent_options',

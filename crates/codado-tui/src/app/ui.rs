@@ -457,14 +457,15 @@ impl App {
                 out.push(Line::styled(format!("      … {hidden} more"), theme::faint()));
             }
         }
-        let mut queued: Vec<(String, Delivery)> = s.queued.iter().map(|q| (q.text.clone(), q.delivery)).collect();
+        let mut queued: Vec<(String, Delivery, Option<&str>)> =
+            s.queued.iter().map(|q| (q.text.clone(), q.delivery, q.quick_reply.as_deref())).collect();
         for q in self.queued_local.iter().filter(|q| q.session == s.id) {
-            if !queued.iter().any(|(t, _)| *t == q.text) {
-                queued.push((q.text.clone(), q.delivery));
+            if !queued.iter().any(|(t, ..)| *t == q.text) {
+                queued.push((q.text.clone(), q.delivery, None));
             }
         }
         let shown = queued.len().min(3);
-        for (text, delivery) in queued.iter().take(shown) {
+        for (text, delivery, reply) in queued.iter().take(shown) {
             let (label, bg) = match delivery {
                 Delivery::Steer => ("  steer  ", theme::PURPLE),
                 Delivery::Interrupt => (" interrupt ", theme::RED),
@@ -478,6 +479,10 @@ impl App {
                 Span::raw(" "),
                 Span::styled(truncate(first, w.saturating_sub(12)), theme::dim()),
             ]));
+            // The quick reply to it (docs/QUICK_REPLY.md); the transcript shows all of it later.
+            for (i, line) in reply.iter().flat_map(|r| word_wrap(r, w.saturating_sub(6), 4)).enumerate() {
+                out.push(Line::from(vec![Span::styled(if i == 0 { "  ↳ " } else { "    " }, theme::faint()), Span::styled(line, theme::text())]));
+            }
         }
         if queued.len() > shown {
             out.push(Line::styled(format!("  … {} more queued", queued.len() - shown), theme::faint()));
@@ -673,4 +678,24 @@ fn styled_row(text: &str, start: usize, end: usize, labels: &[(usize, usize)]) -
         spans.push(Span::styled(text[pos..end].to_owned(), theme::bright()));
     }
     Line::from(spans)
+}
+
+/// `text` in at most `max` lines of `w` columns, cut with an ellipsis.
+fn word_wrap(text: &str, w: usize, max: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        let full = lines.len() == max;
+        match lines.last_mut() {
+            Some(l) if str_width(l) + 1 + str_width(word) <= w => {
+                l.push(' ');
+                l.push_str(word);
+            }
+            Some(l) if full => {
+                *l = truncate(&format!("{l} …"), w);
+                return lines;
+            }
+            _ => lines.push(truncate(word, w)),
+        }
+    }
+    lines
 }

@@ -833,6 +833,24 @@ impl Client {
         self.request(Command::McpSignOut { name: name.to_owned(), project: project.map(str::to_owned) }).await.map(drop)
     }
 
+    /// Prompts and resources of the running servers of a session.
+    pub async fn list_mcp_context(&self, session_id: &SessionId) -> Result<codado_core::mcp::ListMcpContextResult> {
+        let cmd = Command::ListMcpContext { session_id: Some(session_id.clone()), cwd: None };
+        decode("list_mcp_context", "list_mcp_context", self.request(cmd).await?)
+    }
+
+    /// Fills in a server's prompt: the text and attachments of a message, not sent yet.
+    pub async fn get_mcp_prompt(
+        &self,
+        session_id: &SessionId,
+        server: &str,
+        name: &str,
+        arguments: std::collections::BTreeMap<String, String>,
+    ) -> Result<codado_core::mcp::McpPromptResult> {
+        let cmd = Command::GetMcpPrompt { session_id: Some(session_id.clone()), cwd: None, server: server.to_owned(), name: name.to_owned(), arguments };
+        decode("get_mcp_prompt", "get_mcp_prompt", self.request(cmd).await?)
+    }
+
     /// The OpenAI-compatible services the daemon knows by name.
     pub async fn list_provider_presets(&self) -> Result<Vec<codado_core::protocol::ProviderPreset>> {
         let r: codado_core::protocol::ListProviderPresetsResult =
@@ -956,7 +974,13 @@ impl Client {
 
     /// Sets a session's agent defaults (worktrees, the manager disposition); `None` keeps a value.
     pub async fn set_agent_options(&self, id: &SessionId, worktrees: Option<bool>, manager: Option<bool>) -> Result<AgentOptions> {
-        let cmd = Command::SetAgentOptions { session_id: id.clone(), worktrees, manager };
+        let cmd = Command::SetAgentOptions { session_id: id.clone(), worktrees, manager, models: None };
+        decode("set_agent_options", "agent_options", self.request(cmd).await?)
+    }
+
+    /// Sets the models a session's agents may use (empty: no list).
+    pub async fn set_agent_models(&self, id: &SessionId, models: Vec<ModelRef>) -> Result<AgentOptions> {
+        let cmd = Command::SetAgentOptions { session_id: id.clone(), worktrees: None, manager: None, models: Some(models) };
         decode("set_agent_options", "agent_options", self.request(cmd).await?)
     }
 

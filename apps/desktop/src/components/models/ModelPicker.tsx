@@ -4,11 +4,14 @@ import { isAgentSession } from '@/lib/agents';
 import { refreshModels, updateConfig, useAttachmentDrafts, useConfig, useFeature, useModels, useModelsLoaded, useNow, useProviders, useSession, useSessions } from '@/lib/api';
 import { findModel, modelRefOf, providerTile, splitModelRef } from '@/lib/format';
 import type { Effort, ModelInfo, ModelRef } from '@/lib/protocol/types';
-import { Button, IconButton, Kbd, Modal, Spinner } from '../common';
+import { Button, IconButton, Kbd, Modal, Segmented, Spinner } from '../common';
 import { focusedSessionId, getActivePane, openSettings, useModelPicker, type ModelPickerState } from '../app/route';
 import { pushToast } from '../app/toastStore';
 import { nextEffort } from '../composer/EffortSegment';
 import { effortFor, useComposerTarget } from '../composer/target';
+import { AgentModelsFooter } from './AgentModelsFooter';
+import { MAX_AGENT_MODELS, sameList, setDefaultAgentModels, useAgentModels } from './agentModels';
+import { ContextSizeNote } from './ContextSizeNote';
 import { coldCacheCost, matchesFilter, needsKey, pickerProviders, providerCollapsed, providerHealth, providerHost, recentModels, searchModels, type ModelFilter } from './catalog';
 import { ModelFilters } from './ModelFilters';
 import { ModelPickerFooter } from './ModelPickerFooter';
@@ -160,7 +163,15 @@ function PickerDialog({ state, onClose }: { state: Extract<ModelPickerState, { o
   const isDefault = initial.kind === 'default';
   const currentRef: ModelRef | null = isDefault ? (config?.default_model ?? null) : target.model;
   const currentEffort: Effort = isDefault ? (config?.default_effort ?? 'high') : target.effort;
-  const imageCount = isDefault ? 0 : drafts.filter((d) => d.kind === 'image' && d.status !== 'error').length;
+  // The other side of the picker: the models this chat's agents may use. An agent keeps to the
+  // list of the chat it belongs to, so it has none of its own.
+  const forAgents = useAgentModels(initial.kind, initial.sid);
+  const hasAgents = forAgents.supported && !(session && isAgentSession(session));
+  const [side, setSide] = useState<'chat' | 'agents'>(state.agents ? 'agents' : 'chat');
+  const agents = hasAgents && side === 'agents';
+  /** The model whose context size is being corrected. */
+  const [sizing, setSizing] = useState<ModelRef | null>(null);
+  const imageCount = isDefault || agents ? 0 : drafts.filter((d) => d.kind === 'image' && d.status !== 'error').length;
 
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<ModelFilter>('all');
@@ -269,6 +280,13 @@ function PickerDialog({ state, onClose }: { state: Extract<ModelPickerState, { o
     }
   };
   const use = (r: Row, asDefault = false) => {
+    if (agents) {
+      const chosenOnes = forAgents.list;
+      if (chosenOnes.includes(r.ref)) return forAgents.set(chosenOnes.filter((x) => x !== r.ref));
+      if (r.unusable) return open(r.model.provider);
+      if (chosenOnes.length >= MAX_AGENT_MODELS) return pushToast({ kind: 'info', title: `A list holds up to ${MAX_AGENT_MODELS} models`, ttl: 4000 });
+      return forAgents.set([...chosenOnes, r.ref]);
+    }
     // A favourite whose provider lost its key: show what is wrong instead of picking it.
     if (r.unusable && r.ref !== currentRef) return open(r.model.provider);
     const eff = r.ref === hl?.ref ? effort : effortFor(r.model, currentEffort);
@@ -304,6 +322,10 @@ function PickerDialog({ state, onClose }: { state: Extract<ModelPickerState, { o
     const r = rowsRef.current.find((x) => x.ref === ref);
     if (r) latest.current.use(r);
   }, []);
+  const onSize = useCallback((ref: ModelRef) => {
+    setHighlight(ref);
+    setSizing(ref);
+  }, []);
   const onTogglePin = useCallback((ref: ModelRef) => {
     // Stay on this entry: the first favourites must not move the user to "Your models".
     setChosen((c) => c ?? (latest.current.view === RESULTS ? c : latest.current.view));
@@ -338,7 +360,7 @@ function PickerDialog({ state, onClose }: { state: Extract<ModelPickerState, { o
     } else if (e.key === 'Enter' && hl && !onControl) {
       e.preventDefault();
       use(hl, e.shiftKey && canSetDefault);
-    } else if (e.key.toLowerCase() === 'e' && (e.ctrlKey || e.metaKey) && !e.altKey && hlModel?.effort_levels.length) {
+    } else if (e.key.toLowerCase() === 'e' && (e.ctrlKey || e.metaKey) && !e.altKey && !agents && hlModel?.effort_levels.length) {
       // Ctrl E cycles the footer effort (Shift reverses). preventDefault keeps the global Ctrl E
       // (the session's effort) from firing too.
       e.preventDefault();
@@ -350,6 +372,8 @@ function PickerDialog({ state, onClose }: { state: Extract<ModelPickerState, { o
     }
   };
 
+  const sizeModel = (sizing && findModel(models, sizing)) || hlModel;
+  const showKeys = typeof style.height !== 'number' || style.height >= ROOMY;
   const enterLabel = isDefault ? 'set as default' : initial.kind === 'home' ? 'use for the new session' : 'use in this session';
   const hasDeepSeek = rows.some((r) => r.model.provider === 'deepseek');
   const title = provider ? provider.label : view === MINE ? 'Your models' : 'All providers';
@@ -385,6 +409,17 @@ function PickerDialog({ state, onClose }: { state: Extract<ModelPickerState, { o
           placeholder="Search every provider"
           className="min-w-0 flex-1 bg-transparent text-md text-fg outline-none placeholder:text-fg-3"
         />
+        {hasAgents ? (
+          <Segmented
+            label="Choose models for"
+            value={side}
+            onChange={(v) => setSide(v as 'chat' | 'agents')}
+            items={[
+              { value: 'chat', label: isDefault ? 'New chats' : 'This chat' },
+              { value: 'agents', label: isDefault ? 'Their agents' : 'Its agents', count: forAgents.list.length || undefined },
+            ]}
+          />
+        ) : null}
         <IconButton label="Refresh model list" size={28} onClick={() => void refresh()} disabled={refreshing}>
           {refreshing ? <Spinner size={14} decorative /> : <RefreshCw size={15} strokeWidth={1.75} />}
         </IconButton>
@@ -432,7 +467,7 @@ function PickerDialog({ state, onClose }: { state: Extract<ModelPickerState, { o
               </span>
             </div>
           ) : null}
-          <div ref={listRef} id={listId} role="listbox" aria-label="Models" className="min-h-0 flex-1 overflow-y-auto px-3 pb-3">
+          <div ref={listRef} id={listId} role="listbox" aria-label={agents ? 'Models for agents' : 'Models'} aria-multiselectable={agents || undefined} className="min-h-0 flex-1 overflow-y-auto px-3 pb-3">
             {sections.map((s) => (
               <div key={s.title ?? ''} role="group" aria-label={s.title ?? title}>
                 {s.title && sections.length > 1 ? <div className="px-3 pt-3 pb-1.5 text-xs font-medium text-fg-3 first:pt-1">{s.title}</div> : null}
@@ -446,6 +481,8 @@ function PickerDialog({ state, onClose }: { state: Extract<ModelPickerState, { o
                     selected={hl?.ref === r.ref}
                     note={r.unusable ? 'Its provider needs a working key' : imageCount > 0 && !r.model.supports_images ? "Can't see the attached image" : null}
                     pinned={pinned.has(r.ref)}
+                    checked={agents ? forAgents.list.includes(r.ref) : null}
+                    onSize={onSize}
                     onHover={onHover}
                     onPick={onPick}
                     onTogglePin={onTogglePin}
@@ -474,6 +511,27 @@ function PickerDialog({ state, onClose }: { state: Extract<ModelPickerState, { o
           </div>
         </div>
       </div>
+      {sizeModel?.context_source ? <ContextSizeNote key={modelRefOf(sizeModel)} model={sizeModel} editing={sizing === modelRefOf(sizeModel)} onEdit={(on) => {
+            setSizing(on ? modelRefOf(sizeModel) : null);
+            // Its field goes away: the keys work in the list again.
+            if (!on) inputRef.current?.focus();
+          }}
+        /> : null}
+      {agents ? (
+        <AgentModelsFooter
+          list={forAgents.list}
+          empty={isDefault ? "None chosen: agents use their chat's model." : "None chosen: agents use this chat's model."}
+          onRemove={(ref) => forAgents.set(forAgents.list.filter((x) => x !== ref))}
+          onClear={() => forAgents.set([])}
+          onDefault={
+            isDefault || !canSetDefault || sameList(forAgents.list, forAgents.standard)
+              ? null
+              : () => void setDefaultAgentModels(forAgents.list)
+          }
+          onDone={onClose}
+          showKeys={showKeys}
+        />
+      ) : (
       <ModelPickerFooter
         model={hlModel}
         effort={effort}
@@ -482,8 +540,9 @@ function PickerDialog({ state, onClose }: { state: Extract<ModelPickerState, { o
         isCurrent={!!hl && hl.ref === currentRef}
         enterLabel={enterLabel}
         showDefault={canSetDefault && !isDefault}
-        showKeys={typeof style.height !== 'number' || style.height >= ROOMY}
+        showKeys={showKeys}
       />
+      )}
     </Modal>
   );
 }

@@ -212,9 +212,9 @@ export function toolTarget(part: ToolCallPart, cwd?: string): string {
       return agentTargets(input);
     case 'agent_manage':
       return [str(input.action), agentTargets(input)].filter(Boolean).join(' ');
-    // "merge <agent>" (keep, discard).
+    // "merge <agents>" (keep, discard).
     case 'agent_merge':
-      return [str(input.action) ?? 'merge', str(input.agent_id)].filter(Boolean).join(' ');
+      return [str(input.action) ?? 'merge', agentTargets(input)].filter(Boolean).join(' ');
     // A post's first line, or "read".
     case 'agent_board':
       return str(input.text)?.split('\n')[0] ?? 'read';
@@ -227,7 +227,7 @@ export function toolTarget(part: ToolCallPart, cwd?: string): string {
   }
 }
 
-/** The agents an `agent_delete` / `agent_manage` call names, as its header reads them. */
+/** The agents an `agent_delete` / `agent_manage` / `agent_merge` call names, as its header reads them. */
 function agentTargets(input: Record<string, unknown>): string {
   if (input.all === 'finished' || input.all === true) return 'all finished agents';
   const ids = Array.isArray(input.agent_ids) ? input.agent_ids.filter((x): x is string => typeof x === 'string' && !!x) : [];
@@ -253,6 +253,15 @@ export function symbolCounts(part: ToolCallPart): { definitions: number; referen
     definitions: md.kind === 'reference' ? 0 : count(md.definitions_count, md.definitions),
     references: md.kind === 'definition' ? 0 : count(md.references_count, md.references),
   };
+}
+
+/** "1 definition · 2 references" of a symbol search (`find_symbol`, `grep` with `symbol`), or null when it is none. */
+function symbolSummary(part: ToolCallPart): string | null {
+  const counts = symbolCounts(part);
+  if (!counts) return null;
+  const { definitions: d, references: r } = counts;
+  if (d + r === 0) return 'no matches';
+  return [d ? plural(d, 'definition', 'definitions') : null, r ? plural(r, 'reference', 'references') : null].filter(Boolean).join(' · ');
 }
 
 /** `https://www.github.com/login` → `github.com`; `http://localhost:3000/` → `localhost:3000`. */
@@ -380,6 +389,8 @@ export function toolMeta(part: ToolCallPart): string {
       return n != null ? plural(n, 'line', 'lines') : '';
     }
     case 'grep': {
+      const found = symbolSummary(part);
+      if (found != null) return found;
       const md = metadataOf<GrepMetadata>(part);
       if (md.matches != null) return plural(md.matches, 'match', 'matches');
       return md.files != null ? plural(md.files, 'file', 'files') : '';
@@ -402,9 +413,9 @@ export function toolMeta(part: ToolCallPart): string {
     case 'task': {
       // Older (in-memory subagent) results: `agent` + `steps`; agents as sessions: `kind`.
       // `context: 'summary'`: the agent started with a summary of this conversation.
-      const md = metadataOf<{ agent?: string; kind?: string; steps?: number; context?: string }>(part);
+      const md = metadataOf<{ agent?: string; kind?: string; type?: string; steps?: number; context?: string }>(part);
       const bits: string[] = [];
-      const kind = typeof md.kind === 'string' && md.kind ? md.kind : md.agent;
+      const kind = (typeof md.type === 'string' && md.type) || (typeof md.kind === 'string' && md.kind) || md.agent;
       if (kind) bits.push(kind);
       if (md.context === 'summary') bits.push('with context');
       if (typeof md.steps === 'number') bits.push(plural(md.steps, 'step', 'steps'));
@@ -428,11 +439,7 @@ export function toolMeta(part: ToolCallPart): string {
       return typeof md.symbols_count === 'number' ? plural(md.symbols_count, 'symbol', 'symbols') : '';
     }
     case 'find_symbol': {
-      const counts = symbolCounts(part);
-      if (!counts) return '';
-      const { definitions: d, references: r } = counts;
-      if (d + r === 0) return 'no matches';
-      return [d ? plural(d, 'definition', 'definitions') : null, r ? plural(r, 'reference', 'references') : null].filter(Boolean).join(' · ');
+      return symbolSummary(part) ?? '';
     }
     case 'git': {
       const md = metadataOf<{ action?: string }>(part);

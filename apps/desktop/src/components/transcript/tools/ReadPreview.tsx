@@ -451,7 +451,7 @@ function symbolHits(v: unknown): SymbolHit[] {
 }
 
 /**
- * `find_symbol` metadata `{ query, definitions: [{ file, line, text }], references: [...],
+ * `find_symbol` (and `grep` with `symbol`) metadata `{ query, definitions: [{ file, line, text }], references: [...],
  * definitions_count, references_count }`, or null without it. The lists are capped (30 / 60); the
  * counts are every match (`symbolCounts`).
  */
@@ -525,6 +525,8 @@ export const ReadPreview = memo(function ReadPreview({ part, uiKey }: { part: To
     case 'read':
       return <ReadLines part={part} uiKey={uiKey} />;
     case 'grep': {
+      // `symbol: true`: definitions and uses, as find_symbol gave them.
+      if (symbolGroups(part)) return <FindSymbolView part={part} uiKey={uiKey} />;
       const input = parseToolInput(part);
       return <PlainLines text={out.content} uiKey={uiKey} highlight={typeof input?.pattern === 'string' ? input.pattern : null} />;
     }

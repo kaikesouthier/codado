@@ -79,10 +79,10 @@ fn schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "command": {"type": "string", "description": "The command or multi-line script to run, exactly as you would type it in the shell"},
-            "timeout_ms": {"type": "integer", "minimum": 1000, "description": "Normally leave this out. How long this call waits before the command goes on as a background job (default 120000). It never ends the command, so there is no need to guess high"},
-            "workdir": {"type": "string", "description": "Directory to run in (default: the session working directory)"},
-            "background": {"type": "boolean", "default": false, "description": "Start as a background job and return its job_id immediately (for servers, watchers, long builds)"}
+            "command": {"type": "string"},
+            "timeout_ms": {"type": "integer", "minimum": 1000, "description": "Normally left out: when to go on in the background (default 120000). It never ends the command"},
+            "workdir": {"type": "string", "description": "Default: the working directory"},
+            "background": {"type": "boolean", "description": "Return a job_id at once"}
         },
         "required": ["command"],
         "additionalProperties": false
@@ -121,6 +121,15 @@ impl ShellSpec {
     /// (code page 65001). Native programs that follow the console code page (cmd builtins, .NET,
     /// localized system tools) then write UTF-8 instead of the OEM code page, and cmd.exe reads the
     /// rest of its script as UTF-8, so non-ASCII paths and arguments survive.
+    /// The script for an agent's command: with the shared `ssh` in front, in the shells that have it.
+    fn agent_script(&self, command: &str, front: Option<&crate::ssh_front::Front>) -> Vec<u8> {
+        let mut script = self.script_bytes(command);
+        if let (ShellKind::Bash | ShellKind::Sh, Some(f)) = (self.kind, front) {
+            script.splice(0..0, f.prelude().into_bytes());
+        }
+        script
+    }
+
     pub(crate) fn script_bytes(&self, command: &str) -> Vec<u8> {
         let body = to_lf(command);
         match self.kind {
@@ -191,8 +200,8 @@ impl ShellSpec {
         let os = if cfg!(windows) { "Windows" } else if cfg!(target_os = "macos") { "macOS" } else { "Linux" };
         match self.kind {
             ShellKind::Bash if cfg!(windows) => format!(
-                "Run a shell command on {os} in {} (POSIX syntax; use forward slashes in paths, e.g. C:/Users/x \
-                 or /c/Users/x; Windows programs like cargo, git, node and python are available).",
+                "Run a shell command on {os} in {} (POSIX syntax, paths like C:/Users/x; \
+                 Windows programs work).",
                 self.label
             ),
             ShellKind::Bash | ShellKind::Sh => format!("Run a shell command on {os} in {} (POSIX syntax).", self.label),
@@ -687,19 +696,13 @@ impl Tool for ShellTool {
             Err(_) => "Run a shell command.".to_owned(),
         };
         let description = format!(
-            "{intro} The command runs exactly as written from a script file, so no extra quoting or escaping \
-             is needed; multi-line scripts and here-docs work. Each call starts a fresh shell: cd and \
-             variables do not persist, so pass workdir instead of `cd dir && ...`. stdin is closed, so \
-             interactive prompts fail: use non-interactive flags (-y, --yes, --no-pager). stdout and stderr \
-             are merged and ANSI colors removed; output longer than 30000 characters keeps its beginning and \
-             end, and the full output is saved to a file you can read or grep. A non-zero exit code is \
-             reported at the end as [exit code N]. The call returns as soon as the command ends; one still \
-             running after 120000 ms (or timeout_ms) is not stopped: it goes on as a background job, and you \
-             are told when it ends. Processes a command leaves running in the background (`&`) are \
-             stopped when it finishes: for servers, watchers and other long-running processes set \
-             background=true, which returns a job_id at once; read its output with job_output and stop it \
-             with job_kill. Prefer the read, grep, glob, list, edit and write tools over cat, grep, find, \
-             ls, sed and echo for working with files."
+            "{intro} It runs as a script file, exactly as written: multi-line scripts and here-docs work, no extra \
+             quoting. Every call is a fresh shell (pass workdir instead of cd) with stdin closed (use -y, --no-pager). \
+             The result ends with [exit code N] when that is not 0; of long output you get both ends and a file with \
+             the rest. A command still running after 2 minutes goes on as a background job, and you are told when it \
+             ends. Start servers and watchers with background=true (what `&` leaves behind is stopped), then use \
+             job_output and job_kill. To look at, find, search, list or change files use read, glob, grep, list and \
+             edit, not cat, find, grep, ls or sed."
         );
         ToolSpec { name: "shell".to_owned(), description, parameters: schema() }
     }
@@ -789,7 +792,8 @@ impl Tool for ShellTool {
         }
         cleanup_old_files();
         let id = JobId::new().0;
-        let script = match TempScript::create(&id, shell.ext(), &shell.script_bytes(&args.command)) {
+        let front = crate::ssh_front::get();
+        let script = match TempScript::create(&id, shell.ext(), &shell.agent_script(&args.command, front.as_ref())) {
             Ok(s) => s,
             Err(e) => {
                 return ToolOutput::error(format!(
@@ -799,23 +803,72 @@ impl Tool for ShellTool {
             }
         };
         let (shell_args, raw) = shell.args(&script.path);
-        let env_set = child_env(ctx.session_id.as_str());
+        let mut env_set = child_env(ctx.session_id.as_str());
+        if let Some(f) = front {
+            if !matches!(shell.kind, ShellKind::Bash | ShellKind::Sh) {
+                env_set.extend(f.path().map(|p| ("PATH".to_owned(), p)));
+            }
+            env_set.push(f.env);
+        }
         let env_remove = crate::childenv::removals(&ctx.shell);
         crate::memguard::set_enabled(ctx.limits.memory_guard);
-        let running = match spawn(SpawnRequest {
-            program: &shell.program,
-            args: &shell_args,
-            raw_args: raw.as_deref(),
-            workdir: &workdir,
-            env_set: &env_set,
-            env_remove: &env_remove,
-            script,
-        }) {
+        let start = {
+            let (program, workdir) = (shell.program.clone(), workdir.clone());
+            move |place: Option<crate::heavy::Place>| {
+                let running = spawn(SpawnRequest {
+                    program: &program,
+                    args: &shell_args,
+                    raw_args: raw.as_deref(),
+                    workdir: &workdir,
+                    env_set: &env_set,
+                    env_remove: &env_remove,
+                    script,
+                })?;
+                if let Some(p) = place {
+                    p.started(&running.tree);
+                }
+                Ok(running)
+            }
+        };
+        // A build waits for its memory rather than fight over it with the others (`crate::heavy`).
+        let place = crate::heavy::is_heavy(&args.command).then(crate::heavy::Place::ask);
+        let mut waited = Duration::ZERO;
+        if let Some(p) = place.as_ref().filter(|p| !p.may_start()) {
+            let mut later = args.background;
+            if !later {
+                ctx.output.send("[waiting for memory: other builds or tests are running]\n".to_owned());
+                tokio::select! {
+                    biased;
+                    () = ctx.cancel.cancelled() => {
+                        return ToolOutput::error("Error: stopped before it started: it was waiting for memory while other builds or tests ran.");
+                    }
+                    () = p.wait() => waited = p.waited(),
+                    // The user steers: it goes on waiting in the background.
+                    () = ctx.detach.cancelled() => later = true,
+                }
+            }
+            if later {
+                let start = async move {
+                    if let Some(p) = &place {
+                        p.wait().await;
+                    }
+                    start(place)
+                };
+                return start_waiting(&ctx, &shell, args.command, !args.background, start);
+            }
+        }
+        let running = match start(place) {
             Ok(r) => r,
             Err(e) => return ToolOutput::error(e),
         };
+        let told = |mut out: ToolOutput| {
+            if waited >= Duration::from_secs(5) {
+                out.content.push_str(&format!("\n[It started after {} s: it waited for memory while other builds or tests ran.]", waited.as_secs()));
+            }
+            out
+        };
         if args.background {
-            return start_background(&ctx, &shell, args.command, running).await;
+            return told(start_background(&ctx, &shell, args.command, running).await);
         }
         let timeout_ms = match args.timeout_ms {
             // Models sometimes pass seconds; nothing sensible finishes in under a second.
@@ -824,7 +877,7 @@ impl Tool for ShellTool {
             _ => ctx.limits.shell_timeout_ms,
         }
         .clamp(1000, ctx.limits.shell_max_timeout_ms.max(1000));
-        run_foreground(&ctx, &shell, &id, &args.command, running, timeout_ms, &workdir).await
+        told(run_foreground(&ctx, &shell, &id, &args.command, running, timeout_ms, &workdir).await)
     }
 }
 
@@ -912,6 +965,9 @@ async fn run_foreground(
     out.full_output_blob = blob;
     if truncated {
         out.metadata["full_output_path"] = json!(output_path.display().to_string());
+    }
+    if !is_error && let Some(hint) = crate::hints::after(&ctx.session_id, command, crate::safety::shell_dialect(&ctx.shell)) {
+        out.metadata[crate::hints::KEY] = json!(hint);
     }
     out
 }
@@ -1022,6 +1078,35 @@ fn exit_signal_note(status: Option<std::process::ExitStatus>) -> String {
     }
     let _ = status;
     "[process ended without an exit code]\n".to_owned()
+}
+
+/// A background job whose command waits for memory before it starts.
+fn start_waiting(
+    ctx: &ToolCtx,
+    shell: &ShellSpec,
+    command: String,
+    moved: bool,
+    start: impl Future<Output = Result<crate::process::Running, String>> + Send + 'static,
+) -> ToolOutput {
+    let id = ctx.jobs.start_later(ctx.session_id.clone(), command, shell.label.clone(), start);
+    let why = if moved { "The user sent a message, so this command moved to" } else { "This is" };
+    let content = format!(
+        "{why} background job {id}. It has not started yet: it waits for memory while other builds or tests run, and starts by itself. \
+         Use job_output with job_id={id} to read its output (wait_ms waits for it to finish) and job_kill to drop it. When it ends you get a note, \
+         but only while you are working: if the task depends on it, wait for it before you finish your answer."
+    );
+    let mut out = ToolOutput::ok(content).with_metadata(json!({
+        "job_id": id,
+        "pid": null,
+        "background": true,
+        "shell": shell.label,
+        "running": true,
+        "exit_code": null,
+    }));
+    if moved {
+        out.metadata["moved_to_background"] = json!(true);
+    }
+    out
 }
 
 async fn start_background(

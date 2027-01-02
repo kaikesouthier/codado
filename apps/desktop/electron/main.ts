@@ -81,6 +81,16 @@ const MOCK = DEV.mock;
  * is working. An app that this one restarts as inherits it.
  */
 const TEST_DRIVEN = process.env.CODADO_TEST_DRIVEN === '1';
+/**
+ * A test's window stays where no screen is: a window that only does not take the keyboard still
+ * covers what someone is looking at. CODADO_WINDOW_DISPLAY puts it on a screen, to watch a test.
+ */
+const OFF_SCREEN = TEST_DRIVEN && !process.env.CODADO_WINDOW_DISPLAY;
+if (OFF_SCREEN) {
+  // Windows tells Chromium that nobody sees the window; it has to draw all the same.
+  app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
+  app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+}
 const APP_ORIGIN = 'app://codado';
 const DIST = path.resolve(__dirname, '..', 'dist');
 const DEVTOOLS = !app.isPackaged || process.env.CODADO_DEVTOOLS === '1';
@@ -589,6 +599,7 @@ function start(): void {
       if (shown || win.isDestroyed()) return;
       shown = true;
       // A test-driven (or explicitly placed) window must not take focus from what the user is doing.
+      if (OFF_SCREEN) win.setPosition(20_000, 20_000);
       if (target || TEST_DRIVEN || app.commandLine.hasSwitch('remote-debugging-port')) win.showInactive();
       else win.show();
     };

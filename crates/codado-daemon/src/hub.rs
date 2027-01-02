@@ -128,6 +128,10 @@ pub(crate) struct HubInner {
     pub profiles: crate::agents::Profiles,
     /// MCP servers and their tools (see `crate::mcp`).
     pub mcp: Arc<crate::mcp::McpManager>,
+    /// The user's decisions about projects' agent types (see `crate::agent_types`).
+    pub agent_type_trust: Arc<crate::mcp::project::Trust>,
+    /// One change of an agent type's file at a time.
+    pub agent_type_lock: tokio::sync::Mutex<()>,
     pub bus: EventBus,
     pub jobs: Arc<JobRegistry>,
     pub announced_jobs: crate::jobs::Announced,
@@ -151,6 +155,8 @@ pub(crate) struct HubInner {
     /// `ConfigView::revision`: one more for every change of the configuration in effect.
     pub(crate) config_revision: AtomicU64,
     pub health: crate::health::Health,
+    /// How many requests go to a provider at once, and whose first.
+    pub gate: crate::gate::Gate,
     pub files: crate::files::FileIndex,
     /// How `set_watch` / `clear_watch` reach the watchguard module.
     pub watch: crate::watchguard::Control,
@@ -250,6 +256,8 @@ impl HubInner {
         let bus = EventBus::new(crate::events::BUS_CAPACITY);
         let mcp = crate::mcp::McpManager::new(&p.data_dir, bus.clone(), p.config.clone());
         let lsp = codado_tools::lsp::LspManager::new(p.config.lsp.clone(), p.config.shell.clone());
+        let gate = crate::gate::Gate::default();
+        gate.configure(&p.config);
         let inner = Arc::new(Self {
             blobs: p.store.blobs(),
             store: p.store,
@@ -265,6 +273,8 @@ impl HubInner {
             lsp,
             policy,
             install_id: p.install_id,
+            agent_type_trust: crate::agent_types::new_trust(&p.data_dir),
+            agent_type_lock: Default::default(),
             data_dir: p.data_dir,
             config_dir: p.config_dir,
             worktrees_dir: p.worktrees_dir,
@@ -273,6 +283,7 @@ impl HubInner {
             config_guard: Default::default(),
             config_revision: AtomicU64::new(1),
             health: Default::default(),
+            gate,
             files: Default::default(),
             watch: Default::default(),
             handoff_grace: p.handoff_grace,
@@ -349,6 +360,7 @@ impl HubInner {
             rt.spawn(codado_tools::browser::shutdown());
         }
         self.mcp.set_config(&config);
+        self.gate.configure(&config);
         self.lsp.set_config(config.lsp.clone(), config.shell.clone());
         let baseline = crate::config_watch::Baseline::of(&config);
         {
@@ -444,6 +456,11 @@ impl HubInner {
     }
 
     pub(crate) fn profile_for(&self, session: &Session) -> Arc<crate::agents::ToolProfile> {
+        self.profiles.narrowed(self.base_profile(session), session)
+    }
+
+    /// [`Self::profile_for`] before the session's agent type takes tools away.
+    fn base_profile(&self, session: &Session) -> Arc<crate::agents::ToolProfile> {
         let config = self.config();
         let opt = crate::agents::OptIn { desktop: config.desktop.enabled, browser: config.browser.enabled };
         self.profiles.for_session(session, config.limits.max_agent_depth, opt)
@@ -457,12 +474,13 @@ impl HubInner {
         session: &Session,
         wait: Option<&tokio_util::sync::CancellationToken>,
     ) -> (Arc<crate::agents::ToolProfile>, Vec<String>) {
-        let base = self.profile_for(session);
+        let base = self.base_profile(session);
         // The profile says which MCP tools it gets: none for prompt helpers, only those the user
         // marked read-only for `explore` agents (with or without the browser).
         let access = base.mcp;
         let window = self.providers().model_info(&session.model).map(|i| i.context_window);
-        self.mcp.session_profile(base, access, Path::new(&session.cwd), &session.meta, window, wait).await
+        let (profile, pending) = self.mcp.session_profile(base, access, Path::new(&session.cwd), &session.meta, window, wait).await;
+        (self.profiles.narrowed(profile, session), pending)
     }
 
     /// Runs `f` on the session's live state through its actor (loading the session if needed),
@@ -627,6 +645,7 @@ impl HubInner {
         self.jobs.kill_session_jobs(id).await;
         codado_tools::terminal::close_session(id);
         codado_tools::canvas::forget_session(id);
+        codado_tools::hints::forget_session(id);
         if let Some((wt, description)) = worktree {
             // Its jobs are stopped: nothing runs in the worktree any more.
             let agent = id.clone();
@@ -893,7 +912,12 @@ impl SessionHub {
     }
 
     pub async fn create_session(&self, params: NewSession) -> HubResult<Session> {
-        self.create_session_with_meta(params, serde_json::Value::Object(serde_json::Map::new())).await
+        let mut meta = serde_json::Value::Object(serde_json::Map::new());
+        let models = self.inner.config().agent_models.clone();
+        if !models.is_empty() {
+            codado_core::protocol::AgentOptions { models, ..Default::default() }.store_in(&mut meta);
+        }
+        self.create_session_with_meta(params, meta).await
     }
 
     /// Creates the session of an agent: `meta.agent` is set from the start, so its first turn
@@ -1044,7 +1068,7 @@ impl SessionHub {
         self.inner
             .with_state(id, move |g| {
                 let mut o = codado_core::protocol::AgentOptions::from_meta(&g.session.meta);
-                let before = o;
+                let before = o.clone();
                 if let Some(w) = worktrees {
                     o.worktrees = w;
                 }
@@ -1060,9 +1084,31 @@ impl SessionHub {
             .await
     }
 
+    /// The models a session's agents may use (`meta.agent_options.models`; empty: no list). Agents
+    /// that run already keep theirs.
+    pub async fn set_agent_models(&self, id: &SessionId, models: Vec<ModelRef>) -> HubResult<codado_core::protocol::AgentOptions> {
+        let models = crate::agent_models::clean(models).map_err(HubError::Invalid)?;
+        self.inner
+            .with_state(id, move |g| {
+                let mut o = codado_core::protocol::AgentOptions::from_meta(&g.session.meta);
+                if o.models != models {
+                    o.models = models;
+                    o.store_in(&mut g.session.meta);
+                    g.upserted();
+                }
+                o
+            })
+            .await
+    }
+
     /// codado's data folder, which holds the notes of the `memory` tool.
     pub(crate) fn memory_dir(&self) -> PathBuf {
         self.inner.data_dir.clone()
+    }
+
+    /// The agent types: the client commands (see `crate::agent_types`).
+    pub(crate) fn inner(&self) -> &Arc<HubInner> {
+        &self.inner
     }
 
     /// Where a terminal of session `id` opens; its changes go to every client.
@@ -1162,7 +1208,7 @@ impl SessionHub {
                 return Err(HubError::Invalid(format!("unknown attachment {a}")));
             }
         }
-        let msg = QueuedMessage { id: MessageId::new(), text, attachments, delivery, origin, created_at: now_ms(), client_msg_id, keep_tools };
+        let msg = QueuedMessage { id: MessageId::new(), text, attachments, delivery, origin, created_at: now_ms(), client_msg_id, keep_tools, quick_reply: None };
         self.inner.enqueue(id, |reply| ActorCmd::Send { msg, reply }).await
     }
 
@@ -1313,7 +1359,7 @@ impl SessionHub {
     }
 
     /// The working directory of a session (live or stored).
-    async fn session_cwd(&self, id: &SessionId) -> HubResult<String> {
+    pub(crate) async fn session_cwd(&self, id: &SessionId) -> HubResult<String> {
         Ok(self.session_row(id).await?.cwd)
     }
 
@@ -1626,6 +1672,12 @@ impl SessionHub {
         let mut plan = crate::forks::plan_fork(&source, &messages, &req, now_ms())?;
         drop(messages);
         plan.session.title = clean_title(&plan.session.title);
+        // The models the chat's agents may use are part of how the user set the chat up; an
+        // agent's are its group's.
+        let models = crate::agent_models::of_group(&self.inner, id).await;
+        if !models.is_empty() {
+            codado_core::protocol::AgentOptions { models, ..Default::default() }.store_in(&mut plan.session.meta);
+        }
         let fork_id = plan.session.id.clone();
         let copied_messages = plan.messages.len() as u64;
         self.inner
@@ -1988,7 +2040,7 @@ fn clean_title(t: &str) -> String {
 }
 
 /// Session working directories must be existing absolute local directories.
-async fn validate_cwd(cwd: &str) -> HubResult<String> {
+pub(crate) async fn validate_cwd(cwd: &str) -> HubResult<String> {
     let trimmed = cwd.trim();
     if trimmed.is_empty() {
         return Err(HubError::Invalid("cwd must not be empty".into()));

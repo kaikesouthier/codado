@@ -5,13 +5,17 @@
  */
 import { ProtocolError } from '../protocol/schemas';
 import type {
+  AttachmentMeta,
   Command,
   CommandResults,
   Event,
   ListMcpServersResult,
+  McpPromptInfo,
+  McpResourceInfo,
   McpServerEdit,
   McpServerStatus,
   McpServerView,
+  McpTemplateInfo,
   McpToolInfo,
   McpValueView,
 } from '../protocol/types';
@@ -19,11 +23,11 @@ import { PROJECTS } from './fixtures';
 
 type McpCommand = Extract<
   Command,
-  { type: 'list_mcp_servers' | 'add_mcp_server' | 'update_mcp_server' | 'remove_mcp_server' | 'restart_mcp_server' | 'mcp_server_log' | 'trust_mcp_server' | 'mcp_sign_in' | 'mcp_sign_out' }
+  { type: 'list_mcp_servers' | 'add_mcp_server' | 'update_mcp_server' | 'remove_mcp_server' | 'restart_mcp_server' | 'mcp_server_log' | 'trust_mcp_server' | 'mcp_sign_in' | 'mcp_sign_out' | 'list_mcp_context' | 'get_mcp_prompt' | 'read_mcp_resource' | 'complete_mcp_argument' }
 >;
 
 export function isMcpCommand(cmd: Command): cmd is McpCommand {
-  return /^(list_mcp_servers|add_mcp_server|update_mcp_server|remove_mcp_server|restart_mcp_server|mcp_server_log|trust_mcp_server|mcp_sign_in|mcp_sign_out)$/.test(cmd.type);
+  return /^(list_mcp_servers|add_mcp_server|update_mcp_server|remove_mcp_server|restart_mcp_server|mcp_server_log|trust_mcp_server|mcp_sign_in|mcp_sign_out|list_mcp_context|get_mcp_prompt|read_mcp_resource|complete_mcp_argument)$/.test(cmd.type);
 }
 
 const clone = <T>(v: T): T => structuredClone(v);
@@ -131,6 +135,29 @@ export function seedMcpServers(now: number): McpServerStatus[] {
   ];
 }
 
+/** What the mock's `github` offers the composer. */
+const PROMPTS: McpPromptInfo[] = [
+  {
+    server: 'github',
+    name: 'review_pr',
+    title: 'Review a pull request',
+    description: 'Reads the changes and looks for problems.',
+    arguments: [
+      { name: 'number', title: null, description: 'The number of the pull request.', required: true },
+      { name: 'focus', title: null, description: 'What to look at first, for example security.', required: false },
+    ],
+    completes: true,
+  },
+  { server: 'github', name: 'triage', title: null, description: 'Sorts the open issues by what matters most.', arguments: [], completes: true },
+];
+const RESOURCES: McpResourceInfo[] = [
+  { server: 'github', uri: 'repo://codado/README.md', name: 'README.md', title: null, description: 'The readme of this repository', mime: 'text/markdown', size: 6_240 },
+  { server: 'github', uri: 'repo://codado/releases', name: 'Releases', title: null, description: 'Every release with its notes', mime: 'application/json', size: null },
+];
+const TEMPLATES: McpTemplateInfo[] = [
+  { server: 'github', uri_template: 'issue://codado/{number}', name: 'Issue', title: null, description: 'One issue with its comments', mime: 'text/markdown', completes: true },
+];
+
 const sameDir = (a: string, b: string) => a.replace(/[\\/]+$/, '').toLowerCase() === b.replace(/[\\/]+$/, '').toLowerCase();
 
 export class MockMcp {
@@ -142,6 +169,8 @@ export class MockMcp {
   constructor(
     private readonly emit: (ev: Event) => void,
     now: number,
+    /** Keeps an attachment of the mock world. */
+    private readonly store: (name: string, mime: string, text: string, source: string) => AttachmentMeta,
   ) {
     this.servers = seedMcpServers(now);
     this.logs.set('github', ['[codado] starting npx -y @modelcontextprotocol/server-github', 'GitHub MCP Server running on stdio']);
@@ -242,13 +271,38 @@ export class MockMcp {
     // The daemon refuses a frame that lacks a field (serde): so does the mock.
     const need = (...fields: string[]) => {
       for (const f of fields) {
-        if (typeof (cmd as unknown as Record<string, unknown>)[f] !== (f === 'server' ? 'object' : 'string')) throw new ProtocolError({ code: 'bad_request', message: `missing field \`${f}\`` });
+        if (typeof (cmd as unknown as Record<string, unknown>)[f] !== (f === 'server' && /_mcp_server$/.test(cmd.type) ? 'object' : 'string')) throw new ProtocolError({ code: 'bad_request', message: `missing field \`${f}\`` });
       }
     };
     if (cmd.type === 'add_mcp_server' || cmd.type === 'update_mcp_server') need('name', 'server');
     else if (cmd.type === 'trust_mcp_server') need('project', 'name');
-    else if (cmd.type !== 'list_mcp_servers') need('name');
+    else if (cmd.type === 'get_mcp_prompt') need('server', 'name');
+    else if (cmd.type === 'read_mcp_resource') need('server', 'uri');
+    else if (cmd.type === 'complete_mcp_argument') need('server', 'argument', 'value');
+    else if (/^mcp_|_mcp_server$/.test(cmd.type)) need('name');
+    const github = () => this.servers.find((s) => s.name === 'github' && s.state === 'ready');
     switch (cmd.type) {
+      case 'list_mcp_context':
+        return clone(github() ? { prompts: PROMPTS, resources: RESOURCES, templates: TEMPLATES, starting: [] } : { prompts: [], resources: [], templates: [], starting: [] });
+      case 'get_mcp_prompt': {
+        const p = github() && PROMPTS.find((x) => x.server === cmd.server && x.name === cmd.name);
+        if (!p) throw new ProtocolError({ code: 'invalid', message: `There is no MCP server ${cmd.server} here.` });
+        const number = cmd.arguments?.number;
+        if (number === '404') throw new ProtocolError({ code: 'invalid', message: 'github could not fill in review_pr: there is no pull request 404' });
+        const text =
+          p.name === 'triage'
+            ? 'List the open issues of this repository and sort them by what matters most.'
+            : `Review pull request ${number}.${cmd.arguments?.focus ? ` Look at ${cmd.arguments.focus} first.` : ''}\n\nRead every changed file, then list the problems you find, the worst first.`;
+        return { text, attachments: [], notes: [] };
+      }
+      case 'read_mcp_resource': {
+        if (cmd.uri.endsWith('/404')) throw new ProtocolError({ code: 'invalid', message: `${cmd.server} could not read 404: not found` });
+        const name = RESOURCES.find((r) => r.uri === cmd.uri)?.name ?? cmd.uri.split('/').pop()!;
+        const text = `# ${name}\n\nFrom ${cmd.uri}.\n`;
+        return { attachments: [this.store(name, cmd.uri.endsWith('releases') ? 'application/json' : 'text/markdown', text, `mcp-resource:${cmd.server}:${cmd.uri}`)], notes: [] };
+      }
+      case 'complete_mcp_argument':
+        return { values: cmd.argument === 'number' ? ['128', '131', '140'].filter((v) => v.startsWith(cmd.value)) : [] };
       case 'list_mcp_servers': {
         const cwd = cmd.cwd ?? null;
         const servers = this.servers.filter((s) => s.scope === 'user' || (cwd !== null && s.project !== null && sameDir(s.project, cwd)));

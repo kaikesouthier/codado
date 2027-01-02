@@ -286,6 +286,10 @@ impl Provider for OpenAiCompatProvider {
         self.profile.reasoning_roundtrip
     }
 
+    fn accepts_tool_choice_none(&self) -> bool {
+        self.profile.tool_choice_none
+    }
+
     fn models(&self) -> Vec<ModelInfo> {
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
         st.models.as_ref().clone()
@@ -401,7 +405,8 @@ impl Provider for OpenAiCompatProvider {
             .map(|m| DiscoveredModel {
                 id: m.id,
                 name: Some(m.display_name),
-                context_window: Some(m.context_window),
+                // An assumed size stays one (and a corrected one is put in again).
+                context_window: m.context_source.is_none().then_some(m.context_window),
                 max_output_tokens: Some(m.max_output_tokens),
                 supports_images: Some(m.supports_images),
                 supports_reasoning: Some(m.supports_reasoning),
@@ -471,7 +476,9 @@ impl Provider for OpenAiCompatProvider {
 
 enum Phase {
     Connect,
-    Backoff(Duration),
+    /// Asks again then, whenever this is polled: who reads the stream may take longer to come back
+    /// (the daemon's request gate).
+    Backoff(tokio::time::Instant),
     Streaming(reqwest::Response),
     Done,
 }
@@ -527,11 +534,11 @@ impl StreamTask {
             }
             match std::mem::replace(&mut self.phase, Phase::Done) {
                 Phase::Done => return None,
-                Phase::Backoff(delay) => {
+                Phase::Backoff(until) => {
                     tokio::select! {
                         biased;
                         _ = self.cancel.cancelled() => return Some(Err(ProviderError::Cancelled)),
-                        _ = tokio::time::sleep(delay) => self.phase = Phase::Connect,
+                        _ = tokio::time::sleep_until(until) => self.phase = Phase::Connect,
                     }
                 }
                 Phase::Connect => match self.connect().await {
@@ -574,7 +581,7 @@ impl StreamTask {
                 reason: err.to_string(),
             });
             tracing::warn!(url = %redact_url(&self.url), attempt = self.retries, delay_ms = delay.as_millis() as u64, error = %err, "retrying provider request");
-            self.phase = Phase::Backoff(delay);
+            self.phase = Phase::Backoff(tokio::time::Instant::now() + delay);
             return;
         }
         self.phase = Phase::Done;

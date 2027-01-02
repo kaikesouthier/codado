@@ -1,0 +1,32 @@
+[package]
+name = "codado-ssh"
+description = "One shared SSH connection per server for the commands of codado's agents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+russh = { version = "0.67.1", default-features = false, features = ["aws-lc-rs", "cipher-aes-ctr", "cipher-aes-gcm", "kex-ecdh", "kex-dh", "kex-mlkem", "key-ecdsa", "key-rsa", "hash-sha1"] }
+# The same crypto library rustls uses; on Windows its assembly comes prebuilt, so no NASM is needed.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+
+zeroize = "1"
+# The system's random numbers: a generator of our own takes some 17 ms to seed, in every command.
+getrandom = "0.4"
+# The key types russh uses; here for PuTTY's key files (`ppk`).
+ssh-key = { version = "0.7.1", features = ["ppk"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Registry", "Win32_System_Environment", "Win32_System_Pipes", "Win32_Security_Authentication_Identity", "Win32_Security_Cryptography", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_UI_Shell"] }
+
+[dev-dependencies]
+rand = { workspace = true }
+tempfile = { workspace = true }

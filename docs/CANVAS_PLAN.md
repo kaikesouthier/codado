@@ -26,6 +26,11 @@ quiet minutes. It works with the `browser` tool turned off.
 
 ## For the user: the canvas pane
 
+Opened by itself at the agent's first look, from the header, and from the chat: the cards under an answer
+(`transcript/OpenCards.tsx`) and a design's file name in the text. Pages and drawings the agent wrote without a look
+count as designs too (templates do not), when they are in the session's folder and not hidden there: the live page shows
+no others. A file the agent only writes never replaces the design on show; one it looks at does.
+
 `apps/desktop/src/components/canvas/`, `electron/canvas-files.ts`. Ctrl+Shift+D; opens by itself at the first look.
 
 - The live page in a frame, at the size the agent used or a screen of choice; it reloads when one of its files

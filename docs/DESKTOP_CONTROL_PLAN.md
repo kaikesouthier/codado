@@ -30,6 +30,9 @@ desktop {
 
 Actions:
 
+The schema names the actions and arguments in one line each; `guide: true` returns what they all do
+(`crates/codado-tools/src/desktop/guide.md`), so that the explanations cost nothing until a model asks.
+
 | action | arguments | notes |
 |---|---|---|
 | `screenshot` | `region?` | mid-batch capture (the end-of-batch one is the `screenshot` flag) |

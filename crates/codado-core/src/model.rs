@@ -230,6 +230,10 @@ pub struct QueuedMessage {
     /// command moves to the background so the message is read at once ("Steer now"). Serialized only when set.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_tools: bool,
+    /// The quick reply the user already got to it (`Part::QuickReply` once it is delivered).
+    /// Serialized only when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quick_reply: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -334,6 +338,11 @@ pub enum Part {
     /// What codado tells the model beside the message (the time, how full its context is, what
     /// changed). Not part of what anyone said: clients do not show it.
     Note {
+        text: String,
+    },
+    /// On a user message sent while a turn ran: the short answer the user got at once, beside the
+    /// turn (docs/QUICK_REPLY.md). The model is told of it with the message.
+    QuickReply {
         text: String,
     },
     #[serde(other)]
@@ -603,6 +612,16 @@ impl Pricing {
     }
 }
 
+/// Where a model's context size comes from when its provider does not tell it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextSource {
+    /// Nobody says how much it holds: codado assumes 131k.
+    Assumed,
+    /// The user corrected the assumed size (`providers.<id>.context_sizes`).
+    User,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModelInfo {
     pub provider: String,
@@ -623,6 +642,9 @@ pub struct ModelInfo {
     /// Where this entry came from: "builtin", "discovered", "config".
     #[serde(default)]
     pub source: String,
+    /// Set when `context_window` is not the provider's word (see [`ContextSource`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_source: Option<ContextSource>,
 }
 
 fn default_true() -> bool {

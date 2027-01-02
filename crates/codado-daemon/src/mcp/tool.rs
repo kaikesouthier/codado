@@ -224,7 +224,7 @@ fn hidden(c: char) -> bool {
 
 /// Text from a server, safe to store and show: line breaks and tabs kept, the characters
 /// [`hidden`] names made visible, secrets masked.
-fn clean(server: &Server, text: &str) -> String {
+pub(crate) fn clean(server: &Server, text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.replace("\r\n", "\n").chars() {
         if hidden(c) {
@@ -253,7 +253,7 @@ fn image_extension(mime: &str) -> Option<&'static str> {
     }
 }
 
-fn human_size(n: usize) -> String {
+pub(crate) fn human_size(n: usize) -> String {
     if n >= 1024 * 1024 {
         format!("{:.1} MB", n as f64 / (1024.0 * 1024.0))
     } else if n >= 1024 {

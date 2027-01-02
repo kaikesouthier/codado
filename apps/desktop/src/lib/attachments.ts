@@ -29,6 +29,8 @@ export interface AttachmentDraft {
   status: AttachmentDraftStatus;
   /** The daemon's attachment once uploaded. */
   meta: AttachmentMeta | null;
+  /** A resource of an MCP server: read when the message is sent, so `meta` stays null. */
+  resource?: { server: string; uri: string };
   /** Plain-words failure ("Too large: 31 MB (max 20 MB)"). */
   error: string | null;
   /** ≈ tokens this attachment adds to the request (DESIGN.md: "1280×720 · ≈970 tok", "3.1 KB · ≈800 tok"). */
@@ -216,6 +218,40 @@ export class AttachmentDrafts {
     return added;
   }
 
+  /** Attach a server's resource. Nothing is read before the message is sent. Already there: nothing new. */
+  addResource(key: string, r: { server: string; uri: string; name: string; mime: string | null; size: number | null }): void {
+    if (this.get(key).some((d) => d.resource?.server === r.server && d.resource.uri === r.uri)) return;
+    const mime = r.mime ?? '';
+    const kind = attachmentKind(r.name, mime);
+    const d: AttachmentDraft = {
+      localId: `att_local_${++this.seq}`,
+      name: r.name,
+      mime,
+      size: r.size ?? 0,
+      kind,
+      width: null,
+      height: null,
+      previewUrl: null,
+      status: 'ready',
+      meta: null,
+      resource: { server: r.server, uri: r.uri },
+      error: null,
+      // The daemon attaches at most 100,000 characters of a text.
+      tokens: r.size === null ? 0 : estimateAttachmentTokens(kind, Math.min(r.size, 100_000), null, null),
+    };
+    this.keyOf.set(d.localId, key);
+    this.lists.set(key, [...this.get(key), d]);
+    this.emit(key);
+  }
+
+  /** The resources among these drafts that are still to be read. */
+  unreadOf(localIds: readonly string[]): Array<{ localId: string; server: string; uri: string }> {
+    return localIds.flatMap((localId) => {
+      const r = this.find(localId)?.resource;
+      return r ? [{ localId, ...r }] : [];
+    });
+  }
+
   remove(key: string, localId: string): void {
     const list = this.get(key);
     const d = list.find((x) => x.localId === localId);
@@ -306,12 +342,16 @@ export class AttachmentDrafts {
     });
   }
 
-  /** Ids of the uploaded drafts among `localIds`, in that order (failed, uploading and removed ones excluded). */
-  readyIdsOf(localIds: readonly string[]): AttachmentId[] {
+  /**
+   * Ids of the uploaded drafts among `localIds`, in that order (failed, uploading and removed ones
+   * excluded). `read`: what the resources among them became.
+   */
+  readyIdsOf(localIds: readonly string[], read?: ReadonlyMap<string, readonly AttachmentId[]>): AttachmentId[] {
     const out: AttachmentId[] = [];
     for (const id of localIds) {
       const d = this.find(id);
       if (d && d.status === 'ready' && d.meta) out.push(d.meta.id);
+      else if (d?.resource) out.push(...(read?.get(id) ?? []));
     }
     return out;
   }

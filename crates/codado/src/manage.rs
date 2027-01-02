@@ -299,6 +299,7 @@ pub async fn daemon_foreground(args: &DaemonArgs) -> anyhow::Result<ExitCode> {
     opts.exe = std::env::current_exe().ok();
     // Logged at start and reported in `hello` (Settings › Daemon shows it).
     opts.app_container = paths::app_container();
+    opts.modules.push(std::sync::Arc::new(crate::ssh::SharedSsh { data_dir: opts.data_dir.clone() }));
     let daemon = Daemon::start(opts).await.context("starting the daemon")?;
     let info = daemon.info().clone();
     tracing::info!(pid = info.pid, port = info.port, version = %version(&info), "daemon ready");

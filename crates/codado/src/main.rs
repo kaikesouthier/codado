@@ -17,6 +17,7 @@ mod headless;
 mod logging;
 mod manage;
 mod providers;
+mod ssh;
 mod term;
 mod update;
 
@@ -29,6 +30,17 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 fn main() -> ExitCode {
+    // What the `ssh` in an agent's shell runs (codado-ssh): its arguments are ssh's, not codado's.
+    #[cfg(windows)]
+    if let Some(code) = codado_ssh::win::by_name() {
+        std::process::exit(code);
+    }
+    let mut args = std::env::args_os().skip(1);
+    if let Some(name) = args.next().filter(|a| a.to_str().is_some_and(|a| a.ends_with("-stand-in")))
+        && let Some(code) = codado_ssh::shim::run(&name.to_string_lossy(), args.collect())
+    {
+        return code;
+    }
     let cli = Cli::parse();
     match dispatch(cli) {
         Ok(code) => code,

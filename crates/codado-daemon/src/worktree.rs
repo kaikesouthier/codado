@@ -632,8 +632,8 @@ fn file_changes(numstat: &str, status: &str) -> Vec<WorktreeFileChange> {
     files
 }
 
-/// One line about an agent's worktree for its report and `agent_read`: the branch, what changed,
-/// and what the lead can do with it.
+/// One line about an agent's worktree for its report and `agent_read`: the branch and what changed.
+/// What the lead can do with it is said once for all ([`crate::agents::merge_hint`]).
 pub(crate) fn report_line(wt: &AgentWorktree, s: Option<&Summary>) -> String {
     match wt.state {
         WorktreeState::Merged => return format!("Worktree branch {} was merged.", wt.branch),
@@ -651,9 +651,8 @@ pub(crate) fn report_line(wt: &AgentWorktree, s: Option<&Summary>) -> String {
     };
     let uncommitted = if s.uncommitted > 0 { format!(", {} of them uncommitted", s.uncommitted) } else { String::new() };
     let next = match wt.state {
-        WorktreeState::Kept => " Kept for the user.".to_owned(),
-        _ if s.files.is_empty() => " Nothing to merge: agent_merge with action discard removes it.".to_owned(),
-        _ => " agent_merge merges it into your checkout (or keeps or discards it).".to_owned(),
+        WorktreeState::Kept => " Kept for the user.",
+        _ => "",
     };
     format!(
         "Worktree: branch {} at {}: {} commit(s), {changed}{uncommitted}.{next}",
@@ -727,6 +726,9 @@ async fn busy(top: &Path) -> Option<&'static str> {
     None
 }
 
+/// How the part of a merge's answer about files left behind begins.
+pub(crate) const SECRET_NOTE: &str = " Not merged";
+
 /// Merges the agent's branch into whatever branch is checked out in the lead's checkout
 /// (`wt.repo`). The agent's uncommitted work is recorded on the branch first (secret-named files
 /// left out). Refused, with nothing changed, when the branch changes files outside `scope` (the
@@ -755,7 +757,7 @@ pub(crate) async fn merge(wt: &mut AgentWorktree, scope: &str, description: &str
     let secret_note = if secret.is_empty() {
         String::new()
     } else {
-        format!(" Not merged (secret-named files codado never records; they went with the worktree): {}.", list_files(&secret))
+        format!("{SECRET_NOTE} (secret-named files codado never records; they went with the worktree): {}.", list_files(&secret))
     };
     let branch_ref = format!("refs/heads/{}", wt.branch);
     let ahead: u32 = match ok(&repo, &["rev-list", "--count", &format!("{}..{branch_ref}", wt.start())]).await {
@@ -767,6 +769,16 @@ pub(crate) async fn merge(wt: &mut AgentWorktree, scope: &str, description: &str
         wt.state = WorktreeState::Merged;
         wt.resolved_at = Some(now_ms());
         return result(ResolveOutcome::Nothing, format!("The agent changed nothing on {}; there was nothing to merge. Its worktree is removed.{secret_note}", wt.branch));
+    }
+    // Merged by hand, and nothing new since. Not on a detached HEAD, which may be the only place
+    // that has the work: the branch would be deleted.
+    if run(&repo, &["symbolic-ref", "-q", "HEAD"]).await.is_ok_and(|o| o.ok)
+        && run(&repo, &["merge-base", "--is-ancestor", &branch_ref, "HEAD"]).await.is_ok_and(|o| o.ok)
+    {
+        let _ = remove(wt, true).await;
+        wt.state = WorktreeState::Merged;
+        wt.resolved_at = Some(now_ms());
+        return result(ResolveOutcome::Merged, format!("Branch {} was merged already; its worktree and branch are removed.{secret_note}", wt.branch));
     }
     // Only changes inside the lead's folder: the agent worked there, and its scope was there.
     let changed = match run(&repo, &["diff-tree", "-r", "-z", "--name-only", "--no-renames", wt.start(), &branch_ref]).await {

@@ -6,12 +6,16 @@
  */
 import { client } from './client';
 import type {
+  ListMcpContextResult,
   ListMcpServersResult,
+  McpPromptResult,
+  McpResourceResult,
   McpServerEdit,
   McpServerState,
   McpServerStatus,
   McpValueEdit,
   McpValueView,
+  SessionId,
 } from './protocol/types';
 
 /** The user's servers and, with `cwd`, the project servers there. `null` on a daemon without MCP. */
@@ -54,6 +58,54 @@ export async function mcpSignIn(name: string, project: string | null): Promise<s
 
 export async function mcpSignOut(name: string, project: string | null): Promise<void> {
   await client.call({ type: 'mcp_sign_out', name, project });
+}
+
+// ---- prompts and resources in the composer (docs/MCP_PLAN.md §9)
+
+/** Whose servers: a session's, or the folder a new chat would start in. */
+export interface McpWhere {
+  sessionId?: SessionId | null;
+  cwd?: string | null;
+}
+
+/** A server may have to start first, and may think for a while. */
+const SLOW = { timeoutMs: 90_000 };
+const where = (w: McpWhere) => (w.sessionId ? { session_id: w.sessionId } : { cwd: w.cwd ?? null });
+
+/** Prompts and resources of the approved, running servers. `null` on a daemon without them. */
+export async function fetchMcpContext(w: McpWhere): Promise<ListMcpContextResult | null> {
+  return client.callOptional({ type: 'list_mcp_context', ...where(w) });
+}
+
+/** Fills in a prompt: the text and attachments of a message. Sends nothing. */
+export async function getMcpPrompt(w: McpWhere, server: string, name: string, args: Record<string, string>): Promise<McpPromptResult> {
+  return client.call({ type: 'get_mcp_prompt', ...where(w), server, name, arguments: args }, SLOW);
+}
+
+export async function readMcpResource(w: McpWhere, server: string, uri: string): Promise<McpResourceResult> {
+  return client.call({ type: 'read_mcp_resource', ...where(w), server, uri }, SLOW);
+}
+
+/** Suggested values while an argument is typed; none when the server cannot say. */
+export async function completeMcpArgument(
+  w: McpWhere,
+  server: string,
+  of: { prompt: string } | { template: string },
+  argument: string,
+  value: string,
+  known: Record<string, string>,
+): Promise<string[]> {
+  try {
+    return (await client.call({ type: 'complete_mcp_argument', ...where(w), server, ...of, argument, value, arguments: known })).values;
+  } catch {
+    return [];
+  }
+}
+
+/** The server and address in the `source_path` of an attachment read from an MCP server. */
+export function resourceSource(sourcePath: string | null | undefined): { server: string; uri: string } | null {
+  const m = /^mcp-resource:([^:]+):([\s\S]*)$/.exec(sourcePath ?? '');
+  return m ? { server: m[1]!, uri: m[2]! } : null;
 }
 
 /** Stable key of a server in a list (a project server and a user server may share a name). */

@@ -131,6 +131,12 @@ pub struct ProviderEditArgs {
     /// Use only the built-in and configured models.
     #[arg(long)]
     pub no_discover: bool,
+    /// The most requests at once; the others wait their turn (0: no limit).
+    #[arg(long, value_name = "N")]
+    pub max_concurrent: Option<u32>,
+    /// The most requests in a minute (0: no limit).
+    #[arg(long, value_name = "N")]
+    pub requests_per_minute: Option<u32>,
     /// Ask for a new API key (without echo).
     #[arg(long, conflicts_with = "key_stdin")]
     pub ask_key: bool,

@@ -24,6 +24,10 @@ const CHARS_PER_TOKEN: f64 = 4.0;
 /// The title of a `waiting` activity while an agent waits for a place among the running ones.
 pub(crate) const FOR_A_PLACE: &str = "for a free place";
 
+/// The title of a `waiting` activity while a request waits because its provider takes no more for
+/// now (`crate::gate`), or is unavailable.
+pub(crate) const FOR_THE_PROVIDER: &str = "for the provider";
+
 #[derive(Clone, Debug, PartialEq)]
 struct Payload {
     kind: ActivityKind,
@@ -95,6 +99,11 @@ impl Activity {
     /// An agent's turn has not started: as many agents as may run are running.
     pub fn waiting_for_place(&mut self) {
         self.set(ActivityKind::Waiting, None, Some(FOR_A_PLACE.to_owned()));
+    }
+
+    /// The turn's request waits for the provider (`true`), or goes out.
+    pub fn waiting_for_provider(&mut self, waits: bool) {
+        self.set(ActivityKind::Waiting, None, waits.then(|| FOR_THE_PROVIDER.to_owned()));
     }
 
     fn set(&mut self, kind: ActivityKind, tool: Option<String>, title: Option<String>) {

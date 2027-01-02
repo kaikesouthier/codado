@@ -175,7 +175,7 @@ pub fn whole_screen_refusal(config: &DesktopConfig) -> String {
 /// Whether a call (after `normalize`) works on the whole screen: no `app`, and more than listing
 /// the apps.
 pub fn wants_whole_screen(input: &Value) -> bool {
-    args::parse(input).is_ok_and(|b| b.app.is_none() && !b.only_lists_apps())
+    !args::asks_guide(input) && args::parse(input).is_ok_and(|b| b.app.is_none() && !b.only_lists_apps())
 }
 
 /// The app a call names, as recorded.
@@ -261,66 +261,57 @@ pub struct DesktopTool;
 const ACTIONS: &[&str] =
     &["screenshot", "zoom", "elements", "windows", "apps", "activate", "click", "move", "drag", "scroll", "type", "key", "set_value", "invoke", "wait", "wait_for"];
 
+/// What each action takes, in the order of [`ACTIONS`] (the details are in `guide.md`, which
+/// `guide: true` returns).
+const TAKES: &str = "screenshot; zoom region [x0, y0, x1, y1]; elements query, max; windows; apps; activate; click ref or at, button, \
+count, modifiers; move ref or at; drag from, to (each [x, y] or a ref); scroll ref or at, direction, amount; type text (a newline presses Enter); key keys \
+(\"ctrl+s\", \"ctrl+a delete\"), repeat; set_value ref, value; invoke ref (press, toggle or select); wait ms; wait_for element, gone, \
+title or settle, timeout_ms";
+
 fn schema() -> Value {
-    let point = json!({"type": "array", "items": {"type": "number"}, "description": "[x, y] in pixels of the latest image of the app"});
+    let (s, i) = (json!({"type": "string"}), json!({"type": "integer"}));
+    let numbers = json!({"type": "array", "items": {"type": "number"}});
     json!({
         "type": "object",
         "properties": {
-            "app": {"type": "string", "description": "The app to operate: its executable name without .exe (notepad, chrome, CalculatorApp, WINWORD). Omit only to act on the whole screen, when no single app will do."},
-            "window": {"type": "string", "description": "Part of a window title, when the app has several windows"},
+            "app": {"type": "string", "description": "Executable without .exe: notepad, chrome, CalculatorApp, WINWORD"},
+            "window": {"type": "string", "description": "Part of a window title, when the app has several"},
             "actions": {
                 "type": "array",
-                "description": "Done in order; the call stops at the first failure",
+                "description": "Done in order, until one fails",
                 "items": {
                     "type": "object",
                     "properties": {
-                        "action": {"type": "string", "enum": ACTIONS},
-                        "ref": {"type": "string", "description": "An element from the latest `elements` list, e.g. e12 (click, move, scroll, set_value, invoke)"},
-                        "at": point,
-                        "from": {"description": "drag: start, [x, y] or a ref"},
-                        "to": {"description": "drag: end, [x, y] or a ref"},
+                        "action": {"type": "string", "enum": ACTIONS, "description": TAKES},
+                        "ref": {"type": "string", "description": "From the latest elements list, e.g. e12"},
+                        "at": {"type": "array", "items": {"type": "number"}, "description": "[x, y] in pixels of the app's latest full image"},
+                        "from": {}, "to": {},
                         "button": {"type": "string", "enum": ["left", "right", "middle"]},
-                        "count": {"type": "integer", "description": "click: 2 = double-click, 3 = triple-click"},
-                        "modifiers": {"type": "array", "items": {"type": "string"}, "description": "click: keys held, e.g. [\"ctrl\"]"},
-                        "text": {"type": "string", "description": "type: the text (newlines press Enter)"},
-                        "keys": {"type": "string", "description": "key: chords separated by spaces, e.g. \"ctrl+s\", \"enter\", \"f5\", \"ctrl+a delete\""},
-                        "repeat": {"type": "integer", "description": "key: how many times"},
+                        "count": i, "modifiers": {"type": "array", "items": {"type": "string"}},
+                        "text": s, "keys": s, "repeat": i,
                         "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
-                        "amount": {"type": "integer", "description": "scroll: wheel notches (default 3)"},
-                        "value": {"type": "string", "description": "set_value: the field's new text"},
-                        "query": {"type": "string", "description": "elements: only those whose name, role or value contains this"},
-                        "max": {"type": "integer", "description": "elements: how many to list (default 150)"},
-                        "region": {"type": "array", "items": {"type": "number"}, "description": "zoom: [x0, y0, x1, y1] corners in image pixels"},
-                        "ms": {"type": "integer", "description": "wait: milliseconds (at most 10000)"},
-                        "element": {"type": "string", "description": "wait_for: until an element with this name appears"},
-                        "gone": {"type": "string", "description": "wait_for: until no element has this name"},
-                        "title": {"type": "string", "description": "wait_for: until a window title contains this"},
-                        "settle": {"type": "boolean", "description": "wait_for: until the screen stops changing. On an input action, false skips the automatic settle wait"},
-                        "timeout_ms": {"type": "integer", "description": "wait_for: give up after this long (default 5000)"}
+                        "amount": i, "value": s, "query": s, "max": i, "region": numbers, "ms": i,
+                        "element": s, "gone": s, "title": s, "settle": {"type": "boolean"}, "timeout_ms": i
                     },
                     "required": ["action"]
                 }
             },
-            "screenshot": {"type": "boolean", "description": "Attach a screenshot of the end state (default true, false for calls that only list)"},
-            "coords": {"type": "string", "enum": ["image", "norm1000"], "description": "norm1000: your coordinates are on a 0-1000 scale of the image instead of pixels"},
-            "monitor": {"type": "integer", "description": "Whole-screen calls: the monitor (0 = primary)"}
+            "screenshot": {"type": "boolean", "description": "End with a picture (default true)"},
+            "coords": {"type": "string", "enum": ["image", "norm1000"]},
+            "monitor": {"type": "integer"},
+            "guide": {"type": "boolean", "description": "Only return what every action and argument does"}
         }
     })
 }
 
-const DESCRIPTION: &str = "Operate apps on the user's desktop: look at an app, then click, type, press keys and scroll, \
-several actions per call. Name the app with `app`, its executable without .exe (notepad, chrome, CalculatorApp, WINWORD); \
-{\"actions\": [{\"action\": \"apps\"}]} lists the apps with open windows. List them and name one: a call without `app` \
-works on the whole screen, only for when no single app will do (and the user may have turned that off). \
-Screenshots show only that app's windows (other apps greyed out), scaled; coordinates you give are pixels of the latest full \
-image of that app. After actions the end screenshot may be only the part that changed (its place in the full image is given) \
-or none if nothing changed; end with a `screenshot` action for the whole app. Prefer element refs over pixels: `elements` \
-lists the app's controls (`[e12] button \"Save\" at 452,232`), and \
-click, scroll and drag take `ref`, `set_value` fills a field directly and `invoke` presses, toggles or selects without the mouse. \
-Every input action waits for the screen to settle, and the result says what changed (new windows, focus, changed regions), so \
-ask for screenshots only when you need to see: `screenshot: false` skips the final one, and `zoom` reads small text. Use \
-wait_for instead of fixed waits. Password fields are refused: ask the user to type passwords. If the user takes the mouse or \
-presses the stop hotkey, control stops: do not take it back.";
+const DESCRIPTION: &str = "Operate apps on the user's screen, several actions per call; only for what the user asked. Name the `app`; \
+{\"actions\": [{\"action\": \"apps\"}]} lists the open ones. Leave `app` out (the whole screen) only when no single app will do. \
+`elements` lists an app's controls with refs (`[e12] button \"Save\"`): prefer refs to coordinates, and set_value and invoke to typing \
+and clicking. Input waits until the screen settles and the result says what changed, so pass `screenshot: false` unless you need to \
+see. Never type passwords: ask the user to. If the user takes the mouse or stops you, do not take it back. Unsure about an action? \
+`guide: true` explains them all.";
+
+const GUIDE: &str = include_str!("guide.md");
 
 /// The pattern "allow always" remembers for a call (`app:<name>`, `screen`, `list-apps`).
 pub fn grant_pattern(batch: &args::Batch) -> String {
@@ -333,10 +324,11 @@ pub fn grant_pattern(batch: &args::Batch) -> String {
     }
 }
 
-/// Whether a call (after `normalize`) only lists the apps that have windows: names only, no
+/// Whether a call (after `normalize`) only lists the apps that have windows (or asks for the
+/// tool's guide): names only, no
 /// grant needed outside read-only mode.
 pub fn only_lists_apps(input: &Value) -> bool {
-    args::parse(input).is_ok_and(|b| b.only_lists_apps())
+    args::asks_guide(input) || args::parse(input).is_ok_and(|b| b.only_lists_apps())
 }
 
 #[async_trait]
@@ -350,6 +342,9 @@ impl Tool for DesktopTool {
     }
 
     fn title(&self, input: &Value) -> Option<String> {
+        if args::asks_guide(input) {
+            return Some("guide".to_owned());
+        }
         let b = args::parse(input).ok()?;
         let target = b.app.clone().unwrap_or_else(|| "screen".to_owned());
         let labels: Vec<String> = b.actions.iter().map(|(a, _)| a.label()).collect();
@@ -362,6 +357,9 @@ impl Tool for DesktopTool {
     }
 
     fn permission(&self, input: &Value, _ctx: &ToolCtx) -> PermissionInfo {
+        if args::asks_guide(input) {
+            return PermissionInfo { title: "Read how the desktop tool works".to_owned(), detail: String::new(), pattern: None };
+        }
         let Ok(b) = args::parse(input) else {
             return PermissionInfo { title: "Control the desktop".to_owned(), detail: input.to_string(), pattern: None };
         };
@@ -395,6 +393,9 @@ impl Tool for DesktopTool {
     }
 
     fn normalize(&self, input: Value) -> Result<Value, String> {
+        if args::asks_guide(&input) {
+            return Ok(json!({"guide": true}));
+        }
         let mut b = args::parse(&input)?;
         if let Some(app) = &b.app {
             if let Some(why) = safety::always_blocked(app, None) {
@@ -414,6 +415,9 @@ impl Tool for DesktopTool {
     }
 
     async fn run(&self, input: Value, ctx: ToolCtx) -> ToolOutput {
+        if args::asks_guide(&input) {
+            return ToolOutput::ok(GUIDE);
+        }
         let batch = match args::parse(&input) {
             Ok(b) => b,
             Err(e) => {
@@ -520,6 +524,30 @@ impl Tool for DesktopTool {
 mod tests {
     use super::*;
     use crate::testing::test_ctx;
+
+    /// See the same test of `browser`.
+    #[test]
+    fn every_action_and_argument_is_named_and_in_the_guide() {
+        let first: Vec<&str> = TAKES.split("; ").map(|p| p.split_whitespace().next().unwrap()).collect();
+        assert_eq!(first, ACTIONS, "one part per action, in order");
+        let words: Vec<&str> = TAKES.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').collect();
+        for name in schema()["properties"]["actions"]["items"]["properties"].as_object().unwrap().keys().filter(|n| *n != "action") {
+            assert!(words.contains(&name.as_str()), "`{name}` is not in the line of actions");
+            assert!(GUIDE.contains(&format!("`{name}`")) || GUIDE.contains(&format!("`{name}:")), "`{name}` is not in the guide");
+        }
+        for action in ACTIONS {
+            assert!(GUIDE.contains(&format!("`{action}`")), "`{action}` is not in the guide");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_guide_looks_at_nothing_and_needs_no_permission() {
+        let call = DesktopTool.normalize(json!({"guide": true, "actions": [{"action": "click", "at": [1, 1]}]})).unwrap();
+        assert_eq!(call, json!({"guide": true}));
+        assert!(only_lists_apps(&call) && !wants_whole_screen(&call));
+        let out = DesktopTool.run(call, crate::testing::test_ctx(std::path::Path::new("."))).await;
+        assert!(!out.is_error && out.content.contains("Nothing was done") && out.content.contains("`set_value`"), "{}", out.content);
+    }
 
     #[test]
     fn spec_and_permission_prompts() {

@@ -921,6 +921,7 @@ pub(crate) fn book(g: &mut Guard<'_>, anchor: &Anchor, rewind_id: &str, applied:
             created_at: now,
             client_msg_id: Some(format!("{REWIND_NOTE_PREFIX}{rewind_id}")),
             keep_tools: false,
+            quick_reply: None,
         });
     }
     g.touch();

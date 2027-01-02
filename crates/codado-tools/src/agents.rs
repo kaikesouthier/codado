@@ -68,7 +68,7 @@ fn agent_id(raw: &str, tool: &str) -> Result<String, String> {
     Ok(id.to_owned())
 }
 
-// ---- targets of agent_manage and agent_delete -----------------------------------------------
+// ---- targets of agent_manage, agent_delete and agent_merge ------------------------------------
 
 /// The most agents one `agent_manage` or `agent_delete` call may name (`all` has no limit).
 const MAX_TARGETS: usize = 1_000;
@@ -97,12 +97,12 @@ const TARGET_ALIASES: &[(&str, &str)] = &[
 
 fn target_properties() -> serde_json::Map<String, Value> {
     let v = json!({
-        "agent_id": { "type": "string", "description": "One of your own agents (its id from task)" },
-        "agent_ids": { "type": "array", "items": { "type": "string" }, "description": "Several of your own agents at once" },
+        "agent_id": { "type": "string" },
+        "agent_ids": { "type": "array", "items": { "type": "string" } },
         "all": {
             "type": "string",
             "enum": ["finished"],
-            "description": "'finished': every agent you (or your agents) started that has finished. Never this session itself; agents still running, or with a running agent below them, are left alone"
+            "description": "Every finished agent below you"
         }
     });
     v.as_object().cloned().unwrap_or_default()
@@ -229,16 +229,15 @@ fn read_schema() -> Value {
         "properties": {
             "agent_id": {
                 "type": "string",
-                "description": "The agent to read (its id from task). Omit to list every agent of this session"
+                "description": "Left out: the whole group"
             },
             "since": {
                 "type": "integer",
-                "description": "Only messages after this cursor: the `next` value of your previous read of this agent"
+                "description": "The `next` value of your last read of it"
             },
             "limit": {
                 "type": "integer",
-                "default": READ_DEFAULT_LIMIT,
-                "description": "At most this many messages (the newest ones)"
+                "description": "Newest messages (default 20)"
             }
         },
         "additionalProperties": false
@@ -259,12 +258,9 @@ impl Tool for AgentReadTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "agent_read".to_owned(),
-            description: "Check on the agents in your group: the ones this session started with task and any they \
-                started below them. Without agent_id: the whole group, one indented line per agent (status, current \
-                tool, tokens, cost, age), yours and teammates' alike. With agent_id (any agent in the group, not only \
-                your own): its status and activity, its messages since your last read (pass the `next` cursor as \
-                since), and its final report once it has finished. Reading a finished agent's report counts as \
-                receiving it."
+            description: "Look at the agents of your group. Without agent_id: every agent with its status, current tool, tokens, \
+                cost and age. With one: what it is doing, its messages since your last read and, once it has finished, its report \
+                (which then counts as received)."
                 .to_owned(),
             parameters: read_schema(),
         }
@@ -328,16 +324,15 @@ fn send_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "agent_id": { "type": "string", "description": "The agent (its id from task)" },
+            "agent_id": { "type": "string" },
             "message": {
                 "type": "string",
-                "description": "What to tell it: complete instructions (it sees only its own conversation)"
+                "description": "Complete: it sees only its own conversation"
             },
             "delivery": {
                 "type": "string",
                 "enum": ["steer", "queue"],
-                "default": "steer",
-                "description": "'steer': delivered into its running turn at the next step; 'queue': after its current turn. A finished agent starts a new turn either way"
+                "description": "queue: after its running turn instead of into it (default steer)"
             }
         },
         "required": ["agent_id", "message"],
@@ -364,12 +359,9 @@ impl Tool for AgentSendTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "agent_send".to_owned(),
-            description: "Send a message to any agent in your group. To an agent you started (or one below it) it is \
-                an instruction: steered into its running turn, or queued for after it; an idle one starts a turn. To \
-                any other teammate (ask it for help, hand over work, share a finding) it is a note tagged with who \
-                it is from: a running teammate gets it at its next step, an idle one is woken only within its own \
-                wake budget, so do not rely on an immediate answer. A teammate's report still goes to its parent: \
-                to get an answer back, ask it to message you, or read it with agent_read."
+            description: "Message an agent of your group. For one you started (or one below it) it is an instruction: it joins the \
+                running turn, or starts a turn when idle. For any other teammate it is a note from you, which may not wake an idle \
+                one, and its report goes to its own parent: to get an answer, ask it to message you, or use agent_read."
                 .to_owned(),
             parameters: send_schema(),
         }
@@ -450,18 +442,16 @@ fn wait_schema() -> Value {
             "agent_ids": {
                 "type": "array",
                 "items": { "type": "string" },
-                "description": "The agents to wait for (ids from task). Omit for every agent of this session that is running now"
+                "description": "Default: every agent of yours that is running"
             },
             "until": {
                 "type": "string",
                 "enum": ["any", "all"],
-                "default": "all",
-                "description": "'all': return once every one has finished; 'any': as soon as one has"
+                "description": "Until all have finished (default), or any one"
             },
             "timeout_secs": {
                 "type": "integer",
-                "default": WAIT_DEFAULT_SECS,
-                "description": "Give up waiting after this many seconds (at most 1800); the agents keep running"
+                "description": "Default 600, at most 1800; the agents keep running"
             }
         },
         "additionalProperties": false
@@ -501,9 +491,8 @@ impl Tool for AgentWaitTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "agent_wait".to_owned(),
-            description: "Wait for agents this session started to finish, and get their reports. Returns when the \
-                condition is met, on timeout (they keep running), or as soon as the user sends a message (answer \
-                the user; your agents keep running). Only wait when you have nothing else to do until they finish."
+            description: "Wait for your agents to finish and get their reports. Only when you have nothing else to do until then. It \
+                also ends when the user writes: answer them, your agents keep running."
                 .to_owned(),
             parameters: wait_schema(),
         }
@@ -568,7 +557,7 @@ fn stop_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "agent_id": { "type": "string", "description": "The agent to stop (its id from task)" }
+            "agent_id": { "type": "string" }
         },
         "required": ["agent_id"],
         "additionalProperties": false
@@ -580,8 +569,7 @@ impl Tool for AgentStopTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "agent_stop".to_owned(),
-            description: "Stop an agent this session started: its running turn ends now and messages queued for it \
-                are dropped. Its transcript stays readable with agent_read, and agent_send can continue it later."
+            description: "End the running turn of an agent you started and drop its queued messages. agent_send can continue it."
                 .to_owned(),
             parameters: stop_schema(),
         }
@@ -655,7 +643,7 @@ fn manage_schema() -> Value {
         json!({
             "type": "string",
             "enum": ["clear", "compact", "archive", "unarchive"],
-            "description": "'clear': its whole conversation leaves its context (the user can restore it), so the next agent_send gives it a fresh start; 'compact': its conversation is summarized to free context (takes a while; at most 20 agents per call); 'archive' / 'unarchive': out of the user's session list, or back"
+            "description": "clear: empties its context, for a fresh task with agent_send; compact: summarizes it (slow, at most 20 agents per call); archive: out of the user's session list"
         }),
     );
     json!({ "type": "object", "properties": props, "required": ["action"], "additionalProperties": false })
@@ -685,13 +673,9 @@ impl Tool for AgentManageTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "agent_manage".to_owned(),
-            description: "Tidy up your own agents to reuse them or put them away: clear an agent's context for a fresh \
-                task, compact its conversation, or archive it out of the user's session list. Name one (agent_id), \
-                several (agent_ids) or every finished one (all: \"finished\") in one call. Only agents you (or your \
-                agents) started; running ones are skipped for clear and compact. all: \"finished\" never touches this \
-                session itself, leaves running agents (and any agent with a running one below it) alone, and archives \
-                only the top of each branch (the agents below go along), so it needs no list of ids. To delete agents \
-                for good, use agent_delete."
+            description: "Reuse your own agents or put them away. Name agent_id, agent_ids or all: \"finished\": that needs no list of \
+                ids, never touches this session itself, leaves running agents alone, and archives the top of each branch with \
+                all below it. To delete agents use agent_delete."
                 .to_owned(),
             parameters: manage_schema(),
         }
@@ -752,14 +736,10 @@ impl Tool for AgentDeleteTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "agent_delete".to_owned(),
-            description: "Delete your own agents for good: their conversations and any agents below them are erased. \
-                One call handles many: name one (agent_id), several (agent_ids), or all: \"finished\" for every agent \
-                you (or your agents) started that has finished. all: \"finished\" is all a cleanup needs: it never \
-                touches this session itself, leaves running agents (and any agent with a running one below it) alone, \
-                and works out the tree itself, deleting the top of each finished branch (which takes the agents below \
-                along). So you need no list of ids and no look at codado's files or database, which you must never \
-                touch: this tool is how sessions get cleaned up. A named running agent is stopped first. It cannot be \
-                undone and asks the user; to put agents away instead, archive them with agent_manage."
+            description: "Delete your own agents, and those below them, for good: agent_id, agent_ids or all: \"finished\". That is \
+                all a cleanup needs: no list of ids; it never touches this session itself, leaves running agents alone and deletes \
+                the top of each finished branch with all below it. (A running one you name is stopped first.) Never clean up \
+                through codado's files or database."
                 .to_owned(),
             parameters: delete_schema(),
         }
@@ -821,40 +801,34 @@ impl Tool for AgentDeleteTool {
 
 // ---- agent_merge --------------------------------------------------------------------------
 
-/// Takes an agent's git worktree: merges its branch into this checkout, keeps it, or discards it.
+/// Takes agents' git worktrees: merges their branches into this checkout, keeps or discards them.
 /// Merging and discarding change this session's files or lose work, so the tool is mutating: it
 /// asks in the ask modes, runs in `auto`, and is refused read-only.
 pub struct AgentMergeTool;
 
 #[derive(Deserialize)]
 struct MergeArgs {
-    agent_id: String,
+    #[serde(flatten)]
+    targets: TargetArgs,
     #[serde(default)]
     action: Option<String>,
 }
 
-const MERGE_ALIASES: &[(&str, &str)] = &[
-    ("id", "agent_id"),
-    ("agent", "agent_id"),
-    ("session_id", "agent_id"),
-    ("subagent_id", "agent_id"),
-    ("op", "action"),
-    ("operation", "action"),
-];
+const MERGE_ALIASES: &[(&str, &str)] = MANAGE_ALIASES;
 
 fn merge_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "agent_id": { "type": "string", "description": "The agent whose worktree to take (its id from task)" },
+            "agent_id": { "type": "string" },
+            "agent_ids": { "type": "array", "items": { "type": "string" } },
+            "all": { "type": "string", "enum": ["finished"] },
             "action": {
                 "type": "string",
                 "enum": ["merge", "keep", "discard"],
-                "default": "merge",
-                "description": "'merge': its branch is merged into this checkout (its uncommitted work is committed on the branch first); a conflict is reported and undone, never resolved. 'keep': leave the branch for the user. 'discard': remove the worktree and delete the branch (the work is lost)"
+                "description": "Default merge"
             }
         },
-        "required": ["agent_id"],
         "additionalProperties": false
     })
 }
@@ -869,7 +843,8 @@ fn merge_action(raw: Option<&str>) -> Result<WorktreeAction, String> {
 }
 
 fn merge_request(args: MergeArgs) -> Result<AgentMergeRequest, String> {
-    Ok(AgentMergeRequest { agent_id: agent_id(&args.agent_id, "agent_merge")?, action: merge_action(args.action.as_deref())? })
+    let action = merge_action(args.action.as_deref())?;
+    Ok(AgentMergeRequest { targets: targets_of(args.targets, "agent_merge")?, action })
 }
 
 #[async_trait]
@@ -877,12 +852,9 @@ impl Tool for AgentMergeTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "agent_merge".to_owned(),
-            description: "Take the work of an agent that ran in its own git worktree (task with worktree: true): 'merge' \
-                merges its branch into this checkout (the default), 'keep' leaves the branch for the user, 'discard' \
-                removes the worktree and deletes the branch. Look at its report first (the branch and what it changed). \
-                A merge with conflicts is undone and the conflicting files are listed: ask the agent (agent_send) to \
-                merge this branch into its own and resolve them in its worktree, then merge again. Uncommitted changes \
-                of yours in the files it touches block a merge until they are committed or stashed."
+            description: "Take your agents' work from their git worktrees, all in one call: merge the branches here, keep them for \
+                the user, or discard them (work is lost). Read the reports first. A conflict is undone: have that agent merge this \
+                branch into its own, then merge again."
                 .to_owned(),
             parameters: merge_schema(),
         }
@@ -894,34 +866,39 @@ impl Tool for AgentMergeTool {
 
     fn title(&self, input: &Value) -> Option<String> {
         let map = repaired(input, &merge_schema(), MERGE_ALIASES);
-        let id = map.get("agent_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
         let action = merge_action(map.get("action").and_then(Value::as_str)).map(WorktreeAction::as_str).unwrap_or("merge");
-        Some(format!("{action} {id}"))
+        parsed_targets(input, &merge_schema(), MERGE_ALIASES, "agent_merge").map(|t| format!("{action} {}", targets_title(&t)))
     }
 
-    fn permission(&self, input: &Value, _ctx: &ToolCtx) -> PermissionInfo {
+    fn permission(&self, input: &Value, ctx: &ToolCtx) -> PermissionInfo {
         let map = repaired(input, &merge_schema(), MERGE_ALIASES);
-        let id = map.get("agent_id").and_then(Value::as_str).unwrap_or_default().trim().to_owned();
-        match merge_action(map.get("action").and_then(Value::as_str)) {
-            Ok(WorktreeAction::Merge) => PermissionInfo {
-                title: format!("Merge agent {id}'s branch into this checkout"),
-                detail: "codado commits the agent's uncommitted work on its branch, then merges the branch into the branch \
+        let targets = parsed_targets(input, &merge_schema(), MERGE_ALIASES, "agent_merge");
+        let lines = match (&targets, &ctx.subagent) {
+            (Some(t), Some(runner)) => runner.merge_lines(t),
+            _ => Vec::new(),
+        };
+        let whose = match &targets {
+            Some(AgentTargets::Ids(ids)) if ids.len() == 1 => format!("agent {}'s branch", ids[0]),
+            Some(AgentTargets::Ids(ids)) => format!("the branches of {} agents", ids.len()),
+            _ => "the branches of your finished agents".to_owned(),
+        };
+        let (title, what, pattern) = match merge_action(map.get("action").and_then(Value::as_str)) {
+            Ok(WorktreeAction::Merge) => (
+                format!("Merge {whose} into this checkout"),
+                "codado commits an agent's uncommitted work on its branch, then merges the branch into the branch \
                     checked out here. A conflict is undone and reported, and a branch that changes files outside the \
-                    agent's folder is not merged (the files are named). Its report lists what it changed."
-                    .to_owned(),
-                pattern: Some("merge".to_owned()),
-            },
-            Ok(WorktreeAction::Keep) => PermissionInfo {
-                title: format!("Keep agent {id}'s branch for later"),
-                detail: String::new(),
-                pattern: Some("keep".to_owned()),
-            },
-            _ => PermissionInfo {
-                title: format!("Discard agent {id}'s worktree and branch"),
-                detail: "Its work is lost.".to_owned(),
-                pattern: None,
-            },
+                    agent's folder is not merged (the files are named). Its report lists what it changed.",
+                Some("merge"),
+            ),
+            Ok(WorktreeAction::Keep) => (format!("Keep {whose} for later"), "", Some("keep")),
+            _ => (format!("Discard {whose}"), "Branch and worktree are deleted: the work is lost.", None),
+        };
+        let mut detail = lines.join("\n");
+        if !what.is_empty() {
+            detail.push_str(if detail.is_empty() { "" } else { "\n\n" });
+            detail.push_str(what);
         }
+        PermissionInfo { title, detail, pattern: pattern.map(str::to_owned) }
     }
 
     fn normalize(&self, input: Value) -> Result<Value, String> {
@@ -929,7 +906,7 @@ impl Tool for AgentMergeTool {
         let args: MergeArgs = serde_json::from_value(normalized.clone()).map_err(|e| format!("Error: invalid arguments for agent_merge: {e}."))?;
         let req = merge_request(args)?;
         if let Some(obj) = normalized.as_object_mut() {
-            obj.insert("agent_id".to_owned(), Value::String(req.agent_id));
+            write_targets(obj, &req.targets);
             obj.insert("action".to_owned(), Value::String(req.action.as_str().to_owned()));
         }
         Ok(normalized)
@@ -991,12 +968,11 @@ fn board_schema() -> Value {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["read", "post"],
-                "description": "'read' (the default without text) shows the latest posts; 'post' (the default with text) adds text for every member of your group"
+                "enum": ["read", "post"]
             },
-            "text": { "type": "string", "description": "What to post: a finding, a decision, who works on what, a question for everyone (at most 4000 characters)" },
-            "since": { "type": "integer", "minimum": 0, "description": "Read only posts after this number (the last one you saw)" },
-            "limit": { "type": "integer", "minimum": 1, "maximum": BOARD_MAX_LIMIT, "default": BOARD_DEFAULT_LIMIT, "description": "At most this many posts, the latest" }
+            "text": { "type": "string", "description": "What to post (at most 4000 characters)" },
+            "since": { "type": "integer", "minimum": 0, "description": "Only posts after this number" },
+            "limit": { "type": "integer", "minimum": 1, "maximum": BOARD_MAX_LIMIT, "description": "Latest posts (default 30)" }
         },
         "additionalProperties": false
     })
@@ -1030,10 +1006,8 @@ impl Tool for AgentBoardTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "agent_board".to_owned(),
-            description: "The board your agent group shares (the lead session, its agents and theirs): read the latest \
-                posts, or post a short note every member can read: a finding others need, a decision, who works on what, \
-                files to stay away from. Posts are kept for the group; nobody is woken by them (message a teammate with \
-                agent_send for that). Read before starting work that others may be doing."
+            description: "The board your whole agent group shares. Read it before work others may be doing; post what they need: a \
+                finding, a decision, who works on what, files to stay away from. It wakes nobody (agent_send does)."
                 .to_owned(),
             parameters: board_schema(),
         }
@@ -1189,7 +1163,6 @@ mod tests {
         for phrase in ["never touches this session itself", "top of each branch", "no list of ids"] {
             assert!(manage.contains(phrase), "agent_manage: {phrase}");
         }
-        assert!(delete_schema()["properties"]["all"]["description"].as_str().unwrap().contains("Never this session itself"));
     }
 
     #[tokio::test]
@@ -1220,6 +1193,11 @@ mod tests {
         assert_eq!(AgentMergeTool.kind(), ToolKind::Mutating);
         assert_eq!(AgentMergeTool.normalize(json!({"agent": " ses_1 "})).unwrap(), json!({"agent_id": "ses_1", "action": "merge"}));
         assert_eq!(AgentMergeTool.normalize(json!({"agent_id": "a", "action": "Drop"})).unwrap()["action"], "discard");
+        assert_eq!(AgentMergeTool.normalize(json!({"ids": ["a", "b"], "op": "keep"})).unwrap(), json!({"agent_ids": ["a", "b"], "action": "keep"}));
+        assert_eq!(AgentMergeTool.normalize(json!({"all": true})).unwrap(), json!({"all": "finished", "action": "merge"}));
+        assert!(AgentMergeTool.normalize(json!({"action": "merge"})).unwrap_err().contains("which agents"));
+        assert_eq!(AgentMergeTool.title(&json!({"all": "finished", "action": "discard"})).as_deref(), Some("discard all finished agents"));
+        assert_eq!(AgentMergeTool.permission(&json!({"all": "finished", "action": "discard"}), &ctx0).pattern, None, "a discard of many too");
         assert!(AgentMergeTool.normalize(json!({"agent_id": "a", "action": "rebase"})).unwrap_err().contains("unknown action"));
         let merge = AgentMergeTool.permission(&json!({"agent_id": "a"}), &ctx0);
         assert!(merge.title.contains("Merge agent a") && merge.pattern.as_deref() == Some("merge"));

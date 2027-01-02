@@ -78,6 +78,8 @@ pub struct ProviderProfile {
     pub tool_stream: bool,
     /// Send `tool_choice: "auto"` with tools (OpenRouter filters endpoints by tool_choice support).
     pub tool_choice_auto: bool,
+    /// Accepts `tool_choice: "none"` beside tools (`Provider::accepts_tool_choice_none`).
+    pub tool_choice_none: bool,
     /// Send `stream_options.include_usage` (a deprecated no-op on OpenRouter).
     pub stream_options: bool,
     /// Send `session_id` for sticky routing (OpenRouter: 0% → 98% cache hits).
@@ -144,6 +146,7 @@ impl ProviderProfile {
                 thinking: ThinkingStyle::Deepseek,
                 tool_stream: false,
                 tool_choice_auto: false,
+                tool_choice_none: true,
                 stream_options: true,
                 session_affinity: false,
                 user_id_field: Some("user_id"),
@@ -176,6 +179,7 @@ impl ProviderProfile {
                 thinking: ThinkingStyle::Glm,
                 tool_stream: true,
                 tool_choice_auto: false,
+                tool_choice_none: false,
                 stream_options: true,
                 session_affinity: false,
                 // glm.md §9.1: `user_id` (6..=128 chars, checked when building the body).
@@ -209,6 +213,7 @@ impl ProviderProfile {
                 thinking: ThinkingStyle::Openrouter,
                 tool_stream: false,
                 tool_choice_auto: true,
+                tool_choice_none: false,
                 stream_options: false,
                 session_affinity: true,
                 user_id_field: Some("user"),
@@ -248,6 +253,7 @@ impl ProviderProfile {
                 thinking: ThinkingStyle::OpenaiEffort,
                 tool_stream: false,
                 tool_choice_auto: false,
+                tool_choice_none: false,
                 stream_options: true,
                 session_affinity: false,
                 user_id_field: None,

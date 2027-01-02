@@ -1,9 +1,10 @@
 import { Plus } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useMemo, useState, type FormEvent } from 'react';
 import { deleteMemory, listMemories, saveMemory, updateConfig, useConfig, useFeature } from '@/lib/api';
 import type { MemoryKind, MemoryNote } from '@/lib/protocol/types';
 import { Button, ConfirmDialog, Input, Modal, Segmented, Switch, Tag } from '../common';
 import { SetRow, SettingsCard, Unsupported, saveSetting } from './SettingsCard';
+import { LoadError, useDaemonList } from './useDaemonList';
 
 /**
  * Settings › Memory: the notes sessions keep for later ones (the `memory` tool,
@@ -47,19 +48,13 @@ export function noteName(description: string, taken: readonly string[]): string 
   return name;
 }
 
+const loadNotes = async () => (await listMemories())?.notes ?? null;
+
 export function MemorySection() {
   const config = useConfig();
   const canWrite = useFeature('update_config') !== false && !!config;
-  const [notes, setNotes] = useState<MemoryNote[] | null | undefined>(undefined);
+  const { data: notes, error, reload: load } = useDaemonList<MemoryNote[]>(loadNotes);
   const [draft, setDraft] = useState<Draft | null>(null);
-  const load = useCallback(async () => {
-    try {
-      setNotes((await listMemories())?.notes ?? null);
-    } catch {
-      setNotes(null);
-    }
-  }, []);
-  useEffect(() => void load(), [load]);
 
   const projects = useMemo(() => {
     const by = new Map<string, MemoryNote[]>();
@@ -79,6 +74,7 @@ export function MemorySection() {
   const edit = (n: MemoryNote) => setDraft({ project: n.project ?? null, name: n.name, description: n.description, kind: n.kind, text: n.text });
   return (
     <>
+      {error ? <LoadError what="the notes" error={error} onRetry={load} /> : null}
       <SettingsCard id="memory">
         <SetRow
           row="memory-enabled"

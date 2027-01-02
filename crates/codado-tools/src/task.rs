@@ -87,41 +87,37 @@ fn schema() -> Value {
         "properties": {
             "description": {
                 "type": "string",
-                "description": "3-5 word label shown to the user (e.g. 'Find auth handlers')"
+                "description": "3-5 word label the user sees"
             },
             "prompt": {
                 "type": "string",
-                "description": "Complete, self-contained task instructions and context for the agent (it cannot see this conversation, unless context is 'summary')"
+                "description": "Complete instructions: the goal, the files, what done looks like"
             },
             "kind": {
                 "type": "string",
-                "enum": ["explore", "general"],
                 "default": "general",
-                "description": "'explore' for read-only research (keeps large reads out of your context); 'general' for multi-step work with every tool"
+                "description": "Or a specialist with its own way of working and report: builder, fixer, designer, writer, researcher (web), analyst (data), tester, reviewer (code, reads only), fact-checker, editor, or one of agent_types"
             },
             "wait": {
                 "type": "boolean",
-                "default": false,
-                "description": "Wait for the agent's report before returning (the user can still interrupt the wait). Default: return at once; the report arrives in this session when the agent finishes"
+                "description": "Return only with its report"
             },
             "model": {
                 "type": "string",
-                "description": "Optional provider/model for the agent; default: this session's model"
+                "description": "provider/model (default: yours)"
             },
             "context": {
                 "type": "string",
                 "enum": ["none", "summary"],
-                "default": "none",
-                "description": "'summary': the agent starts with a summary of this conversation ahead of the prompt, so it is not blind. Summarizing takes a while (agents started in the same step share one summary): use it only when the user asks for it or the task depends on much of what this conversation established"
+                "description": "'summary': it starts with a summary of this conversation. Slow: only when the user asks, or the task depends on much of what was established here"
             },
             "worktree": {
                 "type": "boolean",
-                "description": "A 'general' agent works in a git worktree of its own: a separate checkout of this repository on a new branch cut from HEAD, so agents working in parallel never edit the same files. Its report names the branch; agent_merge merges it into this checkout, keeps it or discards it. Default: this session's setting (usually off: the agent works in this folder)"
+                "description": "A 'general' agent gets its own git checkout on a new branch from HEAD, so parallel agents never edit the same files; agent_merge takes its work afterwards. Default: the session's setting, usually off"
             },
             "carry_changes": {
                 "type": "boolean",
-                "default": false,
-                "description": "With worktree: copy this folder's uncommitted changes into the worktree (a worktree cut from HEAD does not have them)"
+                "description": "With worktree: copy this folder's uncommitted changes into it"
             }
         },
         "required": ["prompt"],
@@ -129,7 +125,8 @@ fn schema() -> Value {
     })
 }
 
-pub(crate) fn parse_agent_kind(raw: Option<&str>) -> Result<SubagentKind, String> {
+/// The plain kind a word means. Types are the daemon's: it looks for the exact name first.
+pub fn parse_agent_kind(raw: Option<&str>) -> Result<SubagentKind, String> {
     let normalized = raw.unwrap_or("general").trim().to_ascii_lowercase().replace(['-', ' '], "_");
     Ok(match normalized.as_str() {
         "" | "general" | "general_purpose" | "default" | "worker" | "code" | "coder" | "implement" | "self" => {
@@ -144,6 +141,14 @@ pub(crate) fn parse_agent_kind(raw: Option<&str>) -> Result<SubagentKind, String
             ));
         }
     })
+}
+
+/// `kind`: the plain kind, and the name as written when it is another word than those two.
+fn read_kind(raw: Option<&str>) -> (SubagentKind, Option<String>) {
+    let name = codado_core::agent_type::type_name(raw.unwrap_or_default());
+    let kind = parse_agent_kind(Some(&name)).unwrap_or(SubagentKind::General);
+    let plain = name.is_empty() || name == kind.as_str();
+    (kind, (!plain).then_some(name))
 }
 
 /// `context`: whether the agent starts with a summary of this conversation (`"summary"`).
@@ -197,7 +202,7 @@ fn build_request(args: TaskArgs) -> Result<SubagentRequest, String> {
     if prompt.is_empty() {
         return Err("Error: `prompt` for task must not be empty; provide full instructions for the agent.".to_owned());
     }
-    let kind = parse_agent_kind(args.kind.as_deref()).map_err(|e| format!("Error: invalid arguments for task: {e}."))?;
+    let (kind, type_name) = read_kind(args.kind.as_deref());
     let description = clean_description(args.description.as_deref(), &prompt);
     let session_id = match &args.session_id {
         None | Some(Value::Null) => None,
@@ -226,12 +231,15 @@ fn build_request(args: TaskArgs) -> Result<SubagentRequest, String> {
     if carry_changes && worktree == Some(false) {
         return Err("Error: invalid arguments for task: `carry_changes` copies changes into the agent's git worktree; it needs `worktree: true`.".to_owned());
     }
-    Ok(SubagentRequest { kind, description, prompt, session_id, wait, model, share_context, worktree, carry_changes })
+    Ok(SubagentRequest { kind, type_name, description, prompt, session_id, wait, model, share_context, worktree, carry_changes })
 }
 
-/// Whether a normalized `task` call asks for a git worktree (an explore agent never gets one).
+/// Whether a normalized `task` call asks for a git worktree. An explore agent never gets one; any
+/// other name may be a type of the user's that changes files (the daemon takes `worktree` out of a
+/// call whose type only reads).
 fn wants_worktree(input: &Value) -> bool {
-    input.get("worktree").and_then(Value::as_bool) == Some(true) && input.get("kind").and_then(Value::as_str) != Some("explore") && input.get("session_id").is_none()
+    let reads = matches!(codado_core::agent_type::type_name(input.get("kind").and_then(Value::as_str).unwrap_or_default()).as_str(), "explore" | "explorer");
+    input.get("worktree").and_then(Value::as_bool) == Some(true) && !reads && input.get("session_id").is_none()
 }
 
 #[async_trait]
@@ -239,18 +247,10 @@ impl Tool for TaskTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "task".to_owned(),
-            description: "Start an agent: a separate session with a fresh context that works on its own while you \
-                continue. It cannot see this conversation, so put every needed detail in prompt. Returns at once \
-                with the agent's id; its report arrives in this session when it finishes (do not poll or sleep \
-                for it). 'explore' agents have read-only tools (research that keeps large reads out of your \
-                context); 'general' agents have every tool. Start several to work in parallel, as many as the work splits into: past the \
-                limit of agents at once, the next ones wait in line and start by themselves. worktree: true gives a \
-                'general' agent its own git checkout and branch, so agents writing code never edit the same files \
-                (agent_merge takes its work afterwards). agent_read shows \
-                an agent's progress, agent_send gives it more instructions, agent_wait waits for agents, \
-                agent_stop stops one. wait: true waits for this agent's report before returning. context: \
-                'summary' starts it with a summary of this conversation ahead of the prompt (it takes a while: \
-                only when the user asks for it or the task depends on much of what this conversation established)."
+            description: "Start an agent: a session of its own that works while you go on. It does not see this conversation, so put \
+                everything it needs in prompt. Returns its id at once; its report arrives here when it finishes, so never poll or \
+                sleep for it. 'explore' agents only read (research that keeps large reads out of your context); 'general' agents have \
+                every tool. Start as many as the work splits into: past the limit they wait in line and start by themselves."
                 .to_owned(),
             parameters: schema(),
         }
@@ -281,7 +281,9 @@ impl Tool for TaskTool {
 
     fn permission(&self, input: &Value, _ctx: &ToolCtx) -> PermissionInfo {
         let map = repaired(input, &schema(), ALIASES);
-        let kind = parse_agent_kind(map.get("kind").and_then(Value::as_str)).unwrap_or(SubagentKind::General);
+        let (kind, name) = read_kind(map.get("kind").and_then(Value::as_str));
+        // A model's own word in a prompt title: the characters a name can have, no more.
+        let kind = name.filter(|n| n.len() <= 32 && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')).unwrap_or_else(|| kind.as_str().to_owned());
         let desc = self.title(input).unwrap_or_else(|| "Agent task".to_owned());
         let prompt = map.get("prompt").and_then(Value::as_str).unwrap_or_default();
         if wants_worktree(input) {
@@ -291,7 +293,7 @@ impl Tool for TaskTool {
                 ""
             };
             return PermissionInfo {
-                title: format!("Start {} agent in a git worktree: {desc}", kind.as_str()),
+                title: format!("Start {kind} agent in a git worktree: {desc}"),
                 detail: format!(
                     "codado creates a git worktree of this repository on a new branch cut from HEAD{carry}, and the agent works there.\n\n{prompt}"
                 ),
@@ -299,7 +301,7 @@ impl Tool for TaskTool {
                 pattern: Some("worktree".to_owned()),
             };
         }
-        PermissionInfo { title: format!("Start {} agent: {desc}", kind.as_str()), detail: prompt.to_owned(), pattern: None }
+        PermissionInfo { title: format!("Start {kind} agent: {desc}"), detail: prompt.to_owned(), pattern: None }
     }
 
     fn normalize(&self, input: Value) -> Result<Value, String> {
@@ -310,7 +312,7 @@ impl Tool for TaskTool {
         if let Some(obj) = normalized.as_object_mut() {
             obj.insert("description".to_owned(), Value::String(req.description));
             obj.insert("prompt".to_owned(), Value::String(req.prompt));
-            obj.insert("kind".to_owned(), Value::String(req.kind.as_str().to_owned()));
+            obj.insert("kind".to_owned(), Value::String(req.type_name.unwrap_or_else(|| req.kind.as_str().to_owned())));
             obj.insert("wait".to_owned(), Value::Bool(req.wait));
             obj.remove("background");
             match req.session_id {
@@ -450,6 +452,13 @@ mod tests {
         let n = norm(json!({"prompt": "p", "subagent_id": " ses_1 ", "agent": "explore"}));
         assert_eq!((n["session_id"].as_str(), n["kind"].as_str()), (Some("ses_1"), Some("explore")));
         assert_eq!(norm(json!({"prompt": "p", "agent_id": "ses_2"}))["session_id"], "ses_2");
+        // Another word reaches the daemon as it is: a type may have that name.
+        let request = |kind: &str| build_request(serde_json::from_value(norm(json!({"prompt": "p", "kind": kind}))).unwrap()).unwrap();
+        for (word, kind, name) in [("Explore", SubagentKind::Explore, None), ("coder", SubagentKind::General, Some("coder")), ("Fact Checker", SubagentKind::General, Some("fact-checker"))] {
+            let r = request(word);
+            assert_eq!((r.kind, r.type_name.as_deref()), (kind, name), "{word}");
+        }
+        assert!(TaskTool.permission(&norm(json!({"prompt": "p", "kind": "builder"})), &test_ctx(std::path::Path::new("."))).title.starts_with("Start builder agent"));
         // A model is `provider/model`.
         assert_eq!(norm(json!({"prompt": "p", "model": "fake/m"}))["model"], "fake/m");
         assert!(TaskTool.normalize(json!({"prompt": "p", "model": "nope"})).unwrap_err().contains("provider/model"));
@@ -484,6 +493,8 @@ mod tests {
         assert!(info.title.contains("in a git worktree") && info.pattern.as_deref() == Some("worktree"), "{info:?}");
         // An explore agent changes nothing: no worktree, nothing to ask.
         assert_eq!(TaskTool.kind_for(&norm(json!({"prompt": "p", "worktree": true, "kind": "explore"}))), ToolKind::ReadOnly);
+        // Any other name may be a type that changes files.
+        assert_eq!(TaskTool.kind_for(&norm(json!({"prompt": "p", "worktree": true, "kind": "Researcher"}))), ToolKind::Mutating);
         let carry = norm(json!({"prompt": "p", "carry": true}));
         assert_eq!((carry["worktree"].as_bool(), carry["carry_changes"].as_bool()), (Some(true), Some(true)));
         assert!(TaskTool.permission(&carry, &ctx).detail.contains("uncommitted changes copied in"));

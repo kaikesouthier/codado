@@ -1,17 +1,21 @@
-import { Archive, Cpu, Download, FilePlus2, Gauge, GitFork, ListX, Pencil, Shield, Sparkles, Undo2 } from 'lucide-react';
+import { Archive, Cpu, Download, FilePlus2, Gauge, GitFork, ListX, Pencil, Plug, Shield, Sparkles, Undo2 } from 'lucide-react';
 import { useEffect, useRef, type ReactNode } from 'react';
-import { Kbd, cx } from '../common';
-import { popoverStyle, type PopoverAnchor } from './MentionPopover';
+import { visibleText } from '@/lib/mcp';
+import type { McpPromptInfo } from '@/lib/protocol/types';
+import { Kbd, Tag, cx } from '../common';
+import { popoverStyle, StartingServers, type PopoverAnchor } from './MentionPopover';
 import { fuzzyScore } from './triggers';
 
 export const SLASH_COMMANDS = ['/new', '/model', '/effort', '/mode', '/rename', '/optimize', '/fork', '/rewind', '/compact', '/clear-queue', '/export'] as const;
 export type SlashCommand = (typeof SLASH_COMMANDS)[number];
 
 export interface SlashCommandItem {
-  command: SlashCommand;
+  command: SlashCommand | `/${string}:${string}`;
   description: string;
   shortcut?: string;
   icon: ReactNode;
+  /** A prompt of an MCP server. */
+  prompt?: McpPromptInfo;
   /** Shown but not selectable, with the reason as the description. */
   disabled?: string | null;
 }
@@ -32,10 +36,22 @@ export const COMMAND_INFO: Record<SlashCommand, Omit<SlashCommandItem, 'command'
   '/export': { description: 'Save the transcript as Markdown', icon: <Download {...ICON} /> },
 };
 
+/** The servers' prompts as commands: `/server:prompt`. */
+export function promptCommands(prompts: readonly McpPromptInfo[]): SlashCommandItem[] {
+  return prompts.map((p) => ({
+    command: `/${p.server}:${p.name}`,
+    description: visibleText([p.title, p.description].filter(Boolean).join(': ') || 'A prompt of this server').replace(/\s+/g, ' '),
+    icon: <Plug {...ICON} />,
+    prompt: p,
+  }));
+}
+
 /** Commands matching the typed `/query`, best first; disabled ones sink. */
 export function filterCommands(items: readonly SlashCommandItem[], query: string): SlashCommandItem[] {
+  const q = query.toLowerCase();
   return items
-    .map((it) => ({ it, s: fuzzyScore(it.command.slice(1), query) }))
+    // A prompt needs the typed letters together: there can be many, and a message may start with "/etc".
+    .map((it) => ({ it, s: it.prompt && !it.command.toLowerCase().includes(q) ? -1 : fuzzyScore(it.command.slice(1), query) }))
     .filter((x) => x.s >= 0)
     .sort((a, b) => Number(!!a.it.disabled) - Number(!!b.it.disabled) || b.s - a.s)
     .map((x) => x.it);
@@ -46,12 +62,14 @@ export interface CommandPopoverProps {
   items: readonly SlashCommandItem[];
   active: number;
   anchor: PopoverAnchor;
+  /** MCP servers whose prompts are not known yet. */
+  starting?: readonly string[];
   onPick(item: SlashCommandItem): void;
   onActive(index: number): void;
 }
 
 /** `/` commands popover (DESIGN.md §6.14): command, one-line meaning, shortcut. */
-export function CommandPopover({ id, items, active, anchor, onPick, onActive }: CommandPopoverProps) {
+export function CommandPopover({ id, items, active, anchor, starting = [], onPick, onActive }: CommandPopoverProps) {
   const listRef = useRef<HTMLUListElement>(null);
   useEffect(() => {
     listRef.current?.querySelector<HTMLElement>(`[data-index="${active}"]`)?.scrollIntoView({ block: 'nearest' });
@@ -82,16 +100,18 @@ export function CommandPopover({ id, items, active, anchor, onPick, onActive }: 
             >
               <span className="flex size-6 shrink-0 items-center justify-center rounded-sm bg-sunken-2 text-fg-3">{it.icon}</span>
               <span className="flex min-w-0 flex-1 flex-col">
-                <span className="font-mono text-code-sm leading-4.5 font-semibold text-fg">{it.command}</span>
+                <span className="font-mono text-code-sm truncate leading-4.5 font-semibold text-fg">{it.prompt ? visibleText(it.command) : it.command}</span>
                 <span className="truncate text-xs leading-4 text-fg-3">{it.disabled ?? it.description}</span>
               </span>
               {it.shortcut ? <Kbd keys={it.shortcut} /> : null}
+              {it.prompt ? <Tag>{it.prompt.server}</Tag> : null}
             </li>
           ))}
         </ul>
       ) : (
         <div className="px-3 py-3 text-xs text-fg-3">No matching command.</div>
       )}
+      <StartingServers names={starting} />
     </div>
   );
 }

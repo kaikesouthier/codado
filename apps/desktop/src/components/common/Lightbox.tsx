@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import { useAttachmentUrl } from '@/lib/api';
 import { getBridge } from '@/lib/bridge';
 import { formatBytes } from '@/lib/format';
+import { resourceSource } from '@/lib/mcp';
 import type { AttachmentMeta } from '@/lib/protocol/types';
 import { Button } from './Button';
 import { IconButton } from './IconButton';
@@ -56,7 +57,8 @@ export function Lightbox({ images = [], index = 0, onIndexChange, onClose, src, 
   };
 
   const displayName = title ?? img?.name ?? 'Image';
-  const openTarget = sourcePath ?? img?.source_path;
+  // A picture from an MCP server has an address there, not a file here.
+  const openTarget = sourcePath ?? (resourceSource(img?.source_path) ? null : img?.source_path);
 
   const save = () => {
     if (!url) return;

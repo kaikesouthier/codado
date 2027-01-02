@@ -852,6 +852,7 @@ mod tests {
             effort_levels: vec![],
             pricing: Some(Pricing { input_per_mtok: 0.3, cache_hit_per_mtok: 0.006, output_per_mtok: 1.2 }),
             source: "builtin".into(),
+            context_source: None,
         }
     }
 

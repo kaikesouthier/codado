@@ -4,7 +4,7 @@
  * the TUI and the CLI) and "This app" (saved on this computer). A search matches rows on every
  * page; providers, search engines and shortcuts are added at runtime by name.
  */
-import { Bell, Blocks, BookMarked, Box, Compass, Earth, Keyboard, MonitorCog, Palette, Plug, Server, ShieldCheck, type LucideIcon } from 'lucide-react';
+import { Bell, Blocks, BookMarked, Bot, Box, Compass, Earth, Keyboard, MonitorCog, Palette, Plug, Server, ShieldCheck, type LucideIcon } from 'lucide-react';
 import type { SettingsSection } from '../app/route';
 import type { SettingsScope } from './SettingsCard';
 
@@ -25,6 +25,7 @@ export const SETTINGS_PAGES: readonly SettingsPageDef[] = [
   { id: 'desktop', label: 'Desktop control', icon: MonitorCog, scope: 'shared', purpose: 'The desktop tool: models see and operate the apps on this computer with screenshots, mouse and keyboard.' },
   { id: 'mcp', label: 'MCP servers', icon: Blocks, scope: 'shared', purpose: "Model Context Protocol servers whose tools your sessions can use. Secret values stay in the daemon's .env." },
   { id: 'defaults', label: 'Session defaults', icon: Box, scope: 'shared', purpose: 'What a new session starts with. Each session can change its own.' },
+  { id: 'agents', label: 'Agent types', icon: Bot, scope: 'shared', purpose: 'The specialists a chat can hand work to. Each has its own way of working, tools and kind of report.' },
   { id: 'memory', label: 'Memory', icon: BookMarked, scope: 'shared', purpose: 'Notes your sessions keep for later ones: decisions, what you prefer, lessons learned. Saved on this computer.' },
   { id: 'safety', label: 'Safety', icon: ShieldCheck, scope: 'shared', purpose: 'Hard limits on what any session may do, in every mode, Auto included. Only you change them; the agent cannot.' },
   { id: 'daemon', label: 'Daemon & about', icon: Server, scope: 'shared', purpose: 'The background service that runs your sessions, and the versions installed.' },
@@ -76,7 +77,9 @@ export const SETTINGS_ROWS: readonly SettingsRowEntry[] = [
   { section: 'mcp', row: 'mcp-tool-search', label: 'MCP tool search', help: 'Load MCP tools on demand when there are many', keywords: 'mcp tool search mcp_search context budget schemas' },
   { section: 'defaults', row: 'default-model', label: 'Model', help: 'Used by New session and codado run', keywords: 'default model new session' },
   { section: 'defaults', row: 'default-effort', label: 'Reasoning effort', help: 'Only the levels this model has', keywords: 'thinking effort default' },
+  { section: 'defaults', row: 'default-agent-models', label: 'Models for agents', help: 'The models agents of new chats may use', keywords: 'agents subagents team models list cheaper' },
   { section: 'defaults', row: 'permission-mode', label: 'Permission mode', help: 'What new sessions may do without asking you first', keywords: 'permissions auto accept edits ask before writes read-only risky allow rules' },
+  { section: 'agents', row: 'agent-type-new', label: 'New agent type', help: 'A specialist of your own, for every project or this one', keywords: 'agents subagents team roles specialists custom create builder reviewer' },
   { section: 'memory', row: 'memory-enabled', label: 'Memory', help: 'Sessions save notes and see the ones from before', keywords: 'remember memories notes decisions preferences lessons forget context' },
   { section: 'memory', row: 'memory-add', label: 'Add a note', help: 'Something every session should know', keywords: 'remember memory note about me project' },
   { section: 'safety', row: 'safety-download-run', label: 'Download and run', help: 'curl | sh, iex (iwr …), running a downloaded program', keywords: 'safety limits hard curl pipe shell lolbin remote' },
@@ -89,6 +92,7 @@ export const SETTINGS_ROWS: readonly SettingsRowEntry[] = [
   { section: 'safety', row: 'safety-auto-waits', label: 'Wait for me in Auto', help: 'Stop and ask in Auto instead of running with a note', keywords: 'safety auto unattended overnight refuse ask wait note' },
   { section: 'safety', row: 'safety-tighten', label: 'Stricter after outside content', help: 'After web pages or other tools, Off and Note act as Ask (noted in Auto unless Wait for me in Auto is on)', keywords: 'safety prompt injection untrusted web' },
   { section: 'safety', row: 'safety-exceptions', label: 'Exceptions', help: 'Let one command or one host through one limit', keywords: 'safety allow exception rule host command' },
+  { section: 'defaults', row: 'quick-reply', label: 'Quick reply', help: 'A short answer right away when you write while codado is working', keywords: 'instant answer message during turn steer queue busy extra request cost' },
   { section: 'defaults', row: 'language-servers', label: 'Language servers', help: 'Type-check a file after the model edits it', keywords: 'lsp diagnostics errors type check rust-analyzer typescript pyright gopls clangd trusted folders' },
   { section: 'daemon', row: 'status', label: 'Status', help: 'Whether the daemon is connected, its process and address', keywords: 'daemon pid uptime port address connected' },
   { section: 'daemon', row: 'restart', label: 'Restart daemon', help: 'Restart it, or switch it to a newer codado that is installed', keywords: 'restart upgrade update hand-off handoff version newer' },

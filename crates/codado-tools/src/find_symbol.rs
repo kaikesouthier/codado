@@ -1,4 +1,5 @@
-//! `find_symbol` tool: where a code symbol is defined and where it is used.
+//! Where a code symbol is defined and where it is used: `grep` with `symbol: true`, and the
+//! `find_symbol` tool of older sessions, which still runs but is no longer shown to models.
 //!
 //! A whole-identifier text search over source files (the grep walk: `.gitignore` honoured inside
 //! and outside git repositories, hidden files, `.git`, links, secret-named files and protected
@@ -11,7 +12,7 @@ use crate::access::{WalkFilter, network_path_error};
 use crate::args::{normalize_args, parse_args};
 use crate::file_outline::{is_return_type, is_type_body, joined_lines, paren_balance, strip_line_comment, type_head};
 use crate::fsutil::{decode_text, display_relative, not_found_message};
-use crate::grep::{SEARCH_TIME, read_share, walk_builder};
+use crate::grep::{Filters, SEARCH_TIME, read_share, walk_builder};
 use crate::text::{cut_line, truncate_middle};
 use crate::{PermissionInfo, Tool, ToolCtx, ToolKind};
 use async_trait::async_trait;
@@ -112,7 +113,11 @@ fn parsed(input: &Value) -> Option<SymbolArgs> {
 
 /// The file or directory searched, resolved like `run` does (the working directory by default).
 fn search_root(args: &SymbolArgs, ctx: &ToolCtx) -> PathBuf {
-    ctx.resolve(args.path.as_deref().map(str::trim).filter(|p| !p.is_empty()).unwrap_or("."))
+    root_of(args.path.as_deref(), ctx)
+}
+
+fn root_of(path: Option<&str>, ctx: &ToolCtx) -> PathBuf {
+    ctx.resolve(path.map(str::trim).filter(|p| !p.is_empty()).unwrap_or("."))
 }
 
 /// The query as an identifier, or the message for the model.
@@ -123,8 +128,8 @@ fn check_query(raw: &str) -> Result<String, String> {
     }
     if !q.chars().all(is_ident_char) {
         return Err(format!(
-            "Error: `{}` is not a single identifier. find_symbol looks for one name such as `parse_args` (for \
-             `Type::method` or `obj.method`, search for the last part); use grep for other text.",
+            "Error: `{}` is not a single identifier. A symbol search looks for one name such as `parse_args` (for \
+             `Type::method` or `obj.method`, search for the last part); use grep without symbol for other text.",
             cut_line(q, 80)
         ));
     }
@@ -179,31 +184,46 @@ impl Tool for FindSymbolTool {
             Ok(a) => a,
             Err(e) => return ToolOutput::error(e),
         };
-        let query = match check_query(&args.query) {
-            Ok(q) => q,
-            Err(e) => return ToolOutput::error(e),
-        };
-        let filter = match Filter::parse(args.kind.as_deref()) {
-            Ok(f) => f,
-            Err(e) => return ToolOutput::error(e),
-        };
-        let root = search_root(&args, &ctx);
-        if crate::is_network_path(&root) {
-            return ToolOutput::error(network_path_error(&root));
-        }
-        let job = Job {
-            root,
-            cwd: ctx.cwd.clone(),
-            query,
-            filter,
-            cancel: ctx.cancel.clone(),
-            walk: ctx.policy.walk_filter(),
-            cap: ctx.limits.tool_output_chars.max(1000),
-        };
-        match tokio::task::spawn_blocking(move || job.run()).await {
-            Ok(out) => out,
-            Err(e) => ToolOutput::error(format!("Error: symbol search failed unexpectedly: {e}")),
-        }
+        search(&args.query, args.path.as_deref(), args.kind.as_deref(), Filters::default(), None, &ctx).await
+    }
+}
+
+/// Which uses `grep` shows.
+#[derive(Clone, Copy)]
+pub(crate) struct Page {
+    pub skip: usize,
+    pub max: Option<usize>,
+}
+
+/// The search itself, for both tools. `kind`: see [`Filter::parse`]. `page`: the call came through
+/// `grep`, which has pages and no `kind`.
+pub(crate) async fn search(query: &str, path: Option<&str>, kind: Option<&str>, files: Filters, page: Option<Page>, ctx: &ToolCtx) -> ToolOutput {
+    let query = match check_query(query) {
+        Ok(q) => q,
+        Err(e) => return ToolOutput::error(e),
+    };
+    let filter = match Filter::parse(kind) {
+        Ok(f) => f,
+        Err(e) => return ToolOutput::error(e),
+    };
+    let root = root_of(path, ctx);
+    if crate::is_network_path(&root) {
+        return ToolOutput::error(network_path_error(&root));
+    }
+    let job = Job {
+        root,
+        cwd: ctx.cwd.clone(),
+        query,
+        filter,
+        files,
+        page,
+        cancel: ctx.cancel.clone(),
+        walk: ctx.policy.walk_filter(),
+        cap: ctx.limits.tool_output_chars.max(1000),
+    };
+    match tokio::task::spawn_blocking(move || job.run()).await {
+        Ok(out) => out,
+        Err(e) => ToolOutput::error(format!("Error: symbol search failed unexpectedly: {e}")),
     }
 }
 
@@ -220,6 +240,8 @@ struct Job {
     cwd: PathBuf,
     query: String,
     filter: Filter,
+    files: Filters,
+    page: Option<Page>,
     cancel: CancellationToken,
     walk: WalkFilter,
     cap: usize,
@@ -236,6 +258,9 @@ impl Job {
         let stopped = AtomicBool::new(false);
         let too_large = AtomicUsize::new(0);
         let mut wb = walk_builder(&self.root, false, false, self.walk.clone());
+        if let Err(e) = self.files.apply(&mut wb, &self.root) {
+            return ToolOutput::error(e);
+        }
         let share = read_share();
         wb.threads(share.threads);
         let started = std::time::Instant::now();
@@ -319,6 +344,9 @@ impl Job {
         let q = &self.query;
         let show_defs = self.filter != Filter::References;
         let show_refs = self.filter != Filter::Definitions;
+        let skip = self.page.map_or(0, |p| p.skip).min(refs.len());
+        let max_refs = self.page.and_then(|p| p.max).unwrap_or(MAX_REFS);
+        let narrow = if self.page.is_some() { "narrow with path, glob or type" } else { "narrow with path or kind" };
         let mut out = String::new();
         let mut notes = Vec::new();
         if too_large > 0 {
@@ -342,7 +370,7 @@ impl Job {
             if self.filter == Filter::Definitions && !refs.is_empty() {
                 let _ = write!(out, " ({} reference(s) exist; kind \"reference\" lists them.)", refs.len());
             }
-            out.push_str(" Only whole identifiers in source files are matched; hidden and .gitignored files are skipped.");
+            out.push_str(" Only whole identifiers in source files are matched, in their exact case; hidden and .gitignored files are skipped.");
         } else {
             let _ = writeln!(
                 out,
@@ -351,26 +379,27 @@ impl Job {
                 refs.len(),
                 files.len()
             );
-            fn section(title: &str, list: &[&SymbolMatch], max: usize, out: &mut String) {
+            fn section(title: &str, list: &[&SymbolMatch], max: usize, more: &str, out: &mut String) {
                 let _ = writeln!(out, "\n{title}:");
                 for m in list.iter().take(max) {
                     let _ = writeln!(out, "{}:{}: {}", m.file, m.line, m.text);
                 }
                 if list.len() > max {
-                    let _ = writeln!(out, "[{} more not shown; narrow with path or kind]", list.len() - max);
+                    let _ = writeln!(out, "[{} more not shown; {more}]", list.len() - max);
                 }
             }
             if show_defs && !defs.is_empty() {
-                section("Definitions", &defs, MAX_DEFS, &mut out);
+                section("Definitions", &defs, MAX_DEFS, narrow, &mut out);
             }
             if show_refs && !refs.is_empty() {
-                section("References", &refs, MAX_REFS, &mut out);
+                let more = if self.page.is_some() { format!("continue with offset: {}", skip + max_refs) } else { narrow.to_owned() };
+                section("References", &refs[skip..], max_refs, &more, &mut out);
             }
         }
         for n in &notes {
             let _ = write!(out, "\n[{n}]");
         }
-        let (content, truncated) = truncate_middle(out.trim_end(), self.cap, "narrow with path or kind");
+        let (content, truncated) = truncate_middle(out.trim_end(), self.cap, narrow);
         let entry = |m: &&SymbolMatch| json!({"file": m.file, "line": m.line, "text": m.text});
         let mut result = ToolOutput::ok(content).with_metadata(json!({
             "query": q,
@@ -379,9 +408,9 @@ impl Job {
             "references_count": refs.len(),
             "files": files.len(),
             "definitions": if show_defs { defs.iter().take(MAX_DEFS).map(entry).collect::<Vec<_>>() } else { Vec::new() },
-            "references": if show_refs { refs.iter().take(MAX_REFS).map(entry).collect::<Vec<_>>() } else { Vec::new() },
+            "references": if show_refs { refs.iter().skip(skip).take(max_refs).map(entry).collect::<Vec<_>>() } else { Vec::new() },
         }));
-        result.truncated = truncated || stopped || (show_defs && defs.len() > MAX_DEFS) || (show_refs && refs.len() > MAX_REFS);
+        result.truncated = truncated || stopped || (show_defs && defs.len() > MAX_DEFS) || (show_refs && refs.len() - skip > max_refs);
         result
     }
 }

@@ -6,6 +6,7 @@ import { RowBoundary } from './Contained';
 import { useTranscript } from './context';
 import { DiscardedAttempt } from './DiscardedAttempt';
 import { EndFooter } from './EndFooter';
+import { OpenCards } from './OpenCards';
 import { RemovedMessages } from './RemovedMessages';
 import type { Row } from './rows';
 import { StatusRow } from './StatusRow';
@@ -67,7 +68,12 @@ function RowBody({ row, sessionId }: TranscriptRowProps) {
     case 'end':
       return <EndFooter sessionId={sessionId} messageId={row.mid} reason={row.reason} abortedTools={row.abortedTools} last={row.last} userMid={row.turn.startsWith('t0:') ? null : row.turn} />;
     case 'footer':
-      return <TurnFooter sessionId={sessionId} mids={row.mids} userMid={row.userMid} last={row.last} />;
+      return (
+        <>
+          <OpenCards sessionId={sessionId} mids={row.mids} />
+          <TurnFooter sessionId={sessionId} mids={row.mids} userMid={row.userMid} last={row.last} />
+        </>
+      );
     case 'discarded':
       return <DiscardedAttempt sessionId={sessionId} messageId={row.mid} />;
     case 'removed':

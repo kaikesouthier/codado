@@ -5,6 +5,7 @@ import { getBridge } from '@/lib/bridge';
 import { own } from '@/lib/own';
 import { parseIncremental, parseMarkdown, type Block, type Inline, type MarkdownState } from '@/lib/markdown';
 import { pushToast } from '../app/toastStore';
+import { designNamed, openDesign, useDesigns } from '../canvas/canvasState';
 import { Lightbox, cx } from '../common';
 import { CodeBlock } from './CodeBlock';
 import { useTranscript } from './context';
@@ -265,6 +266,18 @@ export function InlineCode({ text }: { text: string }) {
   return <code className={cx('tx-code', text.length > 40 && 'is-long')}>{text}</code>;
 }
 
+/** A page or drawing named in an answer: opens in the canvas when it is one of the session's designs. */
+function DesignName({ text }: { text: string }) {
+  const { sessionId } = useTranscript();
+  const design = designNamed(text, useDesigns(sessionId));
+  if (!sessionId || !design) return <InlineCode text={text} />;
+  return (
+    <button type="button" className="tx-design-name" title="Open in the canvas" onClick={() => openDesign(sessionId, design.path)}>
+      <InlineCode text={text} />
+    </button>
+  );
+}
+
 /** `inLink`: inside a link's text, where an image is part of the link (its click opens the link only). */
 export function inlines(list: Inline[], inLink = false): ReactNode[] {
   return list.map((n, i) => {
@@ -278,7 +291,7 @@ export function inlines(list: Inline[], inLink = false): ReactNode[] {
       case 'del':
         return <del key={i}>{inlines(n.children, inLink)}</del>;
       case 'code':
-        return <InlineCode key={i} text={n.text} />;
+        return !inLink && /^[^\s<>|*?]+\.(?:html?|svg)$/i.test(n.text) ? <DesignName key={i} text={n.text} /> : <InlineCode key={i} text={n.text} />;
       case 'link':
         return (
           <a key={i} href={n.href} title={linkTitle(n.title, n.href)} onClick={(e) => openLink(e, n.href)} onAuxClick={(e) => openLink(e, n.href)} className="tx-link">

@@ -37,6 +37,9 @@ impl ServerCapabilities {
     pub fn has_prompts(&self) -> bool {
         self.prompts.is_some()
     }
+    pub fn has_completions(&self) -> bool {
+        self.completions.is_some()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -154,6 +157,25 @@ pub struct Resource {
     pub size: Option<u64>,
 }
 
+/// A family of resources: `uri_template` is an RFC 6570 template.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ResourceTemplate {
+    pub uri_template: String,
+    pub name: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub mime_type: Option<String>,
+}
+
+/// Values a server suggests for an argument (`completion/complete`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Completion {
+    pub values: Vec<String>,
+    pub has_more: Option<bool>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReadResourceResult {
@@ -164,6 +186,7 @@ pub struct ReadResourceResult {
 #[serde(default)]
 pub struct PromptArgument {
     pub name: String,
+    pub title: Option<String>,
     pub description: Option<String>,
     pub required: Option<bool>,
 }
@@ -174,6 +197,8 @@ pub struct Prompt {
     pub name: String,
     pub title: Option<String>,
     pub description: Option<String>,
+    /// Servers also send `null` for none.
+    #[serde(deserialize_with = "null_as_empty")]
     pub arguments: Vec<PromptArgument>,
 }
 
@@ -181,7 +206,21 @@ pub struct Prompt {
 pub struct PromptMessage {
     #[serde(default)]
     pub role: String,
+    #[serde(default = "unknown_content", deserialize_with = "lenient_content")]
     pub content: Content,
+}
+
+fn unknown_content() -> Content {
+    Content::Unknown
+}
+
+/// A block of an unexpected shape is [`Content::Unknown`] and does not lose the other messages.
+fn lenient_content<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Content, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(d)?).unwrap_or(Content::Unknown))
+}
+
+fn null_as_empty<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> Result<Vec<T>, D::Error> {
+    Ok(Option::<Vec<T>>::deserialize(d)?.unwrap_or_default())
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -220,6 +259,21 @@ mod tests {
         assert_eq!(r.content[4], Content::Unknown);
         assert_eq!(r.content[5], Content::Unknown, "a block of the wrong shape is kept as unknown");
         assert_eq!(r.structured_content, Some(json!({"n": 1})));
+    }
+
+    #[test]
+    fn prompts_survive_null_arguments_and_odd_messages() {
+        let p: Prompt = serde_json::from_value(json!({ "name": "p", "arguments": null })).unwrap();
+        assert!(p.arguments.is_empty());
+        let r: GetPromptResult = serde_json::from_value(json!({ "messages": [
+            { "role": "user", "content": { "type": "text", "text": 5 } },
+            { "role": "user" },
+            { "role": "user", "content": { "type": "text", "text": "kept" } }
+        ] }))
+        .unwrap();
+        assert_eq!(r.messages[0].content, Content::Unknown);
+        assert_eq!(r.messages[1].content, Content::Unknown);
+        assert_eq!(r.messages[2].content, Content::Text { text: "kept".into() });
     }
 
     #[test]

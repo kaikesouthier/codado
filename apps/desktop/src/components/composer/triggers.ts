@@ -39,10 +39,10 @@ export function applyMention(text: string, caret: number, trigger: MentionTrigge
   return { text: next, caret: trigger.start + token.length + 1 };
 }
 
-/** `/word` as the whole draft up to the caret (commands only make sense as the first token). */
+/** `/word` (or `/server:prompt`) as the whole draft up to the caret (commands only make sense as the first token). */
 export function detectSlash(text: string, caret: number): { query: string } | null {
   const before = text.slice(0, caret);
-  const m = /^\/([a-z-]*)$/i.exec(before);
+  const m = /^\/([\w:.-]*)$/.exec(before);
   if (!m) return null;
   if (text.slice(caret).trim()) return null;
   return { query: m[1]!.toLowerCase() };

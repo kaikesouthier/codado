@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronUp, Clock, Pencil, RotateCw, WifiOff, X, Zap } from 'lucide-react';
+import { ChevronDown, ChevronUp, Clock, Pencil, Reply, RotateCw, WifiOff, X, Zap } from 'lucide-react';
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { promoteQueued, removeQueued, retryQueued, updateQueued, useFeature, useQueued, type QueuedItem } from '@/lib/api';
 import type { SessionId } from '@/lib/protocol/types';
@@ -29,7 +29,7 @@ function whenText(q: QueuedItem): string {
  * count · first queued text · "after this turn" · Steer now (re-sends with `delivery: steer`) ·
  * edit · remove. Several queued messages expand into a list. ↑ in an empty composer edits the last
  * one inline (Enter saves, Esc cancels). Offline sends show "sends when the daemon is back";
- * failed ones offer Retry.
+ * failed ones offer Retry. A quick reply (docs/QUICK_REPLY.md) shows below its message.
  */
 export function QueuedTab({ sessionId }: { sessionId: SessionId }) {
   const queued = useQueued(sessionId);
@@ -100,7 +100,7 @@ function QueuedRow({ item: q, label, sessionId, editing, setEditing, canEdit, ca
   const isEditing = editing === q.id;
   const failed = q.status === 'failed';
   const pending = q.status === 'sending';
-  return (
+  const row = (
     <div className={cx('flex min-h-8.5 items-center gap-2.5 py-1 pr-1 text-xs text-fg-3', label ? 'pl-3' : 'pl-9')}>
       {label ? <Label count={1} /> : null}
       {isEditing ? (
@@ -136,6 +136,16 @@ function QueuedRow({ item: q, label, sessionId, editing, setEditing, canEdit, ca
         </>
       )}
     </div>
+  );
+  if (!q.quickReply || isEditing) return row;
+  return (
+    <>
+      {row}
+      <div role="note" aria-label="Quick reply" className={cx('selectable flex max-h-24 gap-1.5 overflow-y-auto pr-3 pb-2 text-xs leading-normal text-fg-2', label ? 'pl-3' : 'pl-9')}>
+        <Reply size={14} strokeWidth={1.75} className="mt-0.5 shrink-0 text-fg-3" aria-hidden />
+        <span className="min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere]">{q.quickReply}</span>
+      </div>
+    </>
   );
 }
 

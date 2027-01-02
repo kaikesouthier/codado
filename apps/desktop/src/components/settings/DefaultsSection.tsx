@@ -6,6 +6,7 @@ import { modelLabel, splitModelRef } from '@/lib/format';
 import { PERMISSION_MODES, type Effort, type LspStatusResult, type PermissionMode } from '@/lib/protocol/types';
 import { Button, IconButton, Kbd, ProviderTile, RadioCard, Switch, Tag } from '../common';
 import { openModelPicker } from '../app/route';
+import { useAgentModels, useModelNames } from '../models/agentModels';
 import { EffortSegment } from '../composer/EffortSegment';
 import { MODE_MEANING, MODE_TITLE } from '../header/ModeMenu';
 import { SetRow, SettingsCard, Unsupported, saveSetting } from './SettingsCard';
@@ -15,7 +16,7 @@ import { SetRow, SettingsCard, Unsupported, saveSetting } from './SettingsCard';
  * default model (opens the model picker; Enter sets the default) and reasoning effort (only the
  * model's levels). Card Permissions: the default permission mode as four radio cards, and a
  * footnote on "Always allow" rules (they belong to one session; the inspector lists them).
- * Card Language servers: type-check feedback after edits (docs/LSP_PLAN.md).
+ * Card While codado works: quick replies. Card Language servers: type-check feedback after edits (docs/LSP_PLAN.md).
  * Changing a default never touches a running session. Desktop control has its own page
  * (DesktopSection).
  */
@@ -24,6 +25,7 @@ export function DefaultsSection() {
     <>
       <ModelCard />
       <PermissionsCard />
+      <WhileWorkingCard />
       <LspCard />
     </>
   );
@@ -34,6 +36,8 @@ function ModelCard() {
   const models = useModels();
   const model = useModel(config?.default_model);
   const canWrite = useFeature('update_config') !== false;
+  const forAgents = useAgentModels('default', null);
+  const agentNames = useModelNames(forAgents.list);
   if (!config) {
     return (
       <SettingsCard id="defaults-model" title="Model" description="Changing these never touches a running session.">
@@ -66,6 +70,13 @@ function ModelCard() {
       {model?.effort_levels.length ? (
         <SetRow row="default-effort" label="Reasoning effort" help="Only the levels this model has.">
           <EffortSegment model={model} value={config.default_effort} onChange={(e: Effort) => void saveSetting('the default effort', () => updateConfig({ default_effort: e }))} />
+        </SetRow>
+      ) : null}
+      {forAgents.supported ? (
+        <SetRow row="default-agent-models" label="Models for agents" help={agentNames ? `New chats may start agents on ${agentNames}.` : "New chats start agents on the chat's own model. Choose more, and the chat picks one for each agent."}>
+          <Button disabled={!canWrite} onClick={() => openModelPicker('header', 'default', true)}>
+            {forAgents.list.length ? `${forAgents.list.length} chosen` : 'Choose…'}
+          </Button>
         </SetRow>
       ) : null}
       {!canWrite ? <Unsupported>This daemon can't change its configuration from the app yet.</Unsupported> : null}
@@ -101,6 +112,21 @@ export function PermissionsCard() {
         </p>
       </SetRow>
       {!canWrite ? <Unsupported>This daemon can't change its configuration from the app yet; the default mode comes from config.toml.</Unsupported> : null}
+    </SettingsCard>
+  );
+}
+
+/** `quick_reply`: a short answer at once to a message sent during a turn (docs/QUICK_REPLY.md). */
+export function WhileWorkingCard() {
+  const config = useConfig();
+  const canWrite = useFeature('update_config') !== false;
+  // A daemon from before quick replies has no such setting.
+  if (config?.quick_reply === undefined) return null;
+  return (
+    <SettingsCard id="defaults-working" title="While codado works">
+      <SetRow row="quick-reply" label="Quick reply" help="When you write while codado is working, it answers in a few words right away and keeps working. Costs one small extra request per message.">
+        <Switch label="Quick reply" checked={config.quick_reply} disabled={!canWrite} onChange={(v) => void saveSetting('quick replies', () => updateConfig({ quick_reply: v }))} />
+      </SetRow>
     </SettingsCard>
   );
 }

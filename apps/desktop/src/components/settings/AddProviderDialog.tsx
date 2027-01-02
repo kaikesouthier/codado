@@ -276,8 +276,16 @@ export function headerProblem(rows: readonly HeaderRow[]): string | null {
   return null;
 }
 
+/** A limit as typed: empty is 0 (none), undefined when it is not a whole number the daemon takes. */
+const limitOf = (text: string | undefined): number | undefined => {
+  const t = text?.trim();
+  if (t === undefined) return undefined;
+  return t === '' ? 0 : /^\d{1,5}$/.test(t) ? Number(t) : undefined;
+};
+const limitText = (n: number | null | undefined): string => (n ? String(n) : '');
+
 /** The `update_provider` changes the edit form holds: only what differs from `current`. */
-export function providerEditOf(current: ProviderConfigView, form: { baseUrl: string; headers: readonly HeaderRow[]; filter: string; curate: boolean; discover: boolean }): ProviderEdit {
+export function providerEditOf(current: ProviderConfigView, form: { baseUrl: string; headers: readonly HeaderRow[]; filter: string; curate: boolean; discover: boolean; atOnce?: string; perMinute?: string }): ProviderEdit {
   const edit: ProviderEdit = {};
   const url = form.baseUrl.trim().replace(/\/+$/, '');
   if (url && url !== current.base_url.replace(/\/+$/, '')) edit.base_url = url;
@@ -293,6 +301,11 @@ export function providerEditOf(current: ProviderConfigView, form: { baseUrl: str
   if (filter.join('\n') !== current.model_filter.join('\n')) edit.model_filter = filter;
   if (form.curate !== current.curate_models) edit.curate_models = form.curate;
   if (form.discover !== current.discover_models) edit.discover_models = form.discover;
+  // 0 tells the daemon to drop the limit.
+  const atOnce = limitOf(form.atOnce);
+  const perMinute = limitOf(form.perMinute);
+  if (atOnce != null && atOnce !== (current.max_concurrent ?? 0)) edit.max_concurrent = atOnce;
+  if (perMinute != null && perMinute !== (current.requests_per_minute ?? 0)) edit.requests_per_minute = perMinute;
   return edit;
 }
 
@@ -326,6 +339,8 @@ export function EditProviderDialog({
   const [filter, setFilter] = useState(config.model_filter.join(', '));
   const [curate, setCurate] = useState(config.curate_models);
   const [discover, setDiscover] = useState(config.discover_models);
+  const [atOnce, setAtOnce] = useState(limitText(config.max_concurrent));
+  const [perMinute, setPerMinute] = useState(limitText(config.requests_per_minute));
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState<UpdateProviderResult | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -339,6 +354,8 @@ export function EditProviderDialog({
     setFilter(config.model_filter.join(', '));
     setCurate(config.curate_models);
     setDiscover(config.discover_models);
+    setAtOnce(limitText(config.max_concurrent));
+    setPerMinute(limitText(config.requests_per_minute));
     setFailed(null);
     setError(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -348,9 +365,12 @@ export function EditProviderDialog({
   const urlProblem = urlChanged ? baseUrlProblem(baseUrl) : null;
   const moved = urlChanged && !urlProblem && originOf(baseUrl) !== originOf(config.base_url);
   const hProblem = headerProblem(headers);
-  const edit = providerEditOf(config, { baseUrl, headers, filter, curate, discover });
+  const edit = providerEditOf(config, { baseUrl, headers, filter, curate, discover, atOnce, perMinute });
+  const limitProblem = limitOf(atOnce) === undefined || limitOf(perMinute) === undefined ? 'Enter a whole number, or leave it empty' : null;
+  // A daemon from before the limits does not tell them, and would drop them without a word.
+  const limits = config.max_concurrent !== undefined;
   const unchanged = !Object.keys(edit).length && !key.trim();
-  const canSubmit = !busy && !urlProblem && !hProblem && !unchanged;
+  const canSubmit = !busy && !urlProblem && !hProblem && !limitProblem && !unchanged;
   const leftBehind = moved && (config.has_api_key || headers.some((h) => h.saved && !h.removed && !h.value));
 
   const setRow = (k: number, patch: Partial<HeaderRow>) => setHeaders((rows) => rows.map((r) => (r.key === k ? { ...r, ...patch } : r)));
@@ -474,6 +494,20 @@ export function EditProviderDialog({
         </Field>
         <ToggleRow label="Fetch the model list from the server" checked={discover} onChange={setDiscover} disabled={busy} />
         <ToggleRow label="Hide dated snapshots, :free variants and superseded versions" checked={curate} onChange={setCurate} disabled={busy} />
+        {limits ? (
+          <Field
+            label="Limits of your plan (optional)"
+            hint={limitProblem ?? 'Empty: codado sends what it has and slows down by itself when the provider says it is too much. Your own chats always go before agents.'}
+            danger={!!limitProblem}
+          >
+            <span className="flex flex-wrap items-center gap-2 text-xs text-fg-2">
+              <Input value={atOnce} onChange={(e) => setAtOnce(e.target.value)} aria-label="Requests at once" placeholder="no limit" inputMode="numeric" autoComplete="off" disabled={busy} boxClassName="w-24 shrink-0" />
+              requests at once
+              <Input value={perMinute} onChange={(e) => setPerMinute(e.target.value)} aria-label="Requests per minute" placeholder="no limit" inputMode="numeric" autoComplete="off" disabled={busy} boxClassName="ml-3 w-24 shrink-0" />
+              per minute
+            </span>
+          </Field>
+        ) : null}
         {failed ? (
           <div role="alert" className="rounded-md border border-danger-border bg-danger-soft px-3 py-2.5 text-xs leading-[1.5] text-fg-2">
             <b className="font-semibold text-danger">The connection test failed: </b>

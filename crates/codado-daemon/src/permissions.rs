@@ -431,7 +431,14 @@ fn evaluate_browser(c: &Check<'_>) -> Verdict {
     if c.mode == PermissionMode::Auto {
         return Verdict::Allow;
     }
-    if special.pays || special.login || !uploads.is_empty() {
+    // Saving a screenshot adds a file (the tool keeps it in the working directory, out of codado's
+    // own data, and replaces none): a protected place asks, and so does the mode that asks for
+    // writes. Both ways a shell may write the path count, as the tool may read it either way.
+    let saves: Vec<PathBuf> = special.saves.iter().flat_map(|p| [false, true].map(|msys| codado_tools::resolve_path_as(c.cwd, p, msys))).collect();
+    if let Some((p, why)) = real_targets(&saves).iter().find_map(|p| c.policy.write_protection(p).map(|w| (p, w))) {
+        return Verdict::AskOnce(Some(format!("{} {why}. The browser would save a screenshot there.", p.display())));
+    }
+    if special.pays || special.login || !uploads.is_empty() || (!saves.is_empty() && c.mode != PermissionMode::AcceptEdits) {
         return Verdict::AskOnce(None);
     }
     let Some(wanted) = c.pattern else {
@@ -512,8 +519,7 @@ fn rules_allow(c: &Check<'_>, paths: &[PathBuf]) -> bool {
         let everything = codado_mcp::names::server_pattern(server);
         return c.rules.iter().any(|r| r.pattern == "*" && (r.tool == c.tool || r.tool == everything));
     }
-    let fam = family(c.tool);
-    let rules: Vec<&PermissionRule> = c.rules.iter().filter(|r| family(&r.tool) == fam).collect();
+    let rules: Vec<&PermissionRule> = c.rules.iter().filter(|r| is_for(r, c)).collect();
     if rules.is_empty() {
         return false;
     }
@@ -546,12 +552,18 @@ fn exact_rules_allow(c: &Check<'_>, paths: &[PathBuf]) -> bool {
     if paths.is_empty() {
         return false;
     }
-    let fam = family(c.tool);
     paths.iter().all(|p| {
-        c.rules.iter().filter(|r| family(&r.tool) == fam).any(|r| {
+        c.rules.iter().filter(|r| is_for(r, c)).any(|r| {
             !r.pattern.contains(['*', '?']) && !r.pattern.ends_with(['/', '\\']) && comparable(&resolve_rule_path(&r.pattern, c.cwd)) == comparable(p)
         })
     })
+}
+
+/// Whether a rule was given for the tool of this call. One for `find_symbol` holds for the search
+/// that replaced it (`grep` with `symbol`), not for every `grep`.
+fn is_for(r: &PermissionRule, c: &Check<'_>) -> bool {
+    let (rule, tool) = (family(&r.tool), family(c.tool));
+    rule == tool || (rule == "find_symbol" && tool == "grep" && c.input.get("symbol").and_then(Value::as_bool) == Some(true))
 }
 
 fn resolve_rule_path(pattern: &str, cwd: &Path) -> PathBuf {
@@ -734,6 +746,14 @@ mod tests {
             assert!(ask_once(&fx.eval(AskWrites, "browser", Mutating, input.clone(), &all)), "{input}");
             assert!(matches!(fx.eval(Auto, "browser", Mutating, input, &[]), Verdict::Allow));
         }
+        // Saving a screenshot is a write: asked where writes are, not where edits are accepted.
+        let save = json!({"actions": [{"action": "navigate", "url": "https://github.com"}, {"action": "screenshot", "save": "shots/a.png"}]});
+        assert!(ask_once(&fx.eval(AskWrites, "browser", Mutating, save.clone(), &github)));
+        assert!(matches!(fx.eval(AcceptEdits, "browser", Mutating, save.clone(), &github), Verdict::Allow));
+        assert!(matches!(fx.eval(Auto, "browser", Mutating, save, &[]), Verdict::Allow));
+        let tucked = json!({"actions": [{"action": "screenshot", "save": ".vscode/a.png"}]});
+        assert!(ask_once(&fx.eval(AcceptEdits, "browser", Mutating, tucked.clone(), &github)));
+        assert!(matches!(fx.eval(Auto, "browser", Mutating, tucked, &[]), Verdict::Allow), "like write");
         // A hand-off is the user's turn: asked in every mode, auto included.
         let handoff = json!({"actions": [{"action": "handoff", "message": "type the code"}]});
         assert!(ask_once(&fx.eval(Auto, "browser", Mutating, handoff.clone(), &all)));
@@ -1101,6 +1121,12 @@ mod tests {
         // A rule for the exact file lifts it.
         let rules = vec![rule_for("read", &outside.to_string_lossy(), &fx.cwd())];
         assert_eq!(fx.eval_with(AskWrites, "read", ReadOnly, input, &rules, &strict), Verdict::Allow);
+        // One given for `find_symbol` holds for the search that replaced it, and no other.
+        let place = outside.to_string_lossy();
+        let rules = vec![rule_for("find_symbol", &place, &fx.cwd())];
+        let symbol = json!({"pattern": "main", "symbol": true, "path": place});
+        assert_eq!(fx.eval_with(AskWrites, "grep", ReadOnly, symbol, &rules, &strict), Verdict::Allow);
+        assert!(asks(&fx.eval_with(AskWrites, "grep", ReadOnly, json!({"pattern": "main", "path": place}), &rules, &strict)));
     }
 
     #[test]

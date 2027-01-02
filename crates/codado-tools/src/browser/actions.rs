@@ -23,6 +23,9 @@ const UNKNOWN_WAIT: Duration = Duration::from_millis(1500);
 /// Snapshot lines by default.
 pub(crate) const SNAPSHOT_MAX: usize = 400;
 
+/// Why a place is closed to every tool.
+type Protects = std::sync::Arc<dyn Fn(&std::path::Path) -> Option<String> + Send + Sync>;
+
 /// What the actions need besides the browser and the session's tabs.
 #[derive(Clone)]
 pub(crate) struct Env {
@@ -31,6 +34,10 @@ pub(crate) struct Env {
     pub covered: Option<Vec<String>>,
     /// `explore` agents: reading actions only, private tabs only.
     pub read_only: bool,
+    /// Where screenshots may be saved.
+    pub cwd: PathBuf,
+    /// Why a place is closed to every tool (codado's own data, credential stores).
+    pub protects: Protects,
     pub vision: bool,
     pub solver: SolverRuntime,
     pub service: Option<Service>,
@@ -580,7 +587,7 @@ pub(crate) async fn run(b: &Browser, state: &mut SessionState, batch: &Batch, en
         }
     }
     if batch.screenshot && out.stopped != Some("cancelled") {
-        shoot(&mut page, false, None, env, &mut out).await.unwrap_or_else(|e| out.lines.push(e));
+        shoot(&mut page, false, None, None, env, &mut out).await.unwrap_or_else(|e| out.lines.push(e));
     }
     out
 }
@@ -1072,8 +1079,47 @@ async fn history(page: &mut Page<'_>, delta: i64) -> Result<String, String> {
     Ok(format!("now at {}", short(&page.tab.secrets.redact(&mask_url(url)), 120)))
 }
 
-async fn shoot(page: &mut Page<'_>, full: bool, element: Option<&RefNode>, env: &Env, out: &mut Outcome) -> Result<(), String> {
-    if !env.vision {
+/// Where a screenshot is saved: a .png in the working directory, and never in place of a file.
+fn save_place(given: &str, env: &Env) -> Result<std::path::PathBuf, String> {
+    if env.read_only {
+        return Err("Error: this agent browses read-only, so it cannot save files.".into());
+    }
+    let mut path = (env.resolve)(given);
+    match path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()) {
+        Some(e) if e == "png" => {}
+        None => {
+            path.set_extension("png");
+        }
+        Some(_) => return Err("Error: screenshots are PNG pictures: give `save` a name that ends in .png.".into()),
+    }
+    if crate::is_network_path(&path) || !crate::real_path(&path).starts_with(crate::real_path(&env.cwd)) {
+        return Err(format!("Error: a screenshot can only be saved in the working directory ({}).", env.cwd.display()));
+    }
+    if let Some(why) = (env.protects)(&crate::real_path(&path)) {
+        return Err(format!("Error: {} {why}: save the screenshot somewhere else.", path.display()));
+    }
+    Ok(path)
+}
+
+/// Writes `png` to `path`, or to `name-2.png`, `name-3.png`… when that name is taken.
+fn save_new(path: &std::path::Path, png: &[u8]) -> Result<std::path::PathBuf, String> {
+    use std::io::Write;
+    crate::write::ensure_parent(path)?;
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    for n in 1..1000 {
+        let p = if n == 1 { path.to_owned() } else { path.with_file_name(format!("{stem}-{n}.png")) };
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+            Ok(mut f) => return f.write_all(png).map(|()| p.clone()).map_err(|e| crate::write::io_write_error(&p, &e)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(crate::write::io_write_error(&p, &e)),
+        }
+    }
+    Err(format!("Error: {} and its numbered names are all taken: choose another name.", path.display()))
+}
+
+async fn shoot(page: &mut Page<'_>, full: bool, element: Option<&RefNode>, save: Option<&str>, env: &Env, out: &mut Outcome) -> Result<(), String> {
+    let place = save.map(|s| save_place(s, env)).transpose()?;
+    if !env.vision && place.is_none() {
         return Err("Error: this model cannot see images: use snapshot or text to read the page.".into());
     }
     // Text is taken out of what the model reads; pixels cannot be.
@@ -1081,6 +1127,13 @@ async fn shoot(page: &mut Page<'_>, full: bool, element: Option<&RefNode>, env: 
         return Err(SHOWS_SECRET.into());
     }
     let (png, w, h, cut) = page.screenshot(full, element).await?;
+    if let Some(place) = place {
+        let saved = save_new(&place, &png)?;
+        out.lines.push(format!("   Saved to {}.", saved.display()));
+        if !env.vision {
+            return Ok(());
+        }
+    }
     let name = format!("browser-{}-{}.png", page.tab.name, out.shots.len() + 1);
     out.shots.push((name, png));
     out.lines.push(format!("   Screenshot attached ({w}×{h}{}); `at` points are pixels of it.", if cut { ", cut at 8000 px of the page's length" } else { "" }));
@@ -1138,12 +1191,12 @@ async fn run_action(page: &mut Page<'_>, action: &Action, env: &Env, out: &mut O
             let more = if end < total { format!("\n[… {} more characters: {{\"action\": \"text\", \"offset\": {end}}}]", total - end) } else { String::new() };
             Ok(format!("\n{chunk}{more}"))
         }
-        Action::Screenshot { full_page, target } => {
+        Action::Screenshot { full_page, target, save } => {
             let node = match target {
                 Some(r) => Some(page.node(r)?),
                 None => None,
             };
-            shoot(page, *full_page, node.as_ref(), env, out).await?;
+            shoot(page, *full_page, node.as_ref(), save.as_deref(), env, out).await?;
             Ok("taken".into())
         }
         Action::Click { target, button, count, modifiers } => {

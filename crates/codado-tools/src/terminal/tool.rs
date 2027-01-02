@@ -33,9 +33,9 @@ fn schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "id": {"type": "string", "description": "Which terminal (term_…). Default: the one used last"},
-            "lines": {"type": "integer", "description": "Last lines to return (default 100, max 2000)"},
-            "wait_ms": {"type": "integer", "description": "Wait up to this long for a running command to finish first (max 60000)"}
+            "id": {"type": "string", "description": "term_…; default: the one used last"},
+            "lines": {"type": "integer", "description": "Default 100, at most 2000"},
+            "wait_ms": {"type": "integer", "description": "Wait for a running command to finish first (at most 60000)"}
         },
         "additionalProperties": false
     })
@@ -73,9 +73,8 @@ impl Tool for TerminalTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: NAME.to_owned(),
-            description: "Read the terminal the user has open beside this chat: the commands they ran there and the \
-                output. Use it when they mention something they ran or saw in it, or after they ran a command you gave \
-                them. It only reads; run your own commands with the shell tool."
+            description: "Read the terminal the user has open beside this chat: what they ran there and its output. For when they \
+                mention it, or ran a command you gave them. Your own commands go through shell."
                 .to_owned(),
             parameters: schema(),
         }

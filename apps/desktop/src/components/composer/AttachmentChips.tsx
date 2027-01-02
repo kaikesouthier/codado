@@ -61,6 +61,7 @@ function extOf(name: string): string {
 /** "TypeScript · 3.1 KB · ≈800 tok", "1280×720 · ≈970 tok", "PDF · 1.8 MB". */
 export function chipMeta(d: AttachmentDraft): string {
   if (d.status === 'error') return d.error ?? 'Upload failed';
+  if (d.resource) return `${d.resource.server} · read when you send`;
   const tok = d.tokens > 0 ? `≈${formatTokens(d.tokens)} tok` : null;
   if (d.kind === 'image') return [d.width && d.height ? `${d.width}×${d.height}` : formatBytes(d.size), tok].filter(Boolean).join(' · ');
   const ext = extOf(d.name);
@@ -97,6 +98,7 @@ const Chip = memo(function Chip({ draft: d, onRemove, onRetry }: { draft: Attach
   return (
     <li
       data-status={d.status}
+      title={d.resource?.uri}
       className={cx(
         'relative flex h-10 max-w-80 items-center gap-2 overflow-hidden rounded-lg border pr-1 pl-1 text-xs',
         failed ? 'border-danger-border bg-danger-soft' : 'border-border-subtle bg-sunken',

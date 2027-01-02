@@ -637,7 +637,7 @@ impl<O: Write, E: Write> Headless<O, E> {
             Part::Text { text } => self.catch_up(key, text, Kind::Text),
             Part::Reasoning { text, .. } => self.catch_up(key, text, Kind::Reasoning),
             Part::ToolCall(tc) => self.on_tool(key, tc),
-            Part::Attachment { .. } | Part::Note { .. } | Part::Unknown => Ok(()),
+            Part::Attachment { .. } | Part::Note { .. } | Part::QuickReply { .. } | Part::Unknown => Ok(()),
         }
     }
 

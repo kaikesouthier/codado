@@ -8,7 +8,10 @@ import {
   removeAttachment,
   removeQueued,
   respondPermission,
+  restoreAttachmentMetas,
   retryAttachment,
+  attachmentDrafts,
+  sendComposer,
   useAppSettings,
   useAttachmentDrafts,
   useCompacting,
@@ -21,7 +24,9 @@ import {
   useSession,
 } from '@/lib/api';
 import { getBridge } from '@/lib/bridge';
-import { FEATURE_ABORT_KEEP_AGENTS, type Delivery, type FileEntry, type PermissionRequest, type SessionId } from '@/lib/protocol/types';
+import { getMcpPrompt } from '@/lib/mcp';
+import { expandTemplate } from '@/lib/uriTemplate';
+import { FEATURE_ABORT_KEEP_AGENTS, type Delivery, type FileEntry, type ModelRef, type PermissionRequest, type SessionId } from '@/lib/protocol/types';
 import { parseAskUser } from '@/lib/tools';
 import { getUiValue, setUiValue, useUiValue } from '@/lib/uiState';
 import { cx } from '../common';
@@ -31,16 +36,19 @@ import { goHome, HOME_CWD_KEY, HOME_MODE_MENU_KEY, MODE_MENU_KEY, openModelPicke
 import { startCompaction } from '../app/compaction';
 import { pushToast } from '../app/toastStore';
 import { askAnswerKey } from '../transcript';
+import { useAgentModels } from '../models/agentModels';
 import { AttachmentChips } from './AttachmentChips';
 import { caretCoords } from './caret';
-import { COMMAND_INFO, CommandPopover, filterCommands, SLASH_COMMANDS, type SlashCommandItem } from './CommandPopover';
+import { COMMAND_INFO, CommandPopover, filterCommands, promptCommands, SLASH_COMMANDS, type SlashCommandItem } from './CommandPopover';
 import { ComposerToolbar } from './ComposerToolbar';
 import { forkWholeSession, rewindLastTurn } from '../transcript/messageActions';
 import { nextEffort } from './EffortSegment';
 import { exportTranscript } from './exportTranscript';
+import { McpForm, mcpFormKey, nextFormId, type McpFormState } from './McpForm';
+import { useMatchingResources, useMcpContext, type ResourceRow } from './mcpContext';
 import { MENTION_LIMIT, MentionPopover, POPOVER_W, type PopoverAnchor } from './MentionPopover';
 import { PromptHelperPanel, startOptimize, usePromptHelperPanel } from './PromptHelper';
-import { draftKey, pendingQuestion, sendFromComposer, startSession } from './send';
+import { draftKey, pendingQuestion, sendFromComposer, showNotes, startSession } from './send';
 import { SendControls } from './SendControls';
 import { useComposerTarget } from './target';
 import { TextOnlyWarning } from './TextOnlyWarning';
@@ -54,10 +62,25 @@ export interface ComposerProps {
   pane?: PaneId;
 }
 
+const NO_MODELS: readonly ModelRef[] = [];
+
 type Trigger = { kind: 'mention'; m: MentionTrigger } | { kind: 'slash'; query: string };
 
 function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
+}
+
+/** uiState key: a chat's message that is on its way (waiting for uploads, resources or the daemon). */
+const sendingKey = (composerKey: string) => `composer-sending:${composerKey}`;
+
+/** The last part of an address, readable: what sets one filled-in template apart from another. */
+function decodeTail(uri: string): string {
+  const tail = uri.replace(/[/?#]+$/, '').split(/[/:?#]/).pop() ?? '';
+  try {
+    return decodeURIComponent(tail);
+  } catch {
+    return tail;
+  }
 }
 
 /**
@@ -85,6 +108,7 @@ export function Composer({ sessionId, variant = 'dock', pane = 'main' }: Compose
   // In split view only the active pane's mode menu answers Ctrl Shift M.
   const activePane = useActivePane();
   const target = useComposerTarget(sessionId);
+  const agentModels = useAgentModels(sessionId ? 'session' : 'home', sessionId);
   const key = target.key;
   const session = useSession(sessionId);
   const [draft, setDraft] = useUiValue<string>(draftKey(key), '');
@@ -101,6 +125,8 @@ export function Composer({ sessionId, variant = 'dock', pane = 'main' }: Compose
   const forkFeature = useFeature('fork_session');
   const optimizeFeature = useFeature('start_prompt_helper');
   const helperPanel = usePromptHelperPanel(key);
+  const [mcpForm, setMcpForm] = useUiValue<McpFormState | null>(mcpFormKey(key), null);
+  const mcpWhere = { sessionId, cwd: target.cwd };
   // Per session in the store (inspector, palette and every composer of the session agree).
   const compacting = useCompacting(sessionId);
   // The session's active request when it is a question (ask_user): Enter sends the text as its
@@ -121,7 +147,11 @@ export function Composer({ sessionId, variant = 'dock', pane = 'main' }: Compose
   const pendingPick = useRef<string | null>(null);
   const [active, setActive] = useState(0);
   const [anchor, setAnchor] = useState<PopoverAnchor>({ left: 0, bottom: 0 });
-  const [busy, setBusy] = useState(false);
+  // One send at a time per chat (not per pane: this component stays when another chat opens in it):
+  // a second Enter while uploads finish must not send the same attachments twice (the chips clear
+  // only once the first send went through). 'busy' shows it on the button.
+  const [sending, setSending] = useUiValue<'quiet' | 'busy' | null>(sendingKey(key), null);
+  const isSending = () => getUiValue(sendingKey(key), null) !== null;
   const listId = useId();
 
   const running = target.running;
@@ -134,6 +164,8 @@ export function Composer({ sessionId, variant = 'dock', pane = 'main' }: Compose
   // --- popovers --------------------------------------------------------------------------
   const mentionQuery = trigger?.kind === 'mention' && listFiles !== false ? trigger.m.query : null;
   const files = useFileSearch(mentionQuery, { sessionId: sessionId ?? undefined, cwd: sessionId ? undefined : target.cwd ?? undefined });
+  const mcp = useMcpContext(trigger !== null, mcpWhere);
+  const resources = useMatchingResources(mcp, mentionQuery);
   const commands = useMemo<SlashCommandItem[]>(() => {
     if (trigger?.kind !== 'slash') return [];
     const noSession = sessionId ? null : 'Start the session first';
@@ -160,13 +192,14 @@ export function Composer({ sessionId, variant = 'dock', pane = 'main' }: Compose
                   (compacting ? 'Already compacting' : running ? 'Stop the turn before compacting' : session && session.message_count === 0 ? 'Nothing to compact yet' : null)
               : null,
     }));
-    return filterCommands(items, trigger.query);
-  }, [trigger, sessionId, queued.length, target.modelInfo, compactFeature, running, session, compacting, forkFeature, optimizeFeature]);
+    return filterCommands([...items, ...promptCommands(mcp.prompts)], trigger.query);
+  }, [trigger, mcp.prompts, sessionId, queued.length, target.modelInfo, compactFeature, running, session, compacting, forkFeature, optimizeFeature]);
   const mentionOpen = mentionQuery !== null;
   const mentionPending = mentionOpen && isMentionPending(files, mentionQuery);
   const slashOpen = trigger?.kind === 'slash';
   const popoverOpen = mentionOpen || slashOpen;
-  const itemCount = mentionOpen ? Math.min(files.files.length, MENTION_LIMIT) : commands.length;
+  const fileCount = Math.min(files.files.length, MENTION_LIMIT);
+  const itemCount = mentionOpen ? fileCount + resources.length : commands.length;
 
   useEffect(() => setActive(0), [trigger?.kind, mentionQuery, trigger?.kind === 'slash' ? trigger.query : null]);
   // A pending pick (Enter while "Searching…") resolves once the results for that query arrive;
@@ -181,6 +214,7 @@ export function Composer({ sessionId, variant = 'dock', pane = 'main' }: Compose
     pendingPick.current = null;
     const f = files.files[0];
     if (f && files.status === 'ready') pickMention(f);
+    else if (resources[0]) pickResource(resources[0]);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- pickMention reads the current trigger
   }, [mentionPending, files.status, files.files, mentionQuery]);
   useEffect(() => {
@@ -256,7 +290,7 @@ export function Composer({ sessionId, variant = 'dock', pane = 'main' }: Compose
       pushToast({ kind: 'info', key: `answer:${req.id}`, title: 'Pick one of the answers', body: parseAskUser(req).options.join(' · '), ttl: 5000 });
       return;
     }
-    inFlight.current = true;
+    setSending('quiet');
     setDraft('');
     setTrigger(null);
     void respondPermission(req.id, 'allow_once', answer)
@@ -265,9 +299,7 @@ export function Composer({ sessionId, variant = 'dock', pane = 'main' }: Compose
         setDraft(text);
         pushToast({ kind: 'error', title: "Couldn't send the answer", body: errorText(e), ttl: 8000 });
       })
-      .finally(() => {
-        inFlight.current = false;
-      });
+      .finally(() => setSending(null));
   };
 
   /** Opens the Optimize panel on `text`. The draft stays as it is until the user takes a result. */
@@ -316,12 +348,13 @@ export function Composer({ sessionId, variant = 'dock', pane = 'main' }: Compose
     });
   };
 
-  // One send at a time per composer: a second Enter while uploads finish must not send the same
-  // attachments twice (the chips clear only once the first send went through).
-  const inFlight = useRef(false);
   const submit = (delivery: Delivery) => {
     const text = draft.trim();
-    if ((!text && !live.length) || inFlight.current) return;
+    if (!text && !live.length) return;
+    if (isSending()) {
+      pushToast({ kind: 'info', key: sendingKey(key), title: 'Your last message is still being sent', body: text ? 'This one stays in the box: send it when that is done.' : undefined, ttl: 3000 });
+      return;
+    }
     if (!live.length) {
       // `/compact [focus]` typed out (the popover runs a bare /compact). No aliases: a message such
       // as "/summarize the README" is a prompt, not a command.
@@ -379,17 +412,14 @@ export function Composer({ sessionId, variant = 'dock', pane = 'main' }: Compose
       return;
     }
     setTrigger(null);
-    inFlight.current = true;
+    setSending('quiet');
     if (sessionId) {
-      if (uploading) setBusy(true);
+      if (uploading || live.some((d) => d.resource)) setSending('busy');
       // Plain Enter while codado works: into the running turn, without disturbing its commands.
       const join = running && joins && delivery === 'queue';
       void sendFromComposer(sessionId, text, join ? 'steer' : delivery, join)
         .catch((e) => pushToast({ kind: 'error', title: "Couldn't send the message", body: errorText(e), ttl: 8000 }))
-        .finally(() => {
-          inFlight.current = false;
-          setBusy(false);
-        });
+        .finally(() => setSending(null));
       return;
     }
     void (async () => {
@@ -400,13 +430,12 @@ export function Composer({ sessionId, variant = 'dock', pane = 'main' }: Compose
           if (!cwd) return;
           setUiValue(HOME_CWD_KEY, cwd);
         }
-        setBusy(true);
+        setSending('busy');
         await startSession({ cwd, model: target.model, effort: target.effort, mode: target.mode, text });
       } catch (e) {
         pushToast({ kind: 'error', title: "Couldn't start the session", body: errorText(e), ttl: 8000 });
       } finally {
-        inFlight.current = false;
-        setBusy(false);
+        setSending(null);
       }
     })();
   };
@@ -429,11 +458,112 @@ export function Composer({ sessionId, variant = 'dock', pane = 'main' }: Compose
     setTrigger(null);
   };
 
+  /** A server's resource becomes a chip (read when the message goes); a template first asks for its parts. */
+  const pickResource = (r: ResourceRow) => {
+    if (trigger?.kind !== 'mention') return;
+    const el = taRef.current;
+    const caret = el?.selectionStart ?? draft.length;
+    const start = trigger.m.start;
+    if (el) lastSel.current = `${el.selectionStart}|${el.value}`;
+    pendingCaret.current = start;
+    setDraft(draft.slice(0, start) + draft.slice(caret));
+    setTrigger(null);
+    if (r.kind === 'resource') attachmentDrafts.addResource(key, r.item);
+    else setMcpForm({ kind: 'template', template: r.item, id: nextFormId(), values: {} });
+  };
+
+  const shownKey = useRef(key);
+  shownKey.current = key;
+  const closeMcpForm = () => {
+    setMcpForm(null);
+    // An answer may come when this pane shows another chat already.
+    if (shownKey.current === key) taRef.current?.focus();
+  };
+  /** Whether a form is still open once its server answered: closing it means "never mind". */
+  const stillOpen = (form: McpFormState) => {
+    const now = getUiValue<McpFormState | null>(mcpFormKey(key), null);
+    return now !== null && now.id === form.id;
+  };
+
+  /** "Edit first": the prompt goes into the message box, its files become chips. */
+  const editPrompt = async (form: McpFormState, values: Record<string, string>) => {
+    if (form.kind !== 'prompt') return;
+    const p = await getMcpPrompt(mcpWhere, form.prompt.server, form.prompt.name, values);
+    if (!stillOpen(form)) return;
+    const typed = getUiValue<string>(draftKey(key), '').trim();
+    setDraft(typed ? `${p.text}\n\n${typed}` : p.text);
+    if (shownKey.current === key) pendingCaret.current = p.text.length;
+    restoreAttachmentMetas(key, p.attachments);
+    showNotes(p.notes);
+    closeMcpForm();
+  };
+
+  /**
+   * The form's main button. A template's address becomes a chip. A prompt goes out as the
+   * person's message, with the chips of the composer; what is typed in the box stays there.
+   */
+  const sendMcpForm = async (form: McpFormState, values: Record<string, string>) => {
+    if (form.kind === 'template') {
+      const t = form.template;
+      const uri = expandTemplate(t.uri_template, values);
+      const tail = decodeTail(uri);
+      attachmentDrafts.addResource(key, { server: t.server, uri, name: tail ? `${t.name} ${tail}` : t.name, mime: t.mime, size: null });
+      closeMcpForm();
+      return;
+    }
+    if (sessionId && isCompacting(sessionId)) throw new Error('Compacting the context: send when it is done.');
+    const oneAtATime = () => {
+      if (isSending()) throw new Error('Your last message is still being sent. Try again when that is done.');
+    };
+    oneAtATime();
+    let cwd = target.cwd;
+    if (!sessionId && !cwd) {
+      cwd = await getBridge().pickFolder({ title: 'Start a session in…' });
+      if (!cwd) return;
+      setUiValue(HOME_CWD_KEY, cwd);
+    }
+    const p = await getMcpPrompt(sessionId ? mcpWhere : { cwd }, form.prompt.server, form.prompt.name, values);
+    if (!stillOpen(form)) return;
+    oneAtATime();
+    setSending('quiet');
+    try {
+      restoreAttachmentMetas(key, p.attachments);
+      showNotes(p.notes);
+      setMcpForm(null);
+      const typed = getUiValue<string>(draftKey(key), '');
+      try {
+        if (sessionId) {
+          const join = running && joins;
+          showNotes((await sendComposer(sessionId, p.text, { delivery: join ? 'steer' : 'queue', keepTools: join })).notes);
+        } else {
+          // In the box until the session exists: a session that cannot be created loses nothing.
+          setDraft(typed ? `${p.text}\n\n${typed}` : p.text);
+          const sid = await startSession({ cwd: cwd!, model: target.model, effort: target.effort, mode: target.mode, text: p.text });
+          if (typed) setUiValue(draftKey(sid), typed);
+        }
+      } catch (e) {
+        // The prompt is not lost: it waits in the message box (a new session keeps it in its own).
+        if (sessionId) {
+          const cur = getUiValue<string>(draftKey(key), '');
+          setDraft(cur ? `${p.text}\n\n${cur}` : p.text);
+        } else if (!getUiValue<string>(draftKey(key), '')) setDraft(typed);
+        pushToast({ kind: 'error', title: "Couldn't send the prompt", body: errorText(e), ttl: 8000 });
+      }
+      if (shownKey.current === key) taRef.current?.focus();
+    } finally {
+      setSending(null);
+    }
+  };
+
   const runCommand = (item: SlashCommandItem) => {
     const el = taRef.current;
     if (el) lastSel.current = `${el.selectionStart}|${el.value}`;
     setDraft('');
     setTrigger(null);
+    if (item.prompt) {
+      setMcpForm({ kind: 'prompt', prompt: item.prompt, id: nextFormId(), values: {} });
+      return;
+    }
     switch (item.command) {
       case '/new':
         goHome(target.cwd);
@@ -497,10 +627,17 @@ export function Composer({ sessionId, variant = 'dock', pane = 'main' }: Compose
       }
       if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey && !mod && !e.altKey) {
         if (mentionOpen) {
-          const f = files.files[active];
+          const f = active < fileCount ? files.files[active] : undefined;
           if (f) {
             e.preventDefault();
             pickMention(f);
+            return;
+          }
+          // A resource, unless files for what was typed may still come before it.
+          const r = mentionPending && active === 0 ? undefined : resources[active - fileCount];
+          if (r) {
+            e.preventDefault();
+            pickResource(r);
             return;
           }
           // Results pending ("Searching…", no rows yet): never send the half-typed mention; Enter
@@ -624,6 +761,17 @@ export function Composer({ sessionId, variant = 'dock', pane = 'main' }: Compose
           onSend={sendOptimized}
         />
       ) : null}
+      {mcpForm ? (
+        <McpForm
+          key={`${key} ${mcpForm.id}`}
+          state={mcpForm}
+          where={mcpWhere}
+          onChange={(values) => setMcpForm({ ...mcpForm, values })}
+          onClose={closeMcpForm}
+          onSend={(values) => sendMcpForm(mcpForm, values)}
+          onEdit={(values) => editPrompt(mcpForm, values)}
+        />
+      ) : null}
       <div
       ref={boxRef}
       data-focus-zone={home ? 'home-composer' : `${pane}-composer`}
@@ -671,6 +819,8 @@ export function Composer({ sessionId, variant = 'dock', pane = 'main' }: Compose
         modelInfo={target.modelInfo}
         effort={target.effort}
         tokens={tokens}
+        // What Stop and Queue take beside the usual Send button.
+        actionsExtra={running ? (hasDraft ? 145 : 45) + (canKeepAgents && runningAgents ? 16 : 0) : 0}
         mode={{ value: target.mode, menuKey: home ? HOME_MODE_MENU_KEY : pane === activePane ? MODE_MENU_KEY : `${MODE_MENU_KEY}:${pane}`, onChange: target.setMode }}
         showMention={listFiles !== false}
         onAttach={() => void pickAttachments(key, sessionId).catch((e) => pushToast({ kind: 'error', title: "Couldn't attach files", body: errorText(e), ttl: 6000 }))}
@@ -681,13 +831,15 @@ export function Composer({ sessionId, variant = 'dock', pane = 'main' }: Compose
         }}
         onOptimize={draft.trim() && !draft.trim().startsWith('/') && optimizeFeature !== false && !helperPanel ? () => optimize(draft.trim()) : undefined}
         onModel={() => openModelPicker('composer', sessionId ? 'session' : 'home')}
+        agentModels={agentModels.supported ? agentModels.list : NO_MODELS}
+        onAgentModels={() => openModelPicker('composer', sessionId ? 'session' : 'home', true)}
         onEffort={target.setEffort}
         actions={
           <SendControls
             running={running}
             hasDraft={hasDraft}
             uploading={uploading}
-            busy={busy || !!compacting}
+            busy={sending === 'busy' || !!compacting}
             answer={!!question && !live.length && !draft.trim().startsWith('/')}
             onSend={() => submit('queue')}
             runningAgents={canKeepAgents ? runningAgents : 0}
@@ -702,11 +854,14 @@ export function Composer({ sessionId, variant = 'dock', pane = 'main' }: Compose
           state={{ ...files, files: files.files.slice(0, MENTION_LIMIT) }}
           active={active}
           anchor={anchor}
+          resources={resources}
+          starting={mcp.starting}
           onActive={setActive}
           onPick={pickMention}
+          onPickResource={pickResource}
         />
       ) : null}
-      {slashOpen ? <CommandPopover id={listId} items={commands} active={active} anchor={anchor} onActive={setActive} onPick={runCommand} /> : null}
+      {slashOpen ? <CommandPopover id={listId} items={commands} active={active} anchor={anchor} starting={mcp.starting} onActive={setActive} onPick={runCommand} /> : null}
       </div>
     </>
   );

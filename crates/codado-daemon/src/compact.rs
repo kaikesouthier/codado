@@ -14,6 +14,7 @@
 //! removed from what it writes.
 
 use crate::converter::{self, ConvertCtx, MediaCache};
+use crate::gate::{Asker, Clock, Gate};
 use crate::hub::{HubError, HubInner, HubResult, estimate_tokens};
 use crate::session::{SessionShared, SessionState};
 use crate::turn;
@@ -148,7 +149,7 @@ pub(crate) fn message_tokens(m: &Message) -> u64 {
     let mut chars = 0usize;
     for p in &m.parts {
         match p {
-            Part::Text { text } | Part::Reasoning { text, .. } | Part::Note { text } => chars += text.chars().count(),
+            Part::Text { text } | Part::Reasoning { text, .. } | Part::Note { text } | Part::QuickReply { text } => chars += text.chars().count(),
             Part::Attachment { attachment } => chars += attachment.name.len() + 256,
             Part::ToolCall(tc) => {
                 chars += tc.name.len() + tc.input.chars().count();
@@ -538,6 +539,11 @@ fn render_transcript(model: &ModelRef, messages_to_summarize: &[Message], output
                     transcript.push_str(&summary_safe(&summarize_tool_call_line(tc, output_cap)));
                     transcript.push('\n');
                 }
+                Part::QuickReply { text } => {
+                    transcript.push_str("[quick reply the user got at once] ");
+                    transcript.push_str(&summary_safe(text.trim()));
+                    transcript.push('\n');
+                }
                 _ => {}
             }
         }
@@ -745,7 +751,9 @@ fn summary_max_tokens(info: Option<&ModelInfo>) -> u32 {
 /// The checkpoint for `prompt_text`. A summary cut off at the output limit is asked for once
 /// more, shorter: a fallback checkpoint (or none) loses much more than a shorter summary. The
 /// usage of both requests is returned (both were billed).
+#[allow(clippy::too_many_arguments)]
 async fn summarize(
+    (gate, asker): (&Gate, Asker),
     provider: &dyn Provider,
     model: &ModelRef,
     prompt_text: String,
@@ -755,7 +763,7 @@ async fn summarize(
     cancel: CancellationToken,
 ) -> Result<(String, Option<Usage>), (String, Option<Usage>)> {
     let first =
-        generate_llm_checkpoint(provider, model, prompt_text.clone(), max_tokens, install_id, session_id, cancel.clone()).await;
+        generate_llm_checkpoint((gate, asker.clone()), provider, model, prompt_text.clone(), max_tokens, install_id, session_id, cancel.clone()).await;
     let Err((e, spent)) = first else { return first };
     if cancel.is_cancelled() || !(e == CUT_OFF || e.starts_with(TOO_LONG) || is_unavailable(&e)) {
         return Err((e, spent));
@@ -781,7 +789,7 @@ async fn summarize(
         }
         (a, b) => a.or(b),
     };
-    match generate_llm_checkpoint(provider, model, again, max_tokens, install_id, session_id, cancel).await {
+    match generate_llm_checkpoint((gate, asker), provider, model, again, max_tokens, install_id, session_id, cancel).await {
         Ok((text, again)) => Ok((text, add(spent, again))),
         Err((e, again)) => Err((e, add(spent, again))),
     }
@@ -792,7 +800,9 @@ fn is_unavailable(e: &str) -> bool {
     e.starts_with(UNAVAILABLE)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn generate_llm_checkpoint(
+    (gate, asker): (&Gate, Asker),
     provider: &dyn Provider,
     model: &ModelRef,
     prompt_text: String,
@@ -816,6 +826,9 @@ async fn generate_llm_checkpoint(
 
     let child = cancel.child_token();
     let mut usage: Option<Usage> = None;
+    // The wait for its turn, now or before another try, does not count toward the summary's time.
+    let (clock, asker) = Clock::of(asker);
+    let started = gate.stream(provider, req, asker, child.clone()).await;
     let stream_fut = async {
         let failed = |e: codado_provider::ProviderError| {
             if e.is_context_overflow() {
@@ -826,14 +839,14 @@ async fn generate_llm_checkpoint(
                 e.to_string()
             }
         };
-        let mut events = provider.stream(req, child.clone()).await.map_err(failed)?;
+        let mut events = started.map_err(failed)?;
         let mut text = String::new();
         let mut finish = None;
         loop {
-            let item = match tokio::time::timeout(SUMMARY_IDLE_TIMEOUT, events.next()).await {
-                Ok(Some(item)) => item,
-                Ok(None) => break,
-                Err(_) => return Err(format!("{UNAVAILABLE}it stopped answering")),
+            let item = match clock.timeout(SUMMARY_IDLE_TIMEOUT, events.next()).await {
+                Some(Some(item)) => item,
+                Some(None) => break,
+                None => return Err(format!("{UNAVAILABLE}it stopped answering")),
             };
             match item {
                 Ok(StreamEvent::TextDelta { text: delta }) => text.push_str(&delta),
@@ -856,11 +869,11 @@ async fn generate_llm_checkpoint(
     let res = tokio::select! {
         biased;
         _ = cancel.cancelled() => Err("compaction cancelled".to_owned()),
-        res = tokio::time::timeout(SUMMARY_TIMEOUT, stream_fut) => match res {
-            Ok(Ok(text)) if !text.trim().is_empty() => Ok(text.trim().to_owned()),
-            Ok(Ok(_)) => Err("summarizer returned an empty checkpoint".to_owned()),
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err("summarizer timed out".to_owned()),
+        res = clock.timeout(SUMMARY_TIMEOUT, stream_fut) => match res {
+            Some(Ok(text)) if !text.trim().is_empty() => Ok(text.trim().to_owned()),
+            Some(Ok(_)) => Err("summarizer returned an empty checkpoint".to_owned()),
+            Some(Err(e)) => Err(e),
+            None => Err("summarizer timed out".to_owned()),
         }
     };
     match res {
@@ -949,7 +962,7 @@ pub(crate) async fn summarize_for_agent(
     let prev_text = prev.as_ref().map(|c| crate::documents::split(&c.checkpoint).0);
     let prompt = scrub_secrets(&render_summarizer_prompt(&model, prev_text, &since, &todos, watch.as_ref(), None, summary_input_chars(effective_context_window(info.as_ref()))), &secrets);
     let summary = match &provider {
-        Some(p) => summarize(p.as_ref(), &model, prompt, summary_max_tokens(info.as_ref()), &hub.install_id, &shared.id, cancel.clone()).await,
+        Some(p) => summarize((&hub.gate, Asker::of(hub, &shared.id)), p.as_ref(), &model, prompt, summary_max_tokens(info.as_ref()), &hub.install_id, &shared.id, cancel.clone()).await,
         None => Err((format!("provider `{}` is not configured", model.provider), None)),
     };
     let (mut text, usage, fallback) = match summary {
@@ -1030,7 +1043,7 @@ pub(crate) fn estimate_session_context(
     let ctx = ConvertCtx {
         model: &st.session.model,
         supports_images: false,
-        withhold_images: false,
+        images: crate::converter::Images::All,
         context,
         compaction: comp.as_ref(),
         media,
@@ -1130,7 +1143,7 @@ pub(crate) async fn compact_session(
     let summary = match &provider {
         Some(p) => {
             let max = summary_max_tokens(info.as_ref());
-            summarize(p.as_ref(), &model, prompt_text, max, &hub.install_id, &shared.id, cancel.clone()).await
+            summarize((&hub.gate, Asker::of(hub, &shared.id)), p.as_ref(), &model, prompt_text, max, &hub.install_id, &shared.id, cancel.clone()).await
         }
         None => Err((format!("provider `{}` is not configured", model.provider), None)),
     };
@@ -1182,7 +1195,10 @@ pub(crate) async fn compact_session(
         let has_tool = hub.profile_for(&session).tools.get(codado_tools::memory::NAME).is_some();
         hub.memory_block(&session.cwd, has_tool).await
     };
-    let documents = (documents.is_some() || notes.is_some()).then(|| documents.into_iter().chain(notes).collect::<Vec<_>>().join("\n"));
+    // How an agent of a type works was in its first message, which has left the context.
+    let role = if put_back == PutBack::Nothing { None } else { crate::agents::role_after_compaction(&shared.lock().session, new_first_kept_seq) };
+    let back: Vec<String> = role.into_iter().chain(documents).chain(notes).collect();
+    let documents = (!back.is_empty()).then(|| back.join("\n"));
     let summary_body = scrub_secrets(&crate::documents::join(&summary_body, documents.as_deref()), &secrets);
 
     // The text goes into a blob the session row names (deleted with the session); the meta that
@@ -1272,6 +1288,19 @@ pub(crate) async fn compact_session(
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_another_try_does_not_use_up_the_summarys_time() {
+        use crate::gate::tests;
+        async fn summary(gate: Gate, model: &str) -> Result<(String, Option<Usage>), (String, Option<Usage>)> {
+            let id = SessionId::from("ses_1".to_owned());
+            generate_llm_checkpoint((&gate, Asker::person(&id)), &tests::Odd, &ModelRef::new("p", model), "history".into(), 1_000, "install", &id, CancellationToken::new()).await
+        }
+        let text = tests::held_up(SUMMARY_TIMEOUT * 2, |gate| async move { summary(gate, "retry").await }).await;
+        assert_eq!(text.unwrap().0, "x");
+        let e = summary(Gate::default(), "endless").await.unwrap_err().0;
+        assert!(e.contains("it stopped answering"), "{e}");
+    }
+
     #[test]
     fn the_summary_limit_follows_the_model_when_it_allows_less() {
         let info = |max| ModelInfo {
@@ -1286,6 +1315,7 @@ mod tests {
             effort_levels: vec![],
             pricing: None,
             source: String::new(),
+            context_source: None,
         };
         assert_eq!(summary_max_tokens(None), SUMMARY_MAX_OUTPUT_TOKENS);
         assert_eq!(summary_max_tokens(Some(&info(8_192))), 8_192);

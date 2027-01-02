@@ -16,7 +16,7 @@ export function ModelButton({ model, onOpen, compact }: { model: ModelRef | null
         aria-haspopup="dialog"
         onClick={onOpen}
         className={cx(
-          'inline-flex h-8 min-w-0 shrink items-center gap-1.5 rounded-md px-2 text-sm font-medium whitespace-nowrap text-fg-2 transition-colors duration-(--dur-fast) hover:bg-hover hover:text-fg',
+          'inline-flex h-8 min-w-24 shrink items-center gap-1.5 rounded-md px-2 text-sm font-medium whitespace-nowrap text-fg-2 transition-colors duration-(--dur-fast) hover:bg-hover hover:text-fg',
         )}
       >
         {model ? <ProviderTile provider={splitModelRef(model).provider} /> : null}

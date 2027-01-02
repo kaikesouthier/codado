@@ -13,6 +13,7 @@ import { plural, startFileRewind, undoableRewind } from './fileRewind';
 import { ForkChips } from './ForkBanner';
 import { forkToComposer, removeTurn, rewindTo, useSummaryGuard } from './messageActions';
 import { MessageEditor } from './MessageEditor';
+import { QuickReply } from './QuickReply';
 
 export interface OriginInfo {
   label: string;
@@ -231,6 +232,7 @@ export const UserMessage = memo(function UserMessage({ sessionId, messageId, las
           ) : null}
         </div>
       ) : null}
+      {m.parts.map((p, i) => (p.type === 'quick_reply' ? <QuickReply key={i} text={p.text} /> : null))}
       <ForkChips mids={forkMids} />
       {dialog}
       {viewer !== null ? <Lightbox images={images} index={viewer} onIndexChange={setViewer} onClose={() => setViewer(null)} /> : null}

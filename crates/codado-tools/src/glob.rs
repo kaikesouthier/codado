@@ -51,9 +51,9 @@ fn schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "pattern": {"type": "string", "description": "Glob such as `**/*.rs`, `src/**/mod.rs`, `*.{json,toml}`; `*` does not cross `/`, `**` does"},
-            "path": {"type": "string", "description": "Directory to search (default: the working directory)"},
-            "include_ignored": {"type": "boolean", "default": false, "description": "Also return files excluded by .gitignore (e.g. build output)"}
+            "pattern": {"type": "string"},
+            "path": {"type": "string", "description": "Folder to search (default: the working directory)"},
+            "include_ignored": {"type": "boolean", "description": "Also .gitignored files, such as build output"}
         },
         "required": ["pattern"],
         "additionalProperties": false
@@ -65,12 +65,8 @@ impl Tool for GlobTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "glob".to_owned(),
-            description: "Find files whose path matches a glob pattern, e.g. `**/*.rs`, `src/**/*.test.ts`, \
-                `**/Cargo.toml`. `*` matches within one directory level and `**` across levels; a pattern \
-                without `/` that matches nothing at the top level is retried as `**/pattern`. Returns paths \
-                relative to the searched directory, most recently modified first, at most 1000. Respects \
-                .gitignore unless include_ignored is true; .git is always skipped. Use grep to search \
-                file contents."
+            description: "Find files by name or path: `**/*.rs`, `src/**/*.{ts,tsx}` (`*` stays within a folder, `**` does not). \
+                Newest first, at most 1000, without .gitignored files."
                 .to_owned(),
             parameters: schema(),
         }

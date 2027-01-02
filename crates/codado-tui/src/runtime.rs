@@ -628,6 +628,7 @@ pub(crate) async fn execute(client: &Client, action: Action, cwd: &str) -> Vec<A
             }
         }
         Action::Mcp { cwd, op } => crate::mcp::run(client, &cwd, op).await,
+        Action::McpPrompt { session_id, server, prompt, args, typed } => crate::mcp::send_prompt(client, &session_id, &server, &prompt, &args, typed).await,
         Action::TrustMcp { project, name, allow, fingerprint } => crate::mcp::decide(client, &project, &name, allow, &fingerprint).await,
         Action::SetModel { session_id, model, effort } => match client.set_model(&session_id, model, effort).await {
             Ok(()) => vec![],

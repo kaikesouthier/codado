@@ -183,6 +183,7 @@ fn models() -> Vec<ModelInfo> {
         effort_levels: vec![Effort::Low, Effort::High, Effort::Max],
         pricing: Some(Pricing { input_per_mtok: inp, cache_hit_per_mtok: cache, output_per_mtok: out }),
         source: "builtin".into(),
+        context_source: None,
     };
     vec![
         m("deepseek", "deepseek-flash", "DeepSeek V4.1 Flash", 1_000_000, 0.30, 0.006, 1.20, true, true),
@@ -483,6 +484,7 @@ fn build(name: &str) -> Option<App> {
                 created_at: NOW,
                 client_msg_id: None,
                 keep_tools: false,
+                quick_reply: None,
             }];
             s.todos = vec![
                 TodoItem { content: "Load .env from the config dir".into(), status: TodoStatus::Completed },

@@ -3,6 +3,10 @@ use codado_core::chat::ToolSpec;
 use codado_core::config::ShellConfig;
 use std::sync::Arc;
 
+/// Tools that run when a model calls them, but are in no list a model gets: older sessions called them,
+/// and another tool does their work now (`find_symbol`: `grep` with `symbol: true`).
+const HIDDEN: &[&str] = &["find_symbol"];
+
 #[derive(Clone, Default)]
 pub struct ToolRegistry {
     /// (name, tool) in registration order; the name is cached so lookups don't build specs.
@@ -74,11 +78,20 @@ impl ToolRegistry {
     }
 
     pub fn specs(&self) -> Vec<ToolSpec> {
-        self.tools.iter().map(|(_, t)| t.spec()).collect()
+        self.shown().map(|(_, t)| t.spec()).collect()
     }
 
     pub fn names(&self) -> Vec<String> {
+        self.shown().map(|(n, _)| n.clone()).collect()
+    }
+
+    /// With the ones that only older conversations still call.
+    pub fn all_names(&self) -> Vec<String> {
         self.tools.iter().map(|(n, _)| n.clone()).collect()
+    }
+
+    fn shown(&self) -> impl Iterator<Item = &(String, Arc<dyn Tool>)> {
+        self.tools.iter().filter(|(n, _)| !HIDDEN.contains(&n.as_str()))
     }
 }
 
@@ -100,7 +113,6 @@ mod tests {
                 "glob",
                 "list",
                 "file_outline",
-                "find_symbol",
                 "todo",
                 "git",
                 "web_search",
@@ -132,6 +144,7 @@ mod tests {
         }
         assert!(r.get("shell").is_some());
         assert!(r.get("task").is_some());
+        assert!(r.get("find_symbol").is_some(), "an old session's call still runs");
         assert!(r.get("nope").is_none());
     }
 
@@ -140,10 +153,10 @@ mod tests {
         let mut r = ToolRegistry::builtin();
         r.register(Arc::new(crate::read::ReadTool));
         assert_eq!(r.names()[0], "read");
-        assert_eq!(r.names().len(), 30);
+        assert_eq!(r.names().len(), 29);
         assert!(r.remove("webfetch"));
         assert!(!r.remove("webfetch"));
-        assert_eq!(r.names().len(), 29);
+        assert_eq!(r.names().len(), 28);
         assert!(ToolRegistry::empty().specs().is_empty());
     }
 

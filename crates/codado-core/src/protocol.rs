@@ -378,6 +378,47 @@ pub enum Command {
         project: Option<String>,
         name: String,
     },
+    /// The agent types: built in, the user's, and those of the project `project` is in (a session's
+    /// folder) → [`AgentTypesResult`].
+    ListAgentTypes {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+    },
+    /// Writes an agent type the user made or changed → [`AgentTypeView`]. `project`: for that project
+    /// only (and approved with it); none: for every project. `replaces`: the name it had; without it a
+    /// name that is taken is refused.
+    SaveAgentType {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replaces: Option<String>,
+        /// The file it had ([`AgentTypeView::path`]): two files can say the same name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        agent_type: Box<crate::agent_type::AgentType>,
+    },
+    /// Deletes one of the user's agent types, or one of a project → `{}`.
+    DeleteAgentType {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        name: String,
+        /// Its file, as listed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+    /// The user's decision about a project's agent type (`null` forgets it) → [`AgentTypeView`].
+    /// `fingerprint`: the content they were shown, required to approve or refuse.
+    TrustAgentType {
+        project: String,
+        name: String,
+        /// Its file, as listed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default)]
+        allow: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<String>,
+    },
     /// The session's terminals and the shells this computer has → [`TerminalListResult`]. Without a
     /// session: every terminal in which something runs (a daemon restart ends it).
     TerminalList {
@@ -485,6 +526,51 @@ pub enum Command {
         name: String,
         #[serde(default)]
         project: Option<String>,
+    },
+    /// Prompts and resources of the running servers of a session, or of a directory (a new chat)
+    /// → [`crate::mcp::ListMcpContextResult`]. Starts the approved ones that do not run yet.
+    ListMcpContext {
+        #[serde(default)]
+        session_id: Option<SessionId>,
+        #[serde(default)]
+        cwd: Option<String>,
+    },
+    /// Fills in a server's prompt → [`crate::mcp::McpPromptResult`]. Sends nothing.
+    GetMcpPrompt {
+        #[serde(default)]
+        session_id: Option<SessionId>,
+        #[serde(default)]
+        cwd: Option<String>,
+        server: String,
+        name: String,
+        #[serde(default)]
+        arguments: std::collections::BTreeMap<String, String>,
+    },
+    /// Reads a resource into attachments for the next message → [`crate::mcp::McpResourceResult`].
+    ReadMcpResource {
+        #[serde(default)]
+        session_id: Option<SessionId>,
+        #[serde(default)]
+        cwd: Option<String>,
+        server: String,
+        uri: String,
+    },
+    /// Values for an argument of a `prompt`, or of a resource `template`
+    /// → [`crate::mcp::McpCompletionResult`]. `arguments`: the ones filled in so far.
+    CompleteMcpArgument {
+        #[serde(default)]
+        session_id: Option<SessionId>,
+        #[serde(default)]
+        cwd: Option<String>,
+        server: String,
+        #[serde(default)]
+        prompt: Option<String>,
+        #[serde(default)]
+        template: Option<String>,
+        argument: String,
+        value: String,
+        #[serde(default)]
+        arguments: std::collections::BTreeMap<String, String>,
     },
     /// Full-text search over session titles and message text → [`SearchSessionsResult`].
     SearchSessions {
@@ -744,6 +830,9 @@ pub enum Command {
         worktrees: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         manager: Option<bool>,
+        /// The models its agents may use; empty: no list.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        models: Option<Vec<ModelRef>>,
     },
     /// The agent group `session_id` belongs to: its root, the shared board and the recent links
     /// between members -> [`AgentGroup`]. Optional.
@@ -800,6 +889,10 @@ impl Command {
             Self::ListMemories => "list_memories",
             Self::SaveMemory { .. } => "save_memory",
             Self::DeleteMemory { .. } => "delete_memory",
+            Self::ListAgentTypes { .. } => "list_agent_types",
+            Self::SaveAgentType { .. } => "save_agent_type",
+            Self::DeleteAgentType { .. } => "delete_agent_type",
+            Self::TrustAgentType { .. } => "trust_agent_type",
             Self::TerminalAttach { .. } => "terminal_attach",
             Self::TerminalDetach { .. } => "terminal_detach",
             Self::TerminalAck { .. } => "terminal_ack",
@@ -816,6 +909,10 @@ impl Command {
             Self::TrustMcpServer { .. } => "trust_mcp_server",
             Self::McpSignIn { .. } => "mcp_sign_in",
             Self::McpSignOut { .. } => "mcp_sign_out",
+            Self::ListMcpContext { .. } => "list_mcp_context",
+            Self::GetMcpPrompt { .. } => "get_mcp_prompt",
+            Self::ReadMcpResource { .. } => "read_mcp_resource",
+            Self::CompleteMcpArgument { .. } => "complete_mcp_argument",
             Self::SearchSessions { .. } => "search_sessions",
             Self::UsageSummary { .. } => "usage_summary",
             Self::ListProviders => "list_providers",
@@ -1540,6 +1637,11 @@ pub struct ProviderEdit {
     pub curate_models: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discover_models: Option<bool>,
+    /// See `ProviderConfig`; 0 removes the limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests_per_minute: Option<u32>,
 }
 
 // Header values often are credentials: a logged command shows their names only.
@@ -1552,6 +1654,8 @@ impl std::fmt::Debug for ProviderEdit {
             .field("model_filter", &self.model_filter)
             .field("curate_models", &self.curate_models)
             .field("discover_models", &self.discover_models)
+            .field("max_concurrent", &self.max_concurrent)
+            .field("requests_per_minute", &self.requests_per_minute)
             .finish()
     }
 }
@@ -1932,8 +2036,70 @@ pub enum AgentSpawner {
     User,
 }
 
+/// Where an agent type comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentTypeSource {
+    BuiltIn,
+    /// `<config>/agents/*.md`: every project.
+    #[default]
+    User,
+    /// `.codado/agents/*.md` of a project.
+    Project,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentTypeState {
+    /// `task` can start agents of it.
+    #[default]
+    Active,
+    /// A project's type the user has not decided about (or whose file changed since).
+    Pending,
+    Denied,
+    /// Its file cannot be read (`problem`).
+    Broken,
+}
+
+/// One agent type, as clients list it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentTypeView {
+    #[serde(flatten)]
+    pub agent_type: crate::agent_type::AgentType,
+    pub source: AgentTypeSource,
+    pub state: AgentTypeState,
+    /// Its file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Of the file's content (`trust_agent_type`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    /// What is wrong with it, or worth knowing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    /// Another type of the same name, closer to the work, is used instead.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub overridden: bool,
+}
+
+/// `result` of `list_agent_types`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentTypesResult {
+    pub types: Vec<AgentTypeView>,
+    /// Where the user's are.
+    pub user_dir: String,
+    /// Where the project's are, when it has such a folder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_dir: Option<String>,
+    /// The tools a `general` and an `explore` agent can have, for a type's `tools`.
+    pub tools: Vec<String>,
+    pub read_tools: Vec<String>,
+}
+
 /// An agent session's `Session.meta.agent`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentMeta {
     pub kind: AgentKind,
@@ -1949,6 +2115,26 @@ pub struct AgentMeta {
     /// The agent works in a git worktree of its own (`task { worktree: true }`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree: Option<AgentWorktree>,
+    /// Its type, as it was when the agent started (`None`: a plain `explore` or `general` agent).
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub agent_type: Option<Box<crate::agent_type::AgentType>>,
+    /// The tool lists of the types of the agents above it: a tool it has is in every one of them
+    /// too, so an agent cannot start one that may do more than itself.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub within: Vec<Vec<String>>,
+    /// Its first whole report (one written with none of its own agents still at work) was looked at
+    /// for the parts its type asks for.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub checked: bool,
+    /// codado asked it for the missing parts of its report (once).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub asked_again: bool,
+    /// The parts of its type's `result` its report still does not have: it is incomplete.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
+    /// Its type's limits it passed, in words.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub over: Vec<String>,
 }
 
 /// An agent's git worktree (`meta.agent.worktree`, see docs/AGENT_WORKTREES_PLAN.md): a checkout
@@ -2100,7 +2286,7 @@ pub struct ResolveWorktreeResult {
 pub const AGENT_OPTIONS_META_KEY: &str = "agent_options";
 
 /// A session's defaults for its agents, and `result` of `set_agent_options`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentOptions {
     /// Its `general` agents work in git worktrees unless `task` says `worktree: false`.
@@ -2108,6 +2294,10 @@ pub struct AgentOptions {
     /// The manager disposition: it runs with guidance to orchestrate its agents and rarely
     /// interrupt the user (top-level sessions only).
     pub manager: bool,
+    /// The models its agents may use, across providers. Empty: as without a list, the lead's model
+    /// or the one `task` names.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<ModelRef>,
 }
 
 impl AgentOptions {
@@ -2180,6 +2370,11 @@ pub struct AgentGroup {
 }
 
 impl AgentMeta {
+    /// What it is called: its type, or the plain kind.
+    pub fn kind_name(&self) -> &str {
+        self.agent_type.as_ref().map_or(self.kind.as_str(), |t| t.name.as_str())
+    }
+
     /// The agent state stored in a session's meta, if it is an agent.
     pub fn from_meta(meta: &Value) -> Option<Self> {
         meta.get(AGENT_META_KEY).and_then(|v| serde_json::from_value(v.clone()).ok())

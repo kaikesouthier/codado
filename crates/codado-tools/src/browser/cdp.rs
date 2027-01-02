@@ -257,7 +257,8 @@ mod tests {
         let closing = conn.call("Close", json!({}), None).await;
         assert_eq!(closing.unwrap_err(), CdpError::Closed);
         for _ in 0..100 {
-            if conn.is_closed() {
+            // The event follows the flag.
+            if conn.is_closed() && events.lock().unwrap().iter().any(|e| e.method == CLOSED_EVENT) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;

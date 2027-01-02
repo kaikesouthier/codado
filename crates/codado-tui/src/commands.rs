@@ -71,6 +71,8 @@ pub enum SlashCommand {
     Help,
     Quit,
     Mcp(McpCmd),
+    /// `/server:prompt arguments`: a prompt of an MCP server, sent as the message. `typed`: as written.
+    McpPrompt { server: String, prompt: String, args: String, typed: String },
 }
 
 /// `/mcp` and its sub-commands (docs/MCP_PLAN.md).
@@ -216,6 +218,18 @@ pub fn parse(input: &str) -> Option<Parsed> {
         },
         "quit" | "exit" | "q" => SlashCommand::Quit,
         _ => {
+            if let Some((server, prompt)) = name.split_once(':')
+                && !server.is_empty()
+                && server.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                && !prompt.contains(['/', '\\'])
+            {
+                return Some(Parsed::Command(SlashCommand::McpPrompt {
+                    server: server.to_owned(),
+                    prompt: prompt.to_owned(),
+                    args: arg.to_owned(),
+                    typed: input.trim().to_owned(),
+                }));
+            }
             // `/usr/local/x` or `/etc/hosts is broken`: plain text, not a typo'd command.
             if name.contains(['/', '\\', '.']) || name.is_empty() {
                 return Some(Parsed::Text(input.trim().to_owned()));
@@ -332,6 +346,10 @@ mod tests {
         assert_eq!(cmd("/mcp signin linear"), SlashCommand::Mcp(McpCmd::SignIn("linear".into())));
         assert!(matches!(parse("/mcp trust"), Some(Parsed::Error(e)) if e.contains("/mcp trust <server>")));
         assert!(matches!(parse("/mcp frob x"), Some(Parsed::Error(_))));
+        let typed = "/GitHub:Review_PR 42 \"high risk\"";
+        let want = SlashCommand::McpPrompt { server: "GitHub".into(), prompt: "Review_PR".into(), args: "42 \"high risk\"".into(), typed: typed.into() };
+        assert_eq!(cmd(typed), want);
+        assert!(matches!(parse("/c:/work/a.txt is broken"), Some(Parsed::Text(_))));
         assert_eq!(cmd("  /image"), SlashCommand::Image);
     }
 

@@ -194,11 +194,11 @@ enum Flow {
 }
 
 /// A request ready to go out, with what it was built from.
-struct Built {
-    provider: Arc<dyn Provider>,
-    info: Option<ModelInfo>,
-    model: ModelRef,
-    req: ChatRequest,
+pub(crate) struct Built {
+    pub provider: Arc<dyn Provider>,
+    pub info: Option<ModelInfo>,
+    pub model: ModelRef,
+    pub req: ChatRequest,
     /// Attachments the request carries as image parts.
     image_ids: Vec<AttachmentId>,
     meta: ReqMeta,
@@ -293,20 +293,7 @@ pub(crate) async fn deliver_queued(shared: &SessionShared, pick: impl Fn(&Queued
                 continue;
             }
         }
-        let mut parts = Vec::new();
-        if !q.text.is_empty() {
-            parts.push(Part::Text { text: q.text.clone() });
-        }
-        let mut first_attachment_name = None;
-        for id in &q.attachments {
-            match shared.store.attachment(id).await {
-                Ok(Some(meta)) => {
-                    first_attachment_name.get_or_insert_with(|| meta.name.clone());
-                    parts.push(Part::Attachment { attachment: meta });
-                }
-                Ok(None) | Err(_) => parts.push(Part::Text { text: format!("[attachment {id} is no longer available]") }),
-            }
-        }
+        let (parts, first_attachment_name) = queued_parts(shared, &q).await;
         // Only the turn task (or the actor once no turn runs) appends messages, so the sequence
         // number stays free while the insert is awaited. A user message is finished as it is
         // added.
@@ -333,15 +320,39 @@ pub(crate) async fn deliver_queued(shared: &SessionShared, pick: impl Fn(&Queued
         }
         let mut g = shared.lock();
         let first_user = !g.messages.iter().any(|m| m.role == Role::User);
+        // Read now: a quick reply may have come in while the message was being stored.
+        let reply = g.session.queued.iter().find(|x| x.id == q.id).and_then(|x| x.quick_reply.clone());
         g.session.queued.retain(|x| x.id != q.id);
         if first_user {
             g.set_title_from_first_message(&q.text, first_attachment_name.as_deref());
         }
-        g.push_message(message);
+        let mi = g.push_message(message);
+        if let Some(text) = reply {
+            crate::quick_reply::attach(&mut g, mi, text);
+        }
         delivered += 1;
     }
     shared.lock().upserted();
     delivered
+}
+
+/// The parts the queued message becomes in the history, and the name of its first attachment.
+pub(crate) async fn queued_parts(shared: &SessionShared, q: &QueuedMessage) -> (Vec<Part>, Option<String>) {
+    let mut parts = Vec::new();
+    if !q.text.is_empty() {
+        parts.push(Part::Text { text: q.text.clone() });
+    }
+    let mut first_attachment_name = None;
+    for id in &q.attachments {
+        match shared.store.attachment(id).await {
+            Ok(Some(meta)) => {
+                first_attachment_name.get_or_insert_with(|| meta.name.clone());
+                parts.push(Part::Attachment { attachment: meta });
+            }
+            Ok(None) | Err(_) => parts.push(Part::Text { text: format!("[attachment {id} is no longer available]") }),
+        }
+    }
+    (parts, first_attachment_name)
 }
 
 /// What `retry_turn` discards: the indices of the trailing answers that failed or were stopped
@@ -388,6 +399,106 @@ fn told_instructions(g: &session::Guard<'_>, now: Option<&prompt::Instructions>)
     Some(match now {
         Some(i) if told.contains(i.text.trim_end()) => crate::situation::instructions_hash(Some(i)),
         None if !told.contains("\n<instructions source=") => String::new(),
+        _ => "older".to_owned(),
+    })
+}
+
+/// The request for the session's next step, or, with `history`, for these messages in place of the
+/// session's own (a quick reply): one builder, so that both start with the same bytes and share the
+/// provider's prompt cache.
+pub(crate) async fn build_request(
+    hub: &HubInner,
+    shared: &SessionShared,
+    media: &Mutex<MediaCache>,
+    profile: &crate::agents::ToolProfile,
+    effort_override: Option<Effort>,
+    images: converter::Images,
+    history: Option<&[Message]>,
+) -> Result<Built, String> {
+    let (model, effort) = {
+        let g = shared.lock();
+        (g.session.model.clone(), effort_override.unwrap_or(g.session.effort))
+    };
+    let registry = hub.providers();
+    let provider = registry
+        .get(&model.provider)
+        .ok_or_else(|| format!("Provider `{}` is not configured (model {model}).", model.provider))?;
+    let info = registry.model_info(&model);
+    let supports_images = info.as_ref().is_some_and(|i| i.supports_images);
+
+    let needed = {
+        let g = shared.lock();
+        let first_kept_seq = g.compaction().map_or(0, |c| c.first_kept_seq);
+        let cache = media.lock().unwrap_or_else(|e| e.into_inner());
+        converter::media_needed_after(history.unwrap_or(&g.messages), first_kept_seq, supports_images && images != converter::Images::None, &cache)
+    };
+    for meta in needed {
+        let loaded = converter::load_media(hub.blobs.as_ref(), &meta).await;
+        media.lock().unwrap_or_else(|e| e.into_inner()).insert(meta.id.clone(), loaded);
+    }
+    let roundtrip = provider.reasoning_roundtrip();
+    let (messages, image_ids) = {
+        let g = shared.lock();
+        let cache = media.lock().unwrap_or_else(|e| e.into_inner());
+        let context = g.context_text();
+        let compaction = g.compaction();
+        let ctx = ConvertCtx {
+            model: &model,
+            supports_images,
+            images,
+            context: context.as_deref(),
+            compaction: compaction.as_ref(),
+            media: &cache,
+        };
+        let messages = history.unwrap_or(&g.messages);
+        (converter::convert(messages, &ctx), converter::sent_image_ids(messages, &ctx))
+    };
+    // What the request really sends back decides the context estimate: the converter drops
+    // answers without text or calls (stopped while thinking) and other models' reasoning.
+    let reasoning_chars = sent_reasoning_chars(&messages, roundtrip);
+    let tools_sent = info.as_ref().is_none_or(|i| i.supports_tools);
+    let tools = if tools_sent { (*profile.specs).clone() } else { Vec::new() };
+    let desired_max = max_output_tokens(info.as_ref(), effort, hub.config().limits.max_output_tokens);
+    let max_tokens = match info.as_ref().map(|i| i.context_window).filter(|&w| w > 0) {
+        Some(window) => {
+            let (sys, tls) = profile.context_base;
+            let est_input = sys
+                + if tools_sent { tls } else { 0 }
+                + crate::hub::estimate_tokens(request_chars(&messages, roundtrip));
+            let available = window.saturating_sub(est_input);
+            if available >= 1_024 && u64::from(desired_max) > available {
+                u32::try_from(available).unwrap_or(desired_max)
+            } else {
+                desired_max
+            }
+        }
+        None => desired_max,
+    };
+    let req = ChatRequest {
+        model: model.model.clone(),
+        system: profile.system.to_owned(),
+        messages,
+        tools,
+        max_tokens: Some(max_tokens),
+        effort,
+        temperature: None,
+        // One stable id per install (never per session) so parallel sessions share the
+        // provider's prefix cache.
+        user_id: Some(hub.install_id.clone()),
+        session_key: Some(shared.id.to_string()),
+        extra: Value::Null,
+    };
+    let meta = ReqMeta { model: model.clone(), tools_sent, reasoning_chars, roundtrip };
+    Ok(Built { provider, info, model, req, image_ids, meta })
+}
+
+/// As [`told_instructions`], for what its agents may use (`agents::context_block`).
+fn told_agents(g: &session::Guard<'_>, now: Option<&str>) -> Option<String> {
+    let told = g.context_text()?;
+    Some(match now {
+        Some(block) if told.contains(block) => crate::situation::agents_hash(now),
+        None if !["\n<agent_models>", "\n<agent_types>"].iter().any(|t| told.contains(t)) => String::new(),
+        // Nothing of it in the context (a list the user made since, for one): it is new.
         _ => "older".to_owned(),
     })
 }
@@ -633,12 +744,16 @@ impl Turn {
             r = looked => r,
             _ = self.ctl.cancel.cancelled() => return,
         };
+        let agents = self.agents_block().await;
         let context = self.context_use();
         let (id, index, part) = {
             let mut g = self.shared.lock();
             let mut before = crate::situation::Announced::of(&g.session.meta);
             if before.instructions.is_none() {
                 before.instructions = told_instructions(&g, instructions.as_ref());
+            }
+            if before.agents.is_none() {
+                before.agents = told_agents(&g, agents.as_deref());
             }
             let first = g.messages.len().saturating_sub(delivered);
             let (text, announced) = crate::situation::turn_start_note(
@@ -650,6 +765,7 @@ impl Turn {
                     mode: g.session.permission_mode,
                     branch,
                     instructions: instructions.as_ref(),
+                    agents: agents.as_deref(),
                 },
             );
             // With what the user sent, rather than with codado's own notes beside it.
@@ -703,13 +819,25 @@ impl Turn {
             },
             None => None,
         };
+        let agents = self.agents_block().await;
         let (id, index, part) = {
             let mut g = self.shared.lock();
             let mut before = crate::situation::Announced::of(&g.session.meta);
             if let Some(i) = &instructions {
                 before.instructions = told_instructions(&g, i.as_ref());
             }
-            let note = crate::situation::step_note(&before, now_ms(), context, g.session.permission_mode, instructions.as_ref().map(Option::as_ref));
+            if before.agents.is_none() {
+                before.agents = told_agents(&g, agents.as_deref());
+            }
+            let note = crate::situation::step_note(
+                &before,
+                now_ms(),
+                context,
+                g.session.permission_mode,
+                instructions.as_ref().map(Option::as_ref),
+                agents.as_deref(),
+                crate::agents::limits_passed(&mut g),
+            );
             let Some((text, announced)) = note else { return };
             let Some(m) = g.messages.iter_mut().rev().find(|m| !m.discarded) else { return };
             if m.role != Role::Assistant || !m.parts.iter().any(|p| matches!(p, Part::ToolCall(_))) {
@@ -753,6 +881,14 @@ impl Turn {
         }
     }
 
+    /// What the session is told about the agents it may start (`None`: nothing, or it may not).
+    async fn agents_block(&self) -> Option<String> {
+        if !self.profile().may_spawn() {
+            return None;
+        }
+        crate::agents::context_block(&self.hub, &self.shared).await
+    }
+
     /// Captures the environment block once per session (on its first turn).
     async fn ensure_context(&self) {
         let cwd = {
@@ -772,6 +908,10 @@ impl Turn {
         if let Some(notes) = self.hub.memory_block(&cwd, self.profile().tools.get(codado_tools::memory::NAME).is_some()).await {
             text.push('\n');
             text.push_str(&notes);
+        }
+        if let Some(agents) = self.agents_block().await {
+            text.push('\n');
+            text.push_str(&agents);
         }
         let mut g = self.shared.lock();
         let meta = session::ensure_object(&mut g.session.meta);
@@ -871,14 +1011,14 @@ impl Turn {
         // images refused, context overflow): billed all the same, so their usage counts toward the message.
         let mut retried: Vec<Usage> = Vec::new();
         let mut effort_override = None;
-        let mut send_images = true;
+        let mut images = converter::Images::All;
         let mut withheld: Vec<AttachmentId> = Vec::new();
         let mut overflow_attempts = 0u8;
         let mut garbled_compacted = false;
         let mut outage = Outage::default();
         let mut current: Option<(usize, MessageId)> = None;
         let (mi, mid, end, info, meta) = loop {
-            let built = match self.build_request(effort_override, send_images).await {
+            let built = match self.build_request(effort_override, images).await {
                 Ok(x) => x,
                 Err(e) => {
                     self.notice(NoticeLevel::Error, e.clone());
@@ -897,7 +1037,7 @@ impl Turn {
                 break (mi, mid, end, built.info, built.meta);
             }
             // An error the step has its own answer to is no outage, whatever its status.
-            let recoverable = end.context_overflow || (end.request_rejected && send_images && !built.image_ids.is_empty());
+            let recoverable = end.context_overflow || (end.request_rejected && !built.image_ids.is_empty());
             if !recoverable && let Some(wait) = self.outage_wait(&mut outage, &end, &built.model, mi) {
                 retried.extend(priced(self.request_usage(&end, true, mi, &built.meta), built.info.as_ref()));
                 self.reset_message(mi).await;
@@ -998,22 +1138,27 @@ impl Turn {
                 current = Some((mi, mid));
                 continue;
             }
-            if end.request_rejected && send_images && !built.image_ids.is_empty() {
+            if end.request_rejected && !built.image_ids.is_empty() {
                 // Every request re-sends the whole history: if an image is what the provider
-                // refuses, every later step would fail the same way.
+                // refuses, every later step would fail the same way. Fewer first: often it is only
+                // their size together, and the model goes on with what it looks at now.
                 retried.extend(priced(self.request_usage(&end, true, mi, &built.meta), built.info.as_ref()));
                 self.reset_message(mi).await;
-                self.notice(
-                    NoticeLevel::Warn,
-                    "The provider rejected a request that contains images; retrying this step once without them.".into(),
-                );
-                send_images = false;
-                withheld = built.image_ids;
+                images = converter::Images::fewer(built.image_ids.len());
+                let what = match images {
+                    converter::Images::Latest(1) => "with only the latest one",
+                    converter::Images::Latest(_) => "with only the latest ones",
+                    _ => "without them",
+                };
+                self.notice(NoticeLevel::Warn, format!("The provider rejected a request that contains images; retrying this step {what}."));
+                withheld.extend(built.image_ids);
                 current = Some((mi, mid));
                 continue;
             }
             if !withheld.is_empty() && !end.request_rejected {
                 // Accepted without them, so the images were the problem: stop sending them.
+                withheld.retain(|id| !built.image_ids.contains(id));
+                codado_tools::desktop::forget_images(&self.shared.id);
                 let mut cache = self.media.lock().unwrap_or_else(|e| e.into_inner());
                 for id in withheld.drain(..) {
                     cache.insert(id, Media::Unavailable(converter::IMAGE_REJECTED.to_owned()));
@@ -1022,6 +1167,7 @@ impl Turn {
             break (mi, mid, end, built.info, built.meta);
         };
         let outcome = self.finish_message(mi, &mid, &end, info.as_ref(), &meta, &retried, &side).await;
+        crate::quick_reply::settle(&mut self.shared.lock(), false);
         if let Some(o) = outcome {
             return Flow::Done(o);
         }
@@ -1057,84 +1203,13 @@ impl Turn {
         }
     }
 
-    /// Builds the request for the next step. `send_images: false` replaces every image by a note
-    /// (retry after the provider rejected a request that carried images).
-    async fn build_request(&self, effort_override: Option<Effort>, send_images: bool) -> Result<Built, String> {
-        let (model, effort) = {
-            let g = self.shared.lock();
-            (g.session.model.clone(), effort_override.unwrap_or(g.session.effort))
-        };
-        let registry = self.hub.providers();
-        let provider = registry
-            .get(&model.provider)
-            .ok_or_else(|| format!("Provider `{}` is not configured (model {model}).", model.provider))?;
-        let info = registry.model_info(&model);
-        let supports_images = info.as_ref().is_some_and(|i| i.supports_images);
-
-        let needed = {
-            let g = self.shared.lock();
-            let first_kept_seq = g.compaction().map_or(0, |c| c.first_kept_seq);
-            let cache = self.media.lock().unwrap_or_else(|e| e.into_inner());
-            converter::media_needed_after(&g.messages, first_kept_seq, supports_images && send_images, &cache)
-        };
-        for meta in needed {
-            let media = converter::load_media(self.hub.blobs.as_ref(), &meta).await;
-            self.media.lock().unwrap_or_else(|e| e.into_inner()).insert(meta.id.clone(), media);
-        }
-        let roundtrip = provider.reasoning_roundtrip();
-        let (messages, image_ids) = {
-            let g = self.shared.lock();
-            let cache = self.media.lock().unwrap_or_else(|e| e.into_inner());
-            let context = g.context_text();
-            let compaction = g.compaction();
-            let ctx = ConvertCtx {
-                model: &model,
-                supports_images,
-                withhold_images: !send_images,
-                context: context.as_deref(),
-                compaction: compaction.as_ref(),
-                media: &cache,
-            };
-            (converter::convert(&g.messages, &ctx), converter::sent_image_ids(&g.messages, &ctx))
-        };
-        // What the request really sends back decides the context estimate: the converter drops
-        // answers without text or calls (stopped while thinking) and other models' reasoning.
-        let reasoning_chars = sent_reasoning_chars(&messages, roundtrip);
-        let tools_sent = info.as_ref().is_none_or(|i| i.supports_tools);
+    /// Builds the request for the next step. `images`: fewer than all when the provider just
+    /// rejected a request that carried more.
+    async fn build_request(&self, effort_override: Option<Effort>, images: converter::Images) -> Result<Built, String> {
+        // A quick reply still held goes with the message: this request tells the model of it.
+        crate::quick_reply::settle(&mut self.shared.lock(), true);
         let profile = self.profile();
-        let tools = if tools_sent { (*profile.specs).clone() } else { Vec::new() };
-        let desired_max = max_output_tokens(info.as_ref(), effort, self.hub.config().limits.max_output_tokens);
-        let max_tokens = match info.as_ref().map(|i| i.context_window).filter(|&w| w > 0) {
-            Some(window) => {
-                let (sys, tls) = profile.context_base;
-                let est_input = sys
-                    + if tools_sent { tls } else { 0 }
-                    + crate::hub::estimate_tokens(request_chars(&messages, roundtrip));
-                let available = window.saturating_sub(est_input);
-                if available >= 1_024 && u64::from(desired_max) > available {
-                    u32::try_from(available).unwrap_or(desired_max)
-                } else {
-                    desired_max
-                }
-            }
-            None => desired_max,
-        };
-        let req = ChatRequest {
-            model: model.model.clone(),
-            system: profile.system.to_owned(),
-            messages,
-            tools,
-            max_tokens: Some(max_tokens),
-            effort,
-            temperature: None,
-            // One stable id per install (never per session) so parallel sessions share the
-            // provider's prefix cache.
-            user_id: Some(self.hub.install_id.clone()),
-            session_key: Some(self.shared.id.to_string()),
-            extra: Value::Null,
-        };
-        let meta = ReqMeta { model: model.clone(), tools_sent, reasoning_chars, roundtrip };
-        Ok(Built { provider, info, model, req, image_ids, meta })
+        build_request(&self.hub, &self.shared, &self.media, &profile, effort_override, images, None).await
     }
 
     async fn start_assistant_message(&self, model: ModelRef) -> (usize, MessageId) {
@@ -1210,6 +1285,14 @@ impl Turn {
         outage.next(retry_after, end.started, limit)
     }
 
+    /// The turn is to end at its next step boundary, or the daemon is stopping.
+    async fn leaving(&self) {
+        tokio::select! {
+            _ = self.ctl.boundary.cancelled() => {}
+            _ = self.ctl.park.cancelled() => {}
+        }
+    }
+
     /// Waits, telling the user, until it is time to ask the provider again: after `wait`, or as
     /// soon as a message arrives. `false` when the turn was stopped meanwhile.
     async fn wait_for_provider(&self, provider: &str, end: &StreamEnd, wait: Duration) -> bool {
@@ -1221,6 +1304,7 @@ impl Turn {
         let model_changed = self.ctl.model_changed.notified();
         tokio::pin!(model_changed);
         model_changed.as_mut().enable();
+        self.shared.lock().activity.waiting_for_provider(true);
         self.notice(NoticeLevel::Warn, format!("{provider} is unavailable ({reason}); the task waits and continues by itself, retrying in {human}"));
         tokio::select! {
             biased;
@@ -1338,14 +1422,31 @@ impl Turn {
     }
 
     async fn stream(&self, provider: &dyn Provider, req: ChatRequest, mi: usize, mid: &MessageId) -> StreamEnd {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
         let cancel = self.ctl.cancel.clone();
         self.shared.lock().activity.step_started();
         let mut s = Streamer::new(self, mi, mid.clone(), provider.id());
+        // Its turn at the provider (`crate::gate`), now and before each time it is asked again.
+        let waits = Arc::new(AtomicBool::new(false));
+        let asker = {
+            let (waits, shared) = (waits.clone(), self.shared.clone());
+            crate::gate::Asker::of(&self.hub, &self.shared.id).telling(move |w| {
+                waits.store(w, SeqCst);
+                shared.lock().activity.waiting_for_provider(w);
+            })
+        };
         let started = tokio::select! {
             biased;
             _ = cancel.cancelled() => None,
-            r = provider.stream(req, cancel.child_token()) => Some(r),
+            r = self.hub.gate.stream(provider, req, asker, cancel.child_token()) => Some(r),
+            // Only while it has to wait: nothing is under way, so it goes on with the next daemon
+            // instead of holding this one up.
+            _ = self.leaving() => {
+                self.ctl.boundary.cancel();
+                None
+            }
         };
+        s.started = Instant::now();
         let mut events = match started {
             None => return s.end(None, true),
             Some(Err(e)) => {
@@ -1367,6 +1468,13 @@ impl Turn {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break (None, true),
+                // Nothing is under way while it waits to ask again: no reason to hold a stop up.
+                _ = self.leaving(), if waits.load(SeqCst) => {
+                    if waits.load(SeqCst) {
+                        self.ctl.boundary.cancel();
+                        break (None, true);
+                    }
+                }
                 item = events.next() => match item {
                     None => break (None, false),
                     Some(Ok(ev)) => s.on_event(ev),
@@ -1407,7 +1515,7 @@ impl Turn {
         let ctx = ConvertCtx {
             model: &meta.model,
             supports_images: false,
-            withhold_images: false,
+            images: converter::Images::All,
             context: context.as_deref(),
             compaction: compaction.as_ref(),
             media: &cache,
@@ -1823,7 +1931,7 @@ impl Turn {
         // spellings refused) feeds the title, the permission decision, the prompt and `run`, so
         // what is judged and shown is exactly what executes.
         let raw = call_name_is(&call.name, codado_tools::desktop::NAME).then(|| parsed.clone());
-        let input = match tool.normalize(parsed) {
+        let mut input = match tool.normalize(parsed) {
             Ok(v) => v,
             Err(msg) => {
                 if let Some(raw) = &raw {
@@ -1833,6 +1941,10 @@ impl Turn {
                 return CallResult::Done;
             }
         };
+        if canonical_tool_name(&call.name) == "task" {
+            let cwd = self.shared.lock().session.cwd.clone();
+            crate::agent_types::without_needless_worktree(&self.hub, &cwd, &mut input).await;
+        }
         let (mode, cwd, rules, supports_images, mid, seq, images) = {
             let g = self.shared.lock();
             let info = self.hub.providers().model_info(&g.session.model);
@@ -1877,6 +1989,7 @@ impl Turn {
                     shared: self.shared.clone(),
                     ctl: self.ctl.clone(),
                     call_id: call.call_id.clone(),
+                    asked_to_merge: Default::default(),
                 }) as Arc<dyn codado_tools::SubagentRunner>
             }),
             user_note: None,
@@ -3000,6 +3113,8 @@ impl<'a> Streamer<'a> {
                 let part_index = self.new_tool_part(id, name.clone());
                 self.tools.insert(index, part_index);
                 self.tool_names.insert(part_index, name);
+                // Straight to work without a word: a quick reply that waited for this shows now.
+                crate::quick_reply::settle(&mut self.turn.shared.lock(), false);
             }
             StreamEvent::ToolCallArgsDelta { index, delta } => {
                 if delta.is_empty() {
@@ -3201,6 +3316,7 @@ mod tests {
             effort_levels: vec![],
             pricing: None,
             source: "builtin".into(),
+            context_source: None,
         }
     }
 
@@ -3351,7 +3467,7 @@ mod tests {
 
     fn convert(history: &[Message], model: &ModelRef) -> Vec<ChatMessage> {
         let cache = MediaCache::default();
-        let ctx = ConvertCtx { model, supports_images: false, withhold_images: false, context: None, compaction: None, media: &cache };
+        let ctx = ConvertCtx { model, supports_images: false, images: converter::Images::All, context: None, compaction: None, media: &cache };
         converter::convert(history, &ctx)
     }
 
@@ -3419,7 +3535,7 @@ mod tests {
     fn usage_of_a_stopped_request_is_estimated_from_what_it_streamed() {
         let ds = ModelRef::new("deepseek", "deepseek-flash");
         let cache = MediaCache::default();
-        let ctx = ConvertCtx { model: &ds, supports_images: false, withhold_images: false, context: None, compaction: None, media: &cache };
+        let ctx = ConvertCtx { model: &ds, supports_images: false, images: converter::Images::All, context: None, compaction: None, media: &cache };
         let base = (797, 2_911);
         // First request of a session, stopped while thinking: everything is a cache miss.
         let mut history = vec![
@@ -3457,7 +3573,7 @@ mod tests {
         assert_eq!((u.cache_read_tokens, u.cache_miss_tokens), (3_900, 1_210));
         // Another model's measured context is no cache hit for this one.
         let glm = ModelRef::new("glm", "glm-5.3");
-        let glm_ctx = ConvertCtx { model: &glm, supports_images: false, withhold_images: false, context: None, compaction: None, media: &cache };
+        let glm_ctx = ConvertCtx { model: &glm, supports_images: false, images: converter::Images::All, context: None, compaction: None, media: &cache };
         let u = estimate_usage(&history, 3, 3_900, base, true, &glm_ctx, ReasoningRoundtrip::Always);
         assert_eq!(u.cache_read_tokens, 0);
         // An earlier estimate is no measurement: the input is estimated from the whole history.

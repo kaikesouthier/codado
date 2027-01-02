@@ -229,56 +229,43 @@ const READ_ACTIONS: &[&str] = &[
     "navigate", "back", "forward", "reload", "snapshot", "text", "screenshot", "scroll", "tabs", "new_tab", "switch_tab", "close_tab", "downloads", "wait", "wait_for", "console", "network",
 ];
 
+/// What each action takes, in the order of [`ACTIONS`]: the schema's only words on the many
+/// arguments below (the details are in `guide.md`, which `guide: true` returns).
+const TAKES: &str = "navigate url; back; forward; reload; snapshot query, max; text (the page as text) offset; \
+screenshot full_page, ref, save (a new .png); click ref or at [x, y] in screenshot pixels, button, count, modifiers; hover ref or at; \
+type text, ref; fill ref, value (replaces the field's text); select ref, option; check ref, on; key keys (\"ctrl+a backspace\"); \
+scroll direction, amount, ref; upload ref, paths; tabs; new_tab url; switch_tab tab; close_tab tab; dialog accept, text; downloads; \
+wait ms; wait_for text, gone or url, timeout_ms; captcha method; handoff message; login login (its name), username and password \
+(refs); new_login username (the account's name or email itself), password, username_ref, confirm (refs), name; console level, all; network url, status, resource, all, or \
+id for one with its body; evaluate expression; viewport preset, or width, height, scale, touch, color_scheme, or reset";
+
+const READ_TAKES: &str = "navigate url; back; forward; reload; snapshot query, max; text (the page as text) offset; screenshot \
+full_page, ref; scroll direction, amount, ref; tabs; new_tab url; switch_tab tab; close_tab tab; downloads; wait ms; wait_for text, \
+gone or url, timeout_ms; console level, all; network url, status, resource, all, or id for one with its body";
+
 fn schema(read_only: bool) -> Value {
+    let (s, i, b) = (json!({"type": "string"}), json!({"type": "integer"}), json!({"type": "boolean"}));
     let mut props = json!({
-        "action": {"type": "string", "enum": if read_only { READ_ACTIONS } else { ACTIONS }},
-        "url": {"type": "string", "description": "navigate, new_tab: the address; network: only requests whose address contains this"},
-        "ref": {"type": "string", "description": "An element from the latest snapshot, e.g. e12"},
-        "query": {"type": "string", "description": "snapshot: only elements whose role, name or value contains this"},
-        "max": {"type": "integer", "description": "snapshot: how many lines (default 400)"},
-        "offset": {"type": "integer", "description": "text: where to continue (characters)"},
-        "full_page": {"type": "boolean", "description": "screenshot: the whole page, not only what is visible"},
+        "action": {"type": "string", "enum": if read_only { READ_ACTIONS } else { ACTIONS }, "description": if read_only { READ_TAKES } else { TAKES }},
+        "url": s, "ref": {"type": "string", "description": "From the latest snapshot, e.g. e12"}, "query": s, "max": i, "offset": i, "full_page": b,
         "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
-        "amount": {"type": "integer", "description": "scroll: wheel notches of 100 px (default 5)"},
-        "tab": {"type": "string", "description": "switch_tab, close_tab: t1, t2…"},
-        "ms": {"type": "integer", "description": "wait: milliseconds (at most 10000)"},
-        "text": {"type": "string", "description": "type: the text (\\n presses Enter); wait_for: until this text is on the page"},
-        "gone": {"type": "string", "description": "wait_for: until this text is no longer on the page"},
-        "timeout_ms": {"type": "integer", "description": "wait_for: give up after this long (default 10000)"},
-        "level": {"type": "string", "enum": ["debug", "info", "warning", "error"], "description": "console: the least level shown"},
-        "all": {"type": "boolean", "description": "console, network: everything kept for the tab, not only what is new since the last read"},
-        "id": {"type": "string", "description": "network: one request (r12) with its headers and response body"},
-        "status": {"type": "string", "description": "network: 404, 4xx, errors, failed, pending or ok"},
-        "resource": {"type": "string", "enum": ["document", "script", "stylesheet", "image", "font", "fetch", "xhr", "media", "websocket", "other"], "description": "network: only this kind of request"},
+        "amount": i, "tab": s, "ms": i, "text": s, "gone": s, "timeout_ms": i,
+        "level": {"type": "string", "enum": ["debug", "info", "warning", "error"]},
+        "all": b, "id": s, "status": s, "resource": s,
     });
     if !read_only {
         let more = json!({
-            "at": {"type": "array", "items": {"type": "number"}, "description": "click, hover: [x, y] in pixels of the latest screenshot, when there is no ref"},
+            "save": s, "at": {"type": "array", "items": {"type": "number"}},
             "button": {"type": "string", "enum": ["left", "right", "middle"]},
-            "count": {"type": "integer", "description": "click: 2 = double-click"},
-            "modifiers": {"type": "array", "items": {"type": "string"}, "description": "click: keys held, e.g. [\"ctrl\"]"},
-            "value": {"type": "string", "description": "fill: the field's new text (replaces what is there)"},
-            "option": {"type": "string", "description": "select: an option's label or value"},
-            "on": {"type": "boolean", "description": "check: true checks, false unchecks"},
-            "keys": {"type": "string", "description": "key: chords separated by spaces, e.g. \"enter\", \"ctrl+a backspace\", \"shift+tab\""},
-            "paths": {"type": "array", "items": {"type": "string"}, "description": "upload: files for a file field"},
-            "accept": {"type": "boolean", "description": "dialog: true = OK, false = Cancel"},
-            "method": {"type": "string", "enum": ["auto", "solve", "handoff"], "description": "captcha: auto = free (wait, click its checkbox once), solve = the paid service the user set up, handoff = the user solves it"},
-            "message": {"type": "string", "description": "handoff: what the user should do in the window"},
-            "login": {"type": "string", "description": "login: the saved login's name"},
-            "username": {"type": "string", "description": "login: the user-name field's ref; new_login: the account's user name or email"},
-            "password": {"type": "string", "description": "login, new_login: the password field's ref"},
-            "username_ref": {"type": "string", "description": "new_login: the user-name field's ref, to fill it too"},
-            "confirm": {"type": "string", "description": "new_login: the repeat-password field's ref"},
-            "name": {"type": "string", "description": "new_login: a name for the saved login (default: the site)"},
-            "expression": {"type": "string", "description": "evaluate: JavaScript run in the page (local development pages only); its value comes back as JSON; top-level await works"},
-            "preset": {"type": "string", "enum": ["mobile", "tablet", "desktop", "reset"], "description": "viewport: a device size (mobile 390×844 at 3×, touch), or reset"},
-            "width": {"type": "integer", "description": "viewport: CSS pixels"},
-            "height": {"type": "integer", "description": "viewport: CSS pixels"},
-            "scale": {"type": "number", "description": "viewport: device pixel ratio"},
-            "touch": {"type": "boolean", "description": "viewport: a touch screen"},
-            "color_scheme": {"type": "string", "enum": ["light", "dark", "none"], "description": "viewport: prefers-color-scheme (none: the system's)"},
-            "reset": {"type": "boolean", "description": "viewport: back to the window's own size, no touch, the system's colors"},
+            "count": i, "modifiers": {"type": "array", "items": {"type": "string"}},
+            "value": s, "option": s, "on": b, "keys": s, "paths": {"type": "array", "items": {"type": "string"}}, "accept": b,
+            "method": {"type": "string", "enum": ["auto", "solve", "handoff"]},
+            "message": s, "login": s, "username": s, "password": {"type": "string", "description": "The field's ref, never a password"},
+            "username_ref": s, "confirm": s, "name": s, "expression": s,
+            "preset": {"type": "string", "enum": ["mobile", "tablet", "desktop", "reset"]},
+            "width": i, "height": i, "scale": {"type": "number"}, "touch": b,
+            "color_scheme": {"type": "string", "enum": ["light", "dark", "none"]},
+            "reset": b,
         });
         if let (Value::Object(p), Value::Object(m)) = (&mut props, more) {
             p.extend(m);
@@ -287,33 +274,28 @@ fn schema(read_only: bool) -> Value {
     json!({
         "type": "object",
         "properties": {
-            "actions": {"type": "array", "description": "Done in order; the call stops at the first failure", "items": {"type": "object", "properties": props, "required": ["action"]}},
-            "tab": {"type": "string", "description": "The tab to work in (t1, t2…); default: the current one"},
-            "private": {"type": "boolean", "description": "Use a throwaway private window: no saved sign-ins, nothing kept"},
-            "snapshot": {"type": "boolean", "description": "End with the page's elements (default true, unless the call ends by reading the page)"},
-            "screenshot": {"type": "boolean", "description": "End with a screenshot (default false)"}
-        },
-        "required": ["actions"]
+            "actions": {"type": "array", "description": "Done in order, until one fails", "items": {"type": "object", "properties": props, "required": ["action"]}},
+            "tab": {"type": "string", "description": "t1, t2…; default: the current one"},
+            "private": {"type": "boolean", "description": "A throwaway window without saved sign-ins"},
+            "snapshot": {"type": "boolean", "description": "End with the page's elements (default true)"},
+            "screenshot": {"type": "boolean", "description": "End with a screenshot"},
+            "guide": {"type": "boolean", "description": "Only return what every action and argument does"}
+        }
     })
 }
 
-const DESCRIPTION: &str = "A real web browser (Chrome, Edge, Brave or Chromium) that you operate: open pages, read them, click, type, \
-fill forms, several actions per call. Each call ends with a snapshot of the page: its elements with refs (`[e12] button \"Sign in\"`, \
-`[e4] textbox \"Email\" required`); act on refs with click, fill (replaces a field's text), select, check, type, key and scroll. \
-Every input waits for the page to settle and says if the page moved. `text` reads the page as text; `screenshot` shows it \
-(`at` points are pixels of the latest screenshot). Sign-ins persist in codado's own browser profile; `private: true` uses a \
-throwaway window. Never type passwords: `login` fills a saved login, `new_login` makes and saves a strong password for a new \
-account (you never see it), `handoff` gives the window to the user (a code from their phone, anything they must do). \
-Captchas: `captcha` with method auto (free, try first), then handoff or solve (a paid service, only if the user set one up). \
-Dialogs, popups (new tabs) and downloads are reported; downloads land in a folder `read` can open. Web development: `console` \
-(messages and uncaught errors since the last read; errors an action causes are reported with it), `network` (requests; `id` \
-gives one with its response body), `evaluate` (JavaScript, only on localhost and private hosts the user allowed), `viewport` \
-(mobile, tablet, a size, touch, color_scheme dark/light).";
+const DESCRIPTION: &str = "A real web browser you operate, several actions per call: for sites that need signing in, forms or scripts \
+(to read a public page use webfetch). A call ends with a snapshot of the page: its elements with refs (`[e12] button \"Sign in\"`) to \
+act on. Input waits until the page settles and says if the page moved, so you need no waits after it. Never type a password: `login` \
+fills a saved one, `new_login` makes and saves one for a new account, `handoff` gives the window to the user (a code from their phone, \
+anything they must do). Captchas: `captcha` with method auto (free) first, then handoff; solve only if the user set up a paid service. \
+`evaluate` runs JavaScript on local development pages only. Unsure about an action? `guide: true` explains them all.";
 
-const READ_DESCRIPTION: &str = "A real web browser, read-only, in a throwaway private window: open pages and read them (navigate, \
-back, forward, reload, snapshot, text, screenshot, scroll, tabs, wait_for), with their console messages and errors (`console`) \
-and requests (`network`; `id` gives one response's body). Each call ends with a snapshot of the page's elements. No clicking, \
-typing or signing in: report what you found instead.";
+const READ_DESCRIPTION: &str = "A real web browser in a throwaway private window, for reading only: open pages, read them, and see their \
+console messages and requests. A call ends with a snapshot of the page's elements. It cannot click, type or sign in: report what you \
+found instead.";
+
+const GUIDE: &str = include_str!("guide.md");
 
 /// The pattern "allow always" remembers for these sites.
 pub fn grant_pattern(sites: &[String]) -> Option<String> {
@@ -337,6 +319,8 @@ pub struct Special {
     pub login: bool,
     /// Files it uploads.
     pub uploads: Vec<String>,
+    /// Files its screenshots are saved to, as given.
+    pub saves: Vec<String>,
     /// It reads or acts on a page (anything but listing, switching or closing tabs, opening a
     /// blank one, waiting and downloads): when it names no site, it is asked about all the same.
     pub reads_page: bool,
@@ -344,6 +328,9 @@ pub struct Special {
 
 /// Reads what a call does, for the permission layer.
 pub fn special(input: &Value) -> Special {
+    if args::asks_guide(input) {
+        return Special::default();
+    }
     let Ok(b) = args::parse(input) else { return Special { reads_page: true, ..Special::default() } };
     let quiet = |a: &Action| matches!(a, Action::Tabs | Action::Downloads | Action::Wait { .. } | Action::SwitchTab { .. } | Action::CloseTab { .. } | Action::NewTab { url: None });
     let ends_blank = matches!(b.actions.last(), Some(Action::NewTab { url: None }));
@@ -352,6 +339,7 @@ pub fn special(input: &Value) -> Special {
         pays: b.pays(),
         login: b.uses_login(),
         uploads: b.uploads().into_iter().map(str::to_owned).collect(),
+        saves: b.saves().into_iter().map(str::to_owned).collect(),
         reads_page: !(b.actions.iter().all(quiet) && ((!b.snapshot && !b.screenshot) || ends_blank)),
     }
 }
@@ -383,6 +371,9 @@ impl Tool for BrowserTool {
     }
 
     fn title(&self, input: &Value) -> Option<String> {
+        if args::asks_guide(input) {
+            return Some("guide".to_owned());
+        }
         let b = args::parse(input).ok()?;
         let target = b.actions.iter().find_map(|a| a.opens().and_then(site::site_of)).or_else(|| b.tab.clone()).unwrap_or_else(|| "browser".to_owned());
         let labels: Vec<String> = b.actions.iter().map(Action::label).collect();
@@ -396,6 +387,9 @@ impl Tool for BrowserTool {
     }
 
     fn permission(&self, input: &Value, ctx: &ToolCtx) -> PermissionInfo {
+        if args::asks_guide(input) {
+            return PermissionInfo { title: "Read how the browser tool works".to_owned(), detail: String::new(), pattern: None };
+        }
         let Ok(b) = args::parse(input) else {
             return PermissionInfo { title: "Use the browser".to_owned(), detail: input.to_string(), pattern: None };
         };
@@ -462,6 +456,9 @@ impl Tool for BrowserTool {
         for p in b.uploads() {
             lines.push(format!("Uploads {} to the page.", ctx.resolve(p).display()));
         }
+        for p in b.saves() {
+            lines.push(format!("Saves a screenshot to {}.", ctx.resolve(p).display()));
+        }
         if b.private || self.read_only {
             lines.push("In a private window: no saved sign-ins.".to_owned());
         }
@@ -472,6 +469,9 @@ impl Tool for BrowserTool {
     }
 
     fn normalize(&self, input: Value) -> Result<Value, String> {
+        if args::asks_guide(&input) {
+            return Ok(json!({"guide": true}));
+        }
         let b = args::parse(&input)?;
         Ok(b.to_json())
     }
@@ -482,6 +482,9 @@ impl Tool for BrowserTool {
     }
 
     async fn run(&self, input: Value, ctx: ToolCtx) -> ToolOutput {
+        if args::asks_guide(&input) {
+            return ToolOutput::ok(if self.read_only { format!("You browse read-only: what clicks, types, signs in, uploads or saves below is not available to you.\n\n{GUIDE}") } else { GUIDE.to_owned() });
+        }
         let batch = match args::parse(&input) {
             Ok(b) => b,
             Err(e) => return ToolOutput::error(e),
@@ -552,6 +555,8 @@ impl Tool for BrowserTool {
             outputs_dir,
             resolve: Arc::new(move |p| resolve_ctx.resolve(p)),
             session: Some(ctx.session_id.clone()),
+            cwd: ctx.cwd.clone(),
+            protects: { let policy = ctx.policy.clone(); Arc::new(move |p| policy.read_sensitivity(p)) },
         };
         let out = actions::run(b, &mut state, &batch, &env, &ctx.cancel).await;
         view::sync(&ctx.session_id, b, &state, false);
@@ -670,6 +675,40 @@ mod tests {
         let p = BrowserTool::full().permission(&call, &ctx);
         assert!(p.detail.contains("Runs this JavaScript in the page (only on a local development page):\nlocalStorage.clear();\nlocation.reload()"), "{}", p.detail);
         assert!(ro.parameters.to_string().contains("\"console\"") && !ro.parameters.to_string().contains("\"evaluate\""), "explore agents read the console and the network, and run no scripts");
+    }
+
+    /// The short schema leaves nothing out: every action and argument it offers is in the one line that
+    /// says what each action takes, and explained in the guide.
+    #[test]
+    fn every_action_and_argument_is_named_and_in_the_guide() {
+        for (read_only, takes, actions) in [(false, TAKES, ACTIONS), (true, READ_TAKES, READ_ACTIONS)] {
+            let first: Vec<&str> = takes.split("; ").map(|p| p.split_whitespace().next().unwrap()).collect();
+            assert_eq!(first, actions, "one part per action, in order");
+            let words: Vec<&str> = takes.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').collect();
+            let schema = schema(read_only);
+            for name in schema["properties"]["actions"]["items"]["properties"].as_object().unwrap().keys().filter(|n| *n != "action") {
+                assert!(words.contains(&name.as_str()), "`{name}` is not in the line of actions");
+                assert!(GUIDE.contains(&format!("`{name}`")) || GUIDE.contains(&format!("`{name}:")) || GUIDE.contains(&format!(" {name}")), "`{name}` is not in the guide");
+            }
+            for action in actions {
+                assert!(GUIDE.contains(&format!("`{action}`")), "`{action}` is not in the guide");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_guide_touches_no_page_and_needs_no_permission() {
+        let ctx = test_ctx(std::path::Path::new("."));
+        let tool = BrowserTool::full();
+        // Actions beside it are not run, and the normalized call does not claim them.
+        let call = tool.normalize(json!({"guide": "true", "actions": [{"action": "navigate", "url": "https://example.com"}]})).unwrap();
+        assert_eq!(call, json!({"guide": true}));
+        assert_eq!(special(&call), Special::default());
+        assert_eq!(tool.permission(&call, &ctx).pattern, None);
+        let out = tool.run(call, ctx).await;
+        assert!(!out.is_error && out.content.contains("Nothing was done") && out.content.contains("`new_login`"), "{}", out.content);
+        let call = tool.normalize(json!({"guide": false, "actions": [{"action": "tabs"}]})).unwrap();
+        assert!(call.get("guide").is_none() && call["actions"].as_array().is_some_and(|a| a.len() == 1), "{call}");
     }
 
     #[tokio::test]

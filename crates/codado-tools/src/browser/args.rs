@@ -73,7 +73,8 @@ pub enum Action {
     Reload,
     Snapshot { query: Option<String>, max: Option<usize> },
     Text { offset: usize },
-    Screenshot { full_page: bool, target: Option<String> },
+    /// `save`: also a new .png file in the working directory.
+    Screenshot { full_page: bool, target: Option<String>, save: Option<String> },
     Click { target: Target, button: Button, count: u32, modifiers: Vec<String> },
     Hover { target: Target },
     Type { text: String, target: Option<String> },
@@ -236,6 +237,7 @@ impl Action {
             Action::Navigate { url } => format!("navigate {}", short(url, 80)),
             Action::Snapshot { query: Some(q), .. } => format!("snapshot \"{}\"", short(q, 30)),
             Action::Text { offset } if *offset > 0 => format!("text from {offset}"),
+            Action::Screenshot { save: Some(p), .. } => format!("screenshot to {p}"),
             Action::Screenshot { full_page: true, .. } => "screenshot (full page)".to_owned(),
             Action::Screenshot { target: Some(r), .. } => format!("screenshot {r}"),
             Action::Click { target: t, button, count, .. } => {
@@ -305,8 +307,11 @@ impl Action {
                 }
             }
             Action::Text { offset } => put("offset", json!(offset)),
-            Action::Screenshot { full_page, target } => {
+            Action::Screenshot { full_page, target, save } => {
                 put("full_page", json!(full_page));
+                if let Some(p) = save {
+                    put("save", json!(p));
+                }
                 if let Some(r) = target {
                     put("ref", json!(r));
                 }
@@ -518,6 +523,11 @@ impl Batch {
         self.has(|a| matches!(a, Action::Login { .. } | Action::NewLogin { .. }))
     }
 
+    /// Files its screenshots are saved to.
+    pub fn saves(&self) -> Vec<&str> {
+        self.actions.iter().filter_map(|a| if let Action::Screenshot { save: Some(p), .. } = a { Some(p.as_str()) } else { None }).collect()
+    }
+
     pub fn uploads(&self) -> Vec<&str> {
         self.actions
             .iter()
@@ -714,6 +724,7 @@ fn parse_action(v: &Value) -> Result<Action, String> {
         "screenshot" | "capture" | "see" => Action::Screenshot {
             full_page: bool_of(m, &["full_page", "fullpage", "full"]).unwrap_or(false),
             target: ref_of(m, &["ref", "element"])?,
+            save: str_of(m, &["save", "path", "save_to", "save_as", "file", "filename", "output"]).filter(|p| !p.trim().is_empty()),
         },
         "click" | "left_click" | "tap" | "press_button" | "double_click" | "right_click" | "middle_click" => {
             let target = target_of(m, "click")?;
@@ -816,12 +827,14 @@ fn parse_action(v: &Value) -> Result<Action, String> {
             message: str_of(m, &["message", "text", "reason", "what"]).unwrap_or_else(|| "Do what the page needs, then press Done.".to_owned()),
         },
         "login" | "fill_login" | "sign_in" | "use_login" => Action::Login {
-            login: str_of(m, &["login", "name", "saved"]).ok_or("Error: `login` needs `login`, the name of a saved login.")?,
+            login: str_of(m, &["login", "name", "saved"]).ok_or(LOGIN_NEEDS)?,
             username: ref_of(m, &["username", "username_ref", "user"])?,
-            password: need_ref(m, &["password", "password_ref", "ref"], "login")?,
+            password: ref_of(m, &["password", "password_ref", "ref"])?.ok_or(LOGIN_NEEDS)?,
         },
         "new_login" | "create_login" | "new_password" | "signup" | "sign_up" => Action::NewLogin {
-            username: str_of(m, &["username", "email", "user"]).ok_or("Error: `new_login` needs `username`, the account name to save with the password.")?,
+            username: str_of(m, &["username", "email", "user"])
+                .filter(|u| !u.trim().strip_prefix('e').is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())))
+                .ok_or("Error: `new_login` needs `username`, the account's name or email itself (it is saved with the password); the ref of its field goes in `username_ref`.")?,
             username_ref: ref_of(m, &["username_ref", "username_field"])?,
             password: need_ref(m, &["password", "password_ref", "ref"], "new_login")?,
             confirm: ref_of(m, &["confirm", "confirm_ref", "repeat"])?,
@@ -875,7 +888,7 @@ fn parse_action(v: &Value) -> Result<Action, String> {
         "" => return Err("Error: each action needs `action`.".into()),
         other => {
             return Err(format!(
-                "Error: unknown browser action `{other}`. Actions: navigate, back, forward, reload, snapshot, text, screenshot, click, hover, type, fill, select, check, key, scroll, upload, tabs, new_tab, switch_tab, close_tab, dialog, downloads, wait, wait_for, captcha, handoff, login, new_login, console, network, evaluate, viewport."
+                "Error: unknown browser action `{other}`. Actions: navigate, back, forward, reload, snapshot, text, screenshot, click, hover, type, fill, select, check, key, scroll, upload, tabs, new_tab, switch_tab, close_tab, dialog, downloads, wait, wait_for, captcha, handoff, login, new_login, console, network, evaluate, viewport. guide: true explains each."
             ));
         }
     };
@@ -983,6 +996,11 @@ fn normalize_tab(t: &str) -> String {
     if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) { format!("t{digits}") } else { s }
 }
 
+/// `guide: true`: the call only asks how the tool works; nothing else in it is done.
+pub(crate) fn asks_guide(input: &Value) -> bool {
+    input.as_object().and_then(|m| bool_of(m, &["guide"])).unwrap_or(false)
+}
+
 pub fn parse(input: &Value) -> Result<Batch, String> {
     let Value::Object(m) = input else {
         return Err("Error: the browser input must be a JSON object with `actions`.".into());
@@ -1016,6 +1034,8 @@ pub fn parse(input: &Value) -> Result<Batch, String> {
 }
 
 /// A call that only asks for a screenshot (of the page as it is) needs no element tree.
+const LOGIN_NEEDS: &str = "Error: `login` needs `login` (the name of a saved login) and `password` (the ref of the password field in the latest snapshot), plus `username` (that field's ref) when the page asks for it. An unknown name is answered with the ones saved for this site.";
+
 fn screenshot_only(actions: &[Action], screenshot: bool) -> bool {
     (actions.is_empty() && screenshot) || matches!(actions, [Action::Screenshot { .. }])
 }
@@ -1060,6 +1080,11 @@ mod tests {
         assert!(!b.snapshot, "a call ending in a snapshot needs no second one");
         let b = parse(&json!({"actions": [{"action": "screenshot"}]})).unwrap();
         assert!(!b.snapshot);
+        let b = parse(&json!({"actions": [{"action": "screenshot", "path": "shots/a.png"}]})).unwrap();
+        assert_eq!((b.saves(), b.to_json()["actions"][0]["save"].as_str()), (vec!["shots/a.png"], Some("shots/a.png")));
+        for a in [json!({"action": "login"}), json!({"action": "login", "login": "x.com"})] {
+            assert!(parse(&json!({"actions": [a]})).unwrap_err().contains("the ref of the password field"));
+        }
         let b = parse(&json!({"screenshot": true})).unwrap();
         assert!(b.actions.is_empty() && !b.snapshot && b.screenshot);
         let b = parse(&json!({"actions": [{"action": "handoff", "message": "type the code from your phone"}]})).unwrap();

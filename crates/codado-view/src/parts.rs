@@ -138,6 +138,15 @@ pub(crate) fn render_user(msg: &Message, theme: &Theme, width: usize, highlight:
                 lines.push(wrap::fit_line(Line::from(spans), width));
                 last_was_text = false;
             }
+            // What the agent answered at once while it was working, outside the user's bar.
+            Part::QuickReply { text } => {
+                i += 1;
+                lines.push(Line::default());
+                lines.push(wrap::fit_line(Line::styled("  ↳ Quick reply", theme.dim), width));
+                let opts = MdOptions { highlight, base_style: theme.dim, hard_breaks: false };
+                markdown::render_into(text, width, theme, &opts, &[Span::raw("    ")], None, &mut lines);
+                last_was_text = false;
+            }
             Part::Reasoning { .. } | Part::ToolCall(_) | Part::Note { .. } => i += 1,
         }
     }

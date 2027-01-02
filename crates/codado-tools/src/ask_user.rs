@@ -51,18 +51,17 @@ fn schema() -> Value {
             "question": {
                 "type": "string",
                 "minLength": 1,
-                "maxLength": MAX_QUESTION_CHARS,
-                "description": "The question to ask the user"
+                "maxLength": MAX_QUESTION_CHARS
             },
             "options": {
                 "type": "array",
                 "items": { "type": "string", "minLength": 1, "maxLength": MAX_OPTION_CHARS },
                 "maxItems": MAX_OPTIONS,
-                "description": "Optional distinct choices the user can pick from"
+                "description": "Short choices, when the answers are known"
             },
             "allow_custom": {
                 "type": "boolean",
-                "description": "Whether the user may type their own answer instead of picking an option (default true)"
+                "description": "The user may type another answer (default true)"
             }
         },
         "required": ["question"],
@@ -112,10 +111,8 @@ impl Tool for AskUserTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "ask_user".to_owned(),
-            description: "Ask the user a question when a decision is genuinely theirs: ambiguous requirements, a \
-                choice between approaches, or before something risky. Offer up to 10 short options when the \
-                answers are known; the user can also type their own unless allow_custom is false. Waits for the \
-                answer. If no answer comes back, do not assume one."
+            description: "Ask the user when a decision is theirs: unclear requirements, a choice between approaches, something \
+                risky. Waits for the answer; if none comes, do not assume one."
                 .to_owned(),
             parameters: schema(),
         }

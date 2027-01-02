@@ -24,7 +24,7 @@ pub struct Memory {
 }
 
 /// What stays free for everything else: a twentieth of the RAM, from 512 MB to 2 GB.
-fn reserve(ram: u64) -> u64 {
+pub(crate) fn reserve(ram: u64) -> u64 {
     (ram / 20).clamp(512 * MIB, 2048 * MIB)
 }
 
@@ -94,6 +94,19 @@ pub fn pretend(mem: Option<Memory>) {
 fn memory() -> Option<Memory> {
     let fake = *lock(&FAKE);
     fake.or_else(read_memory)
+}
+
+/// The RAM, and how much of it is free for programs to use (`crate::heavy`, whose commands use `used`
+/// now). Not the page file: a build that lives in it takes the computer with it. `None` with the
+/// guard off, or when it cannot be read.
+pub(crate) fn free_ram(used: u64) -> Option<(u64, u64)> {
+    if !ON.load(Ordering::Relaxed) {
+        return None;
+    }
+    if let Some(fake) = *lock(&FAKE) {
+        return Some((fake.ram, fake.available.saturating_sub(used)));
+    }
+    read_free_ram()
 }
 
 /// The ceiling a new tree starts with.
@@ -187,6 +200,29 @@ fn read_memory() -> Option<Memory> {
         m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
         (GlobalMemoryStatusEx(&mut m) != 0).then_some(Memory { ram: m.ullTotalPhys, available: m.ullAvailPageFile })
     }
+}
+
+#[cfg(windows)]
+fn read_free_ram() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: a zeroed POD out-parameter with its length set, as documented.
+    unsafe {
+        let mut m: MEMORYSTATUSEX = std::mem::zeroed();
+        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        (GlobalMemoryStatusEx(&mut m) != 0).then_some((m.ullTotalPhys, m.ullAvailPhys.min(m.ullAvailPageFile)))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_free_ram() -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb = |name: &str| text.lines().find_map(|l| l.strip_prefix(name)?.trim().strip_suffix("kB")?.trim().parse::<u64>().ok());
+    Some((kb("MemTotal:")? * 1024, kb("MemAvailable:")? * 1024))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn read_free_ram() -> Option<(u64, u64)> {
+    None
 }
 
 #[cfg(target_os = "linux")]

@@ -5,6 +5,7 @@ import type { Effort, ModelInfo, ModelRef, PermissionMode } from '@/lib/protocol
 import { Tooltip, cx, useNarrow } from '../common';
 import { MODE_LABEL, ModeMenu, modeIcon } from '../header/ModeMenu';
 import { EffortSegment } from './EffortSegment';
+import { AgentModelsButton } from './AgentModelsButton';
 import { ModelButton } from './ModelButton';
 
 export interface ComposerToolbarProps {
@@ -21,8 +22,13 @@ export interface ComposerToolbarProps {
   /** There is a draft to improve: shows the Optimize button. */
   onOptimize?(): void;
   onModel(): void;
+  /** The models this chat's agents may use; empty: no list, and no button. */
+  agentModels: readonly ModelRef[];
+  onAgentModels(): void;
   onEffort(e: Effort): void;
   actions: ReactNode;
+  /** Pixels the actions take beyond the Send button (Stop, Queue). */
+  actionsExtra?: number;
 }
 
 function ToolButton({ label, shortcut, onClick, children }: { label: string; shortcut: string; onClick(): void; children: ReactNode }) {
@@ -41,34 +47,42 @@ function ToolButton({ label, shortcut, onClick, children }: { label: string; sho
 }
 
 /** attach · @ · / · spacer · model button · effort segment · ≈tokens · mode · actions (DESIGN.md §6.14). */
-export function ComposerToolbar({ model, modelInfo, effort, tokens, mode, showMention, onAttach, onMention, onCommands, onOptimize, onModel, onEffort, actions }: ComposerToolbarProps) {
+export function ComposerToolbar({ model, modelInfo, effort, tokens, mode, showMention, onAttach, onMention, onCommands, onOptimize, onModel, agentModels, onAgentModels, onEffort, actions, actionsExtra = 0 }: ComposerToolbarProps) {
   const ref = useRef<HTMLDivElement>(null);
   // Split panes and small windows: the model name drops its provider prefix ("V4.1 Flash", like
   // the header's compression step 4) instead of ellipsizing, the effort is one button
   // with a menu, and the mode is its icon.
-  const compact = useNarrow(ref, 600);
+  const extra = actionsExtra + (agentModels.length ? 40 : 0);
+  const compact = useNarrow(ref, 600 + extra);
+  // Narrower still: what the keyboard does as well (@, /) and the estimate go, then the Optimize
+  // and agents' models buttons (Ctrl Shift O; the model picker). The model's name stays readable.
+  const tight = useNarrow(ref, 470 + extra);
+  const tiny = useNarrow(ref, 360 + extra);
   return (
     <div ref={ref} className="flex min-w-0 items-center gap-0.5">
       <ToolButton label="Attach files" shortcut="Ctrl U" onClick={onAttach}>
         <Paperclip size={16} strokeWidth={1.75} aria-hidden />
       </ToolButton>
-      {showMention ? (
+      {showMention && !tight ? (
         <ToolButton label="Mention a file" shortcut="@" onClick={onMention}>
           <AtSign size={16} strokeWidth={1.75} aria-hidden />
         </ToolButton>
       ) : null}
-      <ToolButton label="Commands" shortcut="/" onClick={onCommands}>
-        <SquareSlash size={16} strokeWidth={1.75} aria-hidden />
-      </ToolButton>
-      {onOptimize ? (
+      {tight ? null : (
+        <ToolButton label="Commands" shortcut="/" onClick={onCommands}>
+          <SquareSlash size={16} strokeWidth={1.75} aria-hidden />
+        </ToolButton>
+      )}
+      {onOptimize && !tiny ? (
         <ToolButton label="Optimize prompt" shortcut="Ctrl Shift O" onClick={onOptimize}>
           <Sparkles size={16} strokeWidth={1.75} aria-hidden />
         </ToolButton>
       ) : null}
       <span className="min-w-2 flex-1" />
       <ModelButton model={model} onOpen={onModel} compact={compact} />
+      {tiny ? null : <AgentModelsButton list={agentModels} onOpen={onAgentModels} />}
       <EffortSegment model={modelInfo} value={effort} onChange={onEffort} compact={compact} className="mx-1 shrink-0" />
-      {tokens > 0 ? <span className="tnum shrink-0 px-2 text-xs whitespace-nowrap text-fg-3">≈{formatTokens(tokens)}</span> : null}
+      {tokens > 0 && !tight ? <span className="tnum shrink-0 px-2 text-xs whitespace-nowrap text-fg-3">≈{formatTokens(tokens)}</span> : null}
       <ModeMenu
         mode={mode.value}
         menuKey={mode.menuKey}

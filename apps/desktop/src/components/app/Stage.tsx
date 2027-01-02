@@ -3,6 +3,7 @@ import { useRef } from 'react';
 import type { SessionId } from '@/lib/protocol/types';
 import { AgentBanner } from '../agents/AgentBanner';
 import { ConfigBanner } from '../settings/ConfigNotices';
+import { AgentTypesBanner } from '../settings/AgentTypesBanner';
 import { McpBanner } from '../settings/McpBanner';
 import { WorktreeBar } from '../agents/WorktreeBar';
 import { cx } from '../common';
@@ -46,6 +47,7 @@ export function Stage({ sessionId, pane = 'main', split = false, active = true }
       <WorktreeBar sessionId={sessionId} />
       <ForkBanner sessionId={sessionId} />
       <McpBanner sessionId={sessionId} />
+      <AgentTypesBanner sessionId={sessionId} />
       <ConfigBanner />
       <div data-focus-zone={`${pane}-transcript`} className="relative flex min-h-0 flex-1 flex-col">
         <Transcript sessionId={sessionId} />

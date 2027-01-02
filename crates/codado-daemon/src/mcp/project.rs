@@ -37,6 +37,11 @@ pub(crate) struct ProjectFile {
 /// The directory whose `.mcp.json` applies to `cwd`: `cwd` or a parent, up to the repository root
 /// (the first directory with `.git`). Outside a repository only `cwd` itself.
 pub(crate) fn find(cwd: &Path) -> Option<PathBuf> {
+    find_up(cwd, |d| d.join(FILE).is_file())
+}
+
+/// [`find`] for anything a project's folder can have.
+pub(crate) fn find_up(cwd: &Path, has: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     let mut root_found = false;
     for dir in cwd.ancestors() {
@@ -49,7 +54,7 @@ pub(crate) fn find(cwd: &Path) -> Option<PathBuf> {
     if !root_found {
         candidates.truncate(1);
     }
-    candidates.into_iter().find(|d| d.join(FILE).is_file()).map(Path::to_path_buf)
+    candidates.into_iter().find(|d| has(d)).map(Path::to_path_buf)
 }
 
 /// Whether a project server's working directory `cwd` (as written, or expanded) is the project

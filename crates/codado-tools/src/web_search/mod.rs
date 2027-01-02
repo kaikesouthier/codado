@@ -107,18 +107,18 @@ fn schema() -> Value {
                 "type": "string",
                 "minLength": 1,
                 "maxLength": MAX_QUERY_CHARS,
-                "description": "Distinctive keywords, or exact error text in double quotes. site:, \"phrase\" and -word work. A long query is shortened for each engine."
+                "description": "site:, \"phrase\" and -word work"
             },
             "max_results": {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": MAX_RESULTS,
-                "description": "Number of results to return (default 8, maximum 30)"
+                "description": "Default 8"
             },
             "engine": {
                 "type": "string",
                 "enum": ["auto", "all", "serper", "deepseek", "brave", "tavily", "exa", "langsearch", "searxng", "github", "codado", "bing", "duckduckgo"],
-                "description": "Leave out to use what the user set up (usually every engine at once, merged). Name one only for a reason: serper is Google (official docs), deepseek does well on long questions and error text, github searches GitHub issues and pull requests."
+                "description": "Normally left out. serper is Google (official docs), deepseek is good at long questions and error text, github searches issues and pull requests"
             }
         },
         "required": ["query"],
@@ -344,14 +344,10 @@ impl Tool for WebSearchTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "web_search".to_owned(),
-            description: "Search the web for documentation, error messages, API references or current \
-                information. Returns ranked results with titles, URLs and snippets; read a result in full with \
-                webfetch. Every engine the user set up is searched at once and the results merged, so do not \
-                retry with another engine when a search works. Write distinctive keywords, or the exact error \
-                text in double quotes, not whole sentences: a long query is shortened for each engine, and the \
-                result says how. For a big question, make several focused searches in the same response; they \
-                run in parallel. When every engine fails, the error says why: do not repeat the same search \
-                right away. The user is asked before the first search on each engine."
+            description: "Search the web: titles, addresses and snippets; read a result in full with webfetch. Every engine the \
+                user set up is searched at once, so do not retry a search that worked with another one. Use distinctive keywords or \
+                the exact error text in double quotes, not sentences; for a big question make several focused searches in one \
+                response. When every engine fails, the error says why: do not repeat the search right away."
                 .to_owned(),
             parameters: schema(),
         }

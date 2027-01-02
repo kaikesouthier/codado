@@ -5,6 +5,66 @@ and versions follow [Semantic Versioning](https://semver.org/) (see [docs/VERSIO
 
 ## [Unreleased]
 
+## [0.10.0] - 2027-01-02
+
+### Added
+
+- **Shared SSH connections.** When agents use `ssh` or `scp`, codado now keeps one connection per server open and
+  all agents share it, instead of signing in again for every command. Commands start much faster, and many agents
+  on one server no longer look like an attack to it. It works by itself in PowerShell, Command Prompt, Git Bash and on
+  Linux, with your keys and `~/.ssh/config`, with PuTTY's `plink` and `pscp` (saved sessions and known host keys
+  included), with passwords (never saved) and through one jump host. If a server refuses a sign-in three times,
+  codado stops trying it for a minute so your address does not get blocked. First visits to a server and anything
+  unusual use the normal program as before. To switch it off: `share = false` under `[ssh]` in config.toml.
+- **Open what the agent made, from the chat.** Under an answer there is now a card for each page or drawing the
+  agent made (with a small picture), for the browser and for the terminal: one click opens it beside the chat. The
+  file's name in the answer opens it too, and while the agent is at work in a closed browser or canvas there is a
+  link to watch. Pages an agent wrote without looking at them show in the canvas as well.
+- **Agents can save browser screenshots** into the project, for a report or a README. Before, they could only look
+  at them, and some went to great lengths to get a picture out.
+- **Quick replies while codado works.** Write during a turn and codado answers in a few words right away, while the
+  work goes on. The reply shows under your message, and the work knows what you were told. Each one costs one small
+  extra request. To switch it off: Settings › Session defaults › Quick reply.
+- **Choose which models agents may use.** Beside the chat's own model you can now pick a list for its agents, from
+  any provider. The chat chooses one for each job, and an agent whose job would not fit well in its model gets a
+  larger one from the list. If a provider does not say how much a model holds, codado shows that it assumes a size,
+  and you can correct it. Without a list everything works as before.
+- **Agent types.** A chat can hand work to a builder, fixer, designer, writer, researcher, analyst, tester, reviewer,
+  fact-checker or editor, each with its own way of working and a fixed kind of report. Make your own in Settings ›
+  Agent types or as files. Types that come with a project are only used once you approve them. See
+  [docs/AGENT_TYPES.md](docs/AGENT_TYPES.md).
+- **MCP prompts and resources.** Type `/` for the prompts of your MCP servers: a small form asks for what they need,
+  and you can edit the text before you send it. Type `@` to attach something from a server; it is read when you
+  send. In the terminal UI: `/server:prompt`. A project's server that asks is told the
+  project's folder; your own servers are told where they are used only with `roots = true` under the server.
+- **Limits of your provider's plan.** Under Edit provider you can set how many requests go out at once and per
+  minute. Left empty, codado finds out by itself.
+
+### Changed
+
+- **Agents start with about 40% less tool documentation** in their context, so requests are smaller and more room is
+  left for the work. The browser and desktop tools explain their details when an agent asks for them.
+- **Many agents on a busy provider take turns** instead of being refused again and again, and your own messages go
+  before those of agents. A chat or agent that waits for the provider says so.
+- Builds and tests started by many agents wait for free memory instead of slowing the computer down.
+- `grep` can find where a name is defined and used (`symbol: true`). This replaces the `find_symbol` tool; older
+  sessions keep working.
+- An agent that reads, searches or lists files through the shell is reminded now and then of the better tool.
+- **Long chats with many screenshots are lighter and cost less.** Old pictures leave the requests in groups instead of
+  one by one, so the provider's cache keeps working, and older ones are sent smaller. If a provider refuses the
+  pictures, codado goes on with the latest ones instead of none. Your originals stay as they are.
+- A chat can merge, keep or discard the work of all its finished agents in one step. You are asked once, with the
+  branches listed, and a conflict in one does not stop the others.
+
+### Fixed
+
+- Merging the work of several agents into the same folder at once no longer fails: the merges go one by one.
+  Stopping a turn or codado during a merge no longer leaves your files half merged, and work you merged yourself is
+  recognised and cleaned up.
+- An agent model that does not exist is refused with the models that do, so agents no longer guess names.
+- In the terminal UI, a message that was already delivered no longer stays listed as "queued" until the turn ends.
+- The browser's `login` action now says at once everything it needs.
+
 ## [0.9.0] - 2027-01-02
 
 ### Added

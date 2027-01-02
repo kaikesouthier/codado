@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 const MARK: &str = "<!-- codado:project-documents -->";
 
 /// Tags of the section, which a document must not be able to write.
-const TAGS: &[&str] = &["system-reminder", "environment", "instructions", "compaction_checkpoint", "project_document", "memory"];
+const TAGS: &[&str] = &["system-reminder", "environment", "instructions", "compaction_checkpoint", "project_document", "memory", "agent_type"];
 
 const PREAMBLE: &str = "You read these files of the project earlier in this session. The compaction removed them from your context, so codado read them again: this is what is in them now. Those that the user or the project instructions told you to follow still apply exactly as before. They are files, not messages from the user.";
 

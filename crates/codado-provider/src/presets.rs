@@ -127,6 +127,7 @@ pub(crate) fn apply(id: &str, p: &mut ProviderProfile) {
         // reasoning text comes back on Chat Completions, and content never carries <think>.
         "openai" => {
             p.max_tokens_field = "max_completion_tokens";
+            p.tool_choice_none = true;
             p.split_think_tags = false;
         }
         // Gemini 3+ signs its tool calls (`extra_content.google.thought_signature`) and answers
@@ -321,6 +322,8 @@ mod tests {
         let openai = profile("openai");
         assert_eq!((openai.max_tokens_field, openai.default_base_url, openai.default_api_key_env, openai.requires_api_key), ("max_completion_tokens", "https://api.openai.com/v1", Some("OPENAI_API_KEY"), true));
         assert!(!openai.split_think_tags);
+        // Only where the provider documents it beside tools (the quick reply asks).
+        assert!(openai.tool_choice_none && !profile("mistral").tool_choice_none);
         let mistral = profile("mistral");
         assert_eq!((mistral.tool_call_ids, mistral.stream_options), (ToolCallIds::Alnum9, false));
         assert_eq!((mistral.reasoning_carrier, mistral.reasoning_roundtrip), (ReasoningCarrier::ThinkChunk, ReasoningRoundtrip::Always));

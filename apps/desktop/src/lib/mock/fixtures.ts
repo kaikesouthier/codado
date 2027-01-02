@@ -31,7 +31,7 @@ import type { ProviderPreset,
 import { countDiff } from '../tools';
 import { fakeScreenshot } from './png';
 
-export type Scenario = 'main' | 'empty' | 'long' | 'idle' | 'permission' | 'states' | 'fresh';
+export type Scenario = 'main' | 'empty' | 'long' | 'idle' | 'permission' | 'states' | 'fresh' | 'quick';
 
 export interface MockSessionState {
   session: Session;
@@ -217,7 +217,7 @@ export function mockModels(): ModelInfo[] {
     m({ provider: 'deepseek', id: 'deepseek-v4.1-flash', display_name: 'DeepSeek V4.1 Flash', supports_images: true, pricing: { input_per_mtok: 0.28, cache_hit_per_mtok: 0.028, output_per_mtok: 1.1 } }),
     m({ provider: 'deepseek', id: 'deepseek-v4-pro', display_name: 'DeepSeek V4 Pro', effort_levels: ['low', 'high', 'max'], pricing: { input_per_mtok: 0.55, cache_hit_per_mtok: 0.055, output_per_mtok: 2.19 } }),
     m({ provider: 'glm', id: 'glm-5.3', display_name: 'GLM-5.3', context_window: 205_000, max_output_tokens: 131_072, effort_levels: ['off', 'high'], pricing: { input_per_mtok: 0.6, cache_hit_per_mtok: 0.11, output_per_mtok: 2.2 } }),
-    m({ provider: 'glm', id: 'glm-5.3v', display_name: 'GLM-5.3V', context_window: 128_000, max_output_tokens: 32_768, supports_images: true, effort_levels: ['off', 'high'], pricing: { input_per_mtok: 0.6, cache_hit_per_mtok: 0.11, output_per_mtok: 1.8 } }),
+    m({ provider: 'glm', id: 'glm-5.3v', display_name: 'GLM-5.3V', context_window: 131_072, context_source: 'assumed', max_output_tokens: 32_768, supports_images: true, effort_levels: ['off', 'high'], pricing: { input_per_mtok: 0.6, cache_hit_per_mtok: 0.11, output_per_mtok: 1.8 } }),
     m({ provider: 'openrouter', id: 'z-ai/glm-5.3', display_name: 'GLM 5.3', context_window: 205_000, max_output_tokens: 131_072, effort_levels: ['off', 'high'], source: 'discovered', pricing: { input_per_mtok: 0.65, cache_hit_per_mtok: 0.13, output_per_mtok: 2.4 } }),
     m({ provider: 'openrouter', id: 'deepseek/deepseek-v4.1-flash', display_name: 'DeepSeek V4.1 Flash', supports_images: true, source: 'discovered', pricing: { input_per_mtok: 0.3, cache_hit_per_mtok: 0.03, output_per_mtok: 1.2 } }),
     m({ provider: 'openrouter', id: 'z-ai/glm-5.2', display_name: 'GLM 5.2', context_window: 205_000, max_output_tokens: 131_072, effort_levels: ['off', 'high'], source: 'discovered', pricing: { input_per_mtok: 0.55, cache_hit_per_mtok: 0.11, output_per_mtok: 2.2 } }),
@@ -247,6 +247,8 @@ export function mockConfig(models: ModelInfo[]): ConfigView {
     discover_models: true,
     model_filter: filter,
     curate_models: true,
+    max_concurrent: null,
+    requests_per_minute: null,
     has_api_key: true,
     api_key_hint: hint,
   });
@@ -255,6 +257,7 @@ export function mockConfig(models: ModelInfo[]): ConfigView {
     default_effort: 'high',
     permission_mode: 'ask_writes',
     resume_on_start: true,
+    quick_reply: true,
     providers: {
       deepseek: prov('deepseek', 'https://api.deepseek.com', 'DEEPSEEK_API_KEY', '…3f9a'),
       glm: prov('glm', 'https://api.z.ai/api/coding/paas/v4', 'ZAI_API_KEY', '…71c2'),
@@ -289,6 +292,7 @@ export function mockConfig(models: ModelInfo[]): ConfigView {
     browser: { enabled: false, headless: false, path: '', idle_minutes: 10, solver: '', daily_cap_usd: 1, insecure: false },
     lsp: { enabled: true, trusted_dirs: [], warnings: false, wait_ms: 2500, idle_minutes: 10, max_servers: 4, servers: {} },
     memory: { enabled: true },
+    agent_models: [],
     revision: 1,
   };
 }
@@ -1037,10 +1041,11 @@ export function buildWorld(scenario: Scenario = 'main', now: number = Date.now()
   };
 
   if (scenario !== 'fresh') {
-    const live = scenario === 'main' || scenario === 'long' || scenario === 'permission';
+    const live = scenario === 'main' || scenario === 'long' || scenario === 'permission' || scenario === 'quick';
     const queued: QueuedMessage[] = [
       { id: 'msg_01JMOCKQUEUED00000000000001', text: 'Then update docs/DESKTOP.md with the new latency numbers.', attachments: [], delivery: 'queue', origin: 'user', created_at: now - 40_000 },
     ];
+    if (scenario === 'quick') queued[0]!.quick_reply = "Will do, once the search is fast: I'll take the numbers from the last bench run.";
     const s1 = mkSession(
       {
         id: S.mention,
@@ -1056,6 +1061,12 @@ export function buildWorld(scenario: Scenario = 'main', now: number = Date.now()
       now,
     );
     const s1Msgs = scenario === 'long' ? [...longTranscript(S.mention, now - HOUR, 5_000), ...s1Messages(S.mention, now, true).map((m, i) => ({ ...m, seq: 5_000 + i }))] : s1Messages(S.mention, now, live);
+    if (scenario === 'quick') {
+      // Sent during the turn, answered at once, then read by the step that is running.
+      const last = s1Msgs.pop()!;
+      const asked = mkMessage(S.mention, last.seq, 'user', [text('Does this also work in folders that are not a git repository?'), { type: 'quick_reply', text: "Not yet: right now I only build the index for git repositories. I'll add plain folders next, with the same limits as `list_files`." }], now - 30_000);
+      s1Msgs.push(asked, { ...last, seq: last.seq + 1 });
+    }
     const s1Perms: PermissionRequest[] = [];
     if (scenario === 'permission') {
       const last = s1Msgs[s1Msgs.length - 1]!;

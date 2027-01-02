@@ -12,6 +12,10 @@ path = "src/main.rs"
 [dependencies]
 codado-core = { workspace = true }
 codado-daemon = { workspace = true }
+codado-ssh = { workspace = true }
+codado-tools = { workspace = true }
+async-trait = { workspace = true }
+rand = { workspace = true }
 codado-client = { workspace = true }
 codado-tui = { workspace = true }
 clap = { workspace = true }
@@ -29,3 +33,9 @@ crossterm = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }
+
+[dev-dependencies]
+# The SSH server of codado-ssh's tests, for the test of shared connections through the program.
+russh = { version = "0.67.1", default-features = false }
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+tempfile = { workspace = true }

@@ -108,6 +108,9 @@ api_key_env = "GROQ_API_KEY"
 
 Good to know:
 
+- **Limits of your plan.** codado notices when a provider takes no more requests and lets agents wait their
+  turn; you come first. If you know the limits, set them (Edit provider, or `codado providers edit <id>
+  --max-concurrent 4 --requests-per-minute 60`; 0 removes one) and nothing is refused at all.
 - **Ollama** cuts prompts at its default context length: set `OLLAMA_CONTEXT_LENGTH` to 32768 or
   more. vLLM needs `--enable-auto-tool-choice` and a `--tool-call-parser` for tools.
 - **OpenAI** models that call tools only through the Responses API are not supported yet.
@@ -192,7 +195,7 @@ started there uses another `config.toml` and other sessions (`codado` warns when
 |---|---|
 | `codado-core` | shared types: sessions, messages and parts, the protocol, the config schema |
 | `codado-provider` | the streaming client: SSE parsing, provider profiles, retries, model catalog, prices |
-| `codado-tools` | the 30 tools, path safety, output caps, background jobs, web search, desktop control, the browser, the user's terminals, the canvas, memory |
+| `codado-tools` | the 29 tools, path safety, output caps, background jobs, web search, desktop control, the browser, the user's terminals, the canvas, memory |
 | `codado-store` | SQLite on a single writer thread, content-addressed blobs, full-text search |
 | `codado-daemon` | the session actors, agent loop, permissions, compaction, agents, WebSocket server |
 | `codado-client` | the WebSocket client the CLI and TUI use |
@@ -200,7 +203,7 @@ started there uses another `config.toml` and other sessions (`codado` warns when
 | `codado` | the `codado` binary: TUI, headless runs, daemon control |
 
 `apps/desktop` is the Electron app: the main process holds the daemon connection, the sandboxed
-page renders it. The 30 tools: files (`read`, `write`, `edit`, `file_outline`, `find_symbol`,
+page renders it. The 29 tools: files (`read`, `write`, `edit`, `file_outline`,
 `grep`, `glob`, `list`), execution (`shell`, `job_output`, `job_kill`, `git`), the web
 (`web_search`, `webfetch`), planning (`todo`, `ask_user`), notes
 for later sessions (`memory`), agents (`task`, `agent_read`,

@@ -867,6 +867,7 @@ mod tests {
             effort_levels: vec![Effort::Low, Effort::High],
             pricing: None,
             source: "config".into(),
+            context_source: None,
         };
         let p = profile(ProfileKind::OpenaiCompat);
         let mut r = req("m", vec![ChatMessage::user_text("x")]);

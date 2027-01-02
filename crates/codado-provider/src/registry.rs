@@ -2,7 +2,7 @@ use crate::Provider;
 use crate::catalog;
 use crate::openai::OpenAiCompatProvider;
 use codado_core::config::{Config, ProviderConfig};
-use codado_core::{ModelInfo, ModelRef};
+use codado_core::{ContextSource, ModelInfo, ModelRef};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -93,13 +93,28 @@ impl ProviderRegistry {
             m.id = model.model.clone();
             Some(m)
         });
-        Some(found.unwrap_or_else(|| catalog::synthesized_model(&model.provider, &model.model)))
+        let mut info = found.unwrap_or_else(|| catalog::synthesized_model(&model.provider, &model.model));
+        if let Some(c) = &config {
+            correct_size(c, &mut info);
+        }
+        Some(info)
     }
 
     /// Every provider's current models, grouped by provider id.
     pub fn list_models(&self) -> Vec<ModelInfo> {
-        let providers: Vec<Arc<dyn Provider>> = self.read().providers.values().cloned().collect();
-        providers.iter().flat_map(|p| p.models()).collect()
+        let providers: Vec<(Arc<dyn Provider>, Option<ProviderConfig>)> = {
+            let g = self.read();
+            g.providers.iter().map(|(id, p)| (p.clone(), g.configs.get(id).filter(|c| !c.context_sizes.is_empty()).cloned())).collect()
+        };
+        let mut out = Vec::new();
+        for (p, config) in providers {
+            let mut models = p.models();
+            if let Some(c) = &config {
+                models.iter_mut().for_each(|m| correct_size(c, m));
+            }
+            out.extend(models);
+        }
+        out
     }
 
     /// Refreshes every provider with `discover_models` concurrently (bounded time, e.g. 20 s
@@ -150,6 +165,17 @@ impl ProviderRegistry {
 
     fn write(&self) -> std::sync::RwLockWriteGuard<'_, Inner> {
         self.inner.write().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The size the user gave for a model (`context_sizes`) in place of an assumed one.
+fn correct_size(config: &ProviderConfig, m: &mut ModelInfo) {
+    if m.context_source == Some(ContextSource::Assumed)
+        && let Some(&size) = config.context_sizes.get(&m.id).filter(|s| **s > 0)
+    {
+        m.context_window = size;
+        m.max_output_tokens = m.max_output_tokens.min(size);
+        m.context_source = Some(ContextSource::User);
     }
 }
 
@@ -212,6 +238,33 @@ mod tests {
         let models = reg.list_models();
         assert!(models.iter().any(|m| m.provider == "deepseek" && m.id == "deepseek-flash"));
         assert!(models.iter().any(|m| m.provider == "openrouter" && m.id == "z-ai/glm-5.3-flash"));
+    }
+
+    #[test]
+    fn an_assumed_size_is_marked_and_the_users_correction_counts_only_there() {
+        let mut config = Config::default();
+        config.providers.insert(
+            "own".into(),
+            ProviderConfig {
+                profile: ProfileKind::OpenaiCompat,
+                base_url: "https://own.example/v1".into(),
+                context_sizes: [("quiet".to_owned(), 256_000), ("told".to_owned(), 999_000)].into(),
+                ..ProviderConfig::default()
+            },
+        );
+        let (reg, _) = ProviderRegistry::from_config(&config);
+        let found = |id: &str| ModelInfo { source: "discovered".into(), ..catalog::synthesized_model("own", id) };
+        let told = ModelInfo { context_window: 32_000, context_source: None, ..found("told") };
+        reg.seed_models(vec![found("quiet"), found("other"), told]);
+        let size = |id: &str| {
+            let i = reg.model_info(&ModelRef::new("own", id)).unwrap();
+            let listed = reg.list_models().into_iter().find(|m| m.provider == "own" && m.id == id).unwrap();
+            assert_eq!((listed.context_window, listed.context_source), (i.context_window, i.context_source), "{id}");
+            (i.context_window, i.context_source)
+        };
+        assert_eq!(size("quiet"), (256_000, Some(ContextSource::User)));
+        assert_eq!(size("other"), (131_072, Some(ContextSource::Assumed)));
+        assert_eq!(size("told"), (32_000, None), "the provider's own word wins");
     }
 
     #[test]

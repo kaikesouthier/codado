@@ -69,12 +69,12 @@ fn schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "path": {"type": "string", "description": "What to look at: an .html, .svg or picture file, or a page of a development server on this computer (http://localhost:5173/)"},
-            "sizes": {"type": "array", "items": {"type": "string"}, "description": "Window sizes to see it at, up to 4: desktop (1440x900, the default), laptop (1280x720), tablet (820x1180), phone (390x844), or WIDTHxHEIGHT such as 1080x1350"},
-            "full_page": {"type": "boolean", "description": "The whole length of the page, not only what the window shows first"},
-            "dark": {"type": "boolean", "description": "As a computer set to dark mode shows it"},
-            "steps": {"type": "array", "items": {"type": "string"}, "description": "See the page while it is used: one picture after each step, in order. `scroll 50%`, `scroll 2400`, `scroll #prices`, `click .menu`, `hover .card`, `set #range 80`, `key Escape`, `wait 400`; `zoom .logo` is a close-up of an element, `film 1500` shows how the page comes in (six moments of a fresh load). Each step is checked too. Use it for anything that moves, opens or changes with the scroll"},
-            "guide": {"type": "boolean", "description": "Return the design guide. Read it once before designing something new"}
+            "path": {"type": "string", "description": "A file, or http://localhost:5173/"},
+            "sizes": {"type": "array", "items": {"type": "string"}, "description": "Up to 4 of desktop (default), laptop, tablet, phone, or WIDTHxHEIGHT"},
+            "full_page": {"type": "boolean", "description": "The whole length of the page"},
+            "dark": {"type": "boolean", "description": "In dark mode"},
+            "steps": {"type": "array", "items": {"type": "string"}, "description": "A picture after each: `scroll 50%`, `scroll #prices`, `click .menu`, `hover .card`, `set #range 80`, `key Escape`, `wait 400`, `zoom .logo` (close-up), `film 1500` (how the page comes in). For what moves, opens or scrolls"},
+            "guide": {"type": "boolean", "description": "Return the design guide"}
         },
         "additionalProperties": false
     })
@@ -243,16 +243,12 @@ impl Tool for CanvasTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: NAME.to_owned(),
-            description: "Look at a design while you make it: renders an .html or .svg file (or a page of a local \
-                development server) and returns a picture of it plus what is measurably wrong: text that is cut off, \
-                covered, overlapping or too faint, pictures and fonts that did not load, sideways scrolling, script \
-                errors. The user sees the same page live in their canvas pane. Use it for anything visual: pages, \
-                interfaces, posters, logos, slides, diagrams, illustrations. For something new, call it once with \
-                `guide: true` first and follow the guide; then write the file, look at it, name what is weakest, fix \
-                that and look again until a look finds nothing worth changing. Pages that move, scroll through \
-                scenes or react to the user are seen with `steps`. Never call visual work finished \
-                without having looked at its final state. Pages load their own folder's files and the usual font and \
-                library hosts (Google Fonts, jsDelivr, unpkg, cdnjs, Unsplash); other addresses are not loaded."
+            description: "See a design while you make it: pictures of an .html, .svg or picture file, or of a page of a development \
+                server on this computer, plus what is measurably wrong (text that is cut off, covered or too faint, missing pictures \
+                and fonts, sideways scrolling, script errors). For anything visual: pages, interfaces, posters, logos, slides, \
+                diagrams. Before something new call it once with `guide: true` and follow the guide. After each change look again and \
+                fix what is weakest; never call visual work finished without having seen its final state. The user sees the page \
+                live."
                 .to_owned(),
             parameters: schema(),
         }

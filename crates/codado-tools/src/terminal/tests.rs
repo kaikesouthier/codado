@@ -203,7 +203,7 @@ async fn a_viewer_gets_the_past_then_only_as_much_as_it_takes() {
     until("free", || find(&t.id).unwrap().is_free()).await;
     // A flood: without acknowledging, no more than the window comes.
     let line = "x".repeat(100);
-    let flood = if shell_id(find(&t.id).unwrap().kind) == "powershell" { format!("1..12000 | % {{ '{line}' }}; 'flood-end'") } else { format!("for i in $(seq 12000); do echo {line}; done; echo flood-end") };
+    let flood = if shell_id(find(&t.id).unwrap().kind) == "powershell" { format!("[Console]::Write(('{line}' + [char]10) * 12000); 'flood-end'") } else { format!("for i in $(seq 12000); do echo {line}; done; echo flood-end") };
     input(&t.id, &format!("{flood}\r")).unwrap();
     until("the flood ended", || tool::text_of(&find(&t.id).unwrap()).iter().any(|l| l.trim() == "flood-end")).await;
     let (mut bytes, mut last) = (0usize, 0u64);

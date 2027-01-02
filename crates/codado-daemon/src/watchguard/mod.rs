@@ -461,7 +461,7 @@ async fn check(ctx: CheckCtx) -> CheckEnd {
     let model = check::judge_model(&w.settings, &session_model, &hub.inner.providers(), |id| {
         hub.inner.provider_status(id).is_some_and(|s| s.has_api_key)
     });
-    let judged = check::judge(&hub.inner, &model, check::prompt(&w, &facts), stop, timeout).await;
+    let judged = check::judge(&hub.inner, crate::gate::Asker::person(&id), &model, check::prompt(&w, &facts), stop, timeout).await;
     end.checked = Some(facts.message_count);
 
     // What happened in the session while the judge thought.

@@ -32,6 +32,10 @@ pub(crate) struct Announced {
     pub branch: Option<String>,
     /// Hash of the project instructions the model has; `""` when the project has none.
     pub instructions: Option<String>,
+    /// Hash of what the model has of the models and types its agents may use (`agents::context_block`);
+    /// `""` when there is nothing to say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agents: Option<String>,
 }
 
 impl Announced {
@@ -48,12 +52,17 @@ pub(crate) fn forget(meta: &mut serde_json::Value) {
     if let Some(map) = meta.as_object_mut().filter(|m| m.contains_key(META_SITUATION)) {
         a.mode = None;
         a.instructions = None;
+        a.agents = None;
         map.insert(META_SITUATION.to_owned(), serde_json::json!(a));
     }
 }
 
 pub(crate) fn instructions_hash(i: Option<&Instructions>) -> String {
     i.map(|i| hex::encode(&Sha256::digest(i.text.as_bytes())[..8])).unwrap_or_default()
+}
+
+pub(crate) fn agents_hash(block: Option<&str>) -> String {
+    block.map(|b| hex::encode(&Sha256::digest(b.as_bytes())[..8])).unwrap_or_default()
 }
 
 /// The context's size against the model's window and the point where codado compacts.
@@ -126,6 +135,8 @@ pub(crate) struct TurnStart<'a> {
     pub mode: PermissionMode,
     pub branch: Option<String>,
     pub instructions: Option<&'a Instructions>,
+    /// What its agents may use now (`agents::context_block`).
+    pub agents: Option<&'a str>,
 }
 
 /// The note that goes with the user's message at the start of a turn, and what it announced.
@@ -143,12 +154,14 @@ pub(crate) fn turn_start_note(before: &Announced, s: &TurnStart<'_>) -> (String,
         lines.push(format!("The checked-out git branch changed from {} to {}.", one_line(old), one_line(new)));
     }
     lines.extend(instructions_line(before, s.instructions));
+    lines.extend(agents_line(before, s.agents));
     let announced = Announced {
         at: s.now,
         tokens: s.context.tokens,
         mode: Some(s.mode),
         branch: s.branch.clone().or_else(|| before.branch.clone()),
         instructions: Some(instructions_hash(s.instructions)),
+        agents: Some(agents_hash(s.agents)),
     };
     (lines.join("\n"), announced)
 }
@@ -167,6 +180,16 @@ fn instructions_line(before: &Announced, now: Option<&Instructions>) -> Option<S
     })
 }
 
+fn agents_line(before: &Announced, now: Option<&str>) -> Option<String> {
+    if before.agents.as_ref().is_none_or(|h| *h == agents_hash(now)) {
+        return None;
+    }
+    Some(match now {
+        Some(block) => format!("What you can use for agents changed since you last got it. This version counts:\n{block}"),
+        None => "The lists of models and types for your agents no longer apply: an agent gets your model unless you name one.".to_owned(),
+    })
+}
+
 /// The note added between two steps of a running turn: `None` until enough changed. `instructions`:
 /// the project's, when what the model has of them must be checked (see [`forget`]).
 pub(crate) fn step_note(
@@ -175,13 +198,15 @@ pub(crate) fn step_note(
     context: ContextUse,
     mode: PermissionMode,
     instructions: Option<Option<&Instructions>>,
+    agents: Option<&str>,
+    limits: Option<String>,
 ) -> Option<(String, Announced)> {
-    let changed = instructions.and_then(|i| instructions_line(before, i));
+    let changed: Vec<String> = instructions.and_then(|i| instructions_line(before, i)).into_iter().chain(agents_line(before, agents)).chain(limits).collect();
     let grown = context.tokens.saturating_sub(before.tokens).saturating_mul(100) >= context.ceiling.max(1) * REFRESH_PERCENT;
     // A compaction since the last note: the size it named is wrong now.
     let compacted = context.tokens < before.tokens / 2;
     let mode_changed = before.mode.is_some_and(|m| m != mode);
-    if !(grown || compacted || mode_changed || changed.is_some() || now - before.at >= REFRESH_AFTER_MS) {
+    if !(grown || compacted || mode_changed || !changed.is_empty() || now - before.at >= REFRESH_AFTER_MS) {
         return None;
     }
     let mut lines = vec![format!("Now: {}.", local_time(now)), context.line()];
@@ -190,7 +215,7 @@ pub(crate) fn step_note(
     }
     lines.extend(changed);
     let told = instructions.map(instructions_hash).or_else(|| before.instructions.clone());
-    Some((lines.join("\n"), Announced { at: now, tokens: context.tokens, mode: Some(mode), instructions: told, ..before.clone() }))
+    Some((lines.join("\n"), Announced { at: now, tokens: context.tokens, mode: Some(mode), instructions: told, agents: Some(agents_hash(agents)), ..before.clone() }))
 }
 
 fn one_line(s: &str) -> String {
@@ -330,7 +355,7 @@ mod tests {
     }
 
     fn start<'a>(messages: &'a [Message], instructions: Option<&'a Instructions>) -> TurnStart<'a> {
-        TurnStart { now: T, context: used(62_000), messages, mode: PermissionMode::Auto, branch: Some("main".into()), instructions }
+        TurnStart { now: T, context: used(62_000), messages, mode: PermissionMode::Auto, branch: Some("main".into()), instructions, agents: None }
     }
 
     #[test]
@@ -392,15 +417,29 @@ mod tests {
     }
 
     #[test]
+    fn what_agents_may_use_is_told_again_only_when_it_changed() {
+        let auto = PermissionMode::Auto;
+        let none = Announced { at: T, tokens: 62_000, mode: Some(auto), agents: Some(String::new()), ..Announced::default() };
+        assert!(step_note(&none, T + 1, used(62_000), auto, None, None, None).is_none(), "no list, no word of it");
+        let (note, told) = step_note(&none, T + 1, used(62_000), auto, None, Some("<agent_models>\n- a/b\n</agent_models>"), None).unwrap();
+        assert!(note.contains("- a/b"), "{note}");
+        assert!(step_note(&told, T + 2, used(62_000), auto, None, Some("<agent_models>\n- a/b\n</agent_models>"), None).is_none(), "once");
+        let (gone, _) = step_note(&told, T + 3, used(62_000), auto, None, None, None).unwrap();
+        assert!(gone.contains("no longer apply"), "{gone}");
+        let (quiet, _) = turn_start_note(&none, &start(&[], None));
+        assert!(!quiet.contains("agents"), "{quiet}");
+    }
+
+    #[test]
     fn steps_get_a_note_only_when_enough_changed() {
         let told = Announced { at: T, tokens: 62_000, mode: Some(PermissionMode::Auto), ..Announced::default() };
         let auto = PermissionMode::Auto;
-        assert!(step_note(&told, T + 60_000, used(70_000), auto, None).is_none());
-        assert!(step_note(&told, T + 60_000, used(98_000), auto, None).is_some(), "grew by a fifth");
-        assert!(step_note(&told, T + 60_000, used(20_000), auto, None).is_some(), "compacted");
-        assert!(step_note(&told, T + 31 * 60_000, used(63_000), auto, None).is_some(), "half an hour");
-        let (note, next) = step_note(&told, T + 1, used(62_000), PermissionMode::ReadOnly, None).unwrap();
+        assert!(step_note(&told, T + 60_000, used(70_000), auto, None, None, None).is_none());
+        assert!(step_note(&told, T + 60_000, used(98_000), auto, None, None, None).is_some(), "grew by a fifth");
+        assert!(step_note(&told, T + 60_000, used(20_000), auto, None, None, None).is_some(), "compacted");
+        assert!(step_note(&told, T + 31 * 60_000, used(63_000), auto, None, None, None).is_some(), "half an hour");
+        let (note, next) = step_note(&told, T + 1, used(62_000), PermissionMode::ReadOnly, None, None, None).unwrap();
         assert!(note.contains("read-only"));
-        assert!(step_note(&next, T + 2, used(62_000), PermissionMode::ReadOnly, None).is_none());
+        assert!(step_note(&next, T + 2, used(62_000), PermissionMode::ReadOnly, None, None, None).is_none());
     }
 }

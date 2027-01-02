@@ -110,6 +110,10 @@ pub struct McpServerConfig {
     /// Tools the model never sees (glob patterns).
     pub disabled_tools: Vec<String>,
     pub oauth: Option<McpOAuthConfig>,
+    /// Whether a stdio server that asks is told the folders it is used in (MCP `roots`). Unset: a
+    /// project's server is told its project, a user's server nothing (some servers would use these
+    /// folders instead of the ones on their command line).
+    pub roots: Option<bool>,
 }
 
 impl Default for McpServerConfig {
@@ -128,6 +132,7 @@ impl Default for McpServerConfig {
             read_only_tools: Vec::new(),
             disabled_tools: Vec::new(),
             oauth: None,
+            roots: None,
         }
     }
 }
@@ -399,6 +404,116 @@ pub struct McpServerLogResult {
 #[serde(default)]
 pub struct McpSignInResult {
     pub url: String,
+}
+
+/// An argument of a server's prompt, as a form asks for it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpArgument {
+    /// The server's own name for it (sent back in `get_mcp_prompt`).
+    pub name: String,
+    pub title: Option<String>,
+    pub description: String,
+    pub required: bool,
+}
+
+/// A prompt of a running server.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpPromptInfo {
+    pub server: String,
+    /// The server's own name for it.
+    pub name: String,
+    pub title: Option<String>,
+    pub description: String,
+    pub arguments: Vec<McpArgument>,
+    /// The server suggests values (`complete_mcp_argument`).
+    pub completes: bool,
+}
+
+/// A resource of a running server.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpResourceInfo {
+    pub server: String,
+    pub uri: String,
+    pub name: String,
+    pub title: Option<String>,
+    pub description: String,
+    pub mime: Option<String>,
+    pub size: Option<u64>,
+}
+
+/// A family of resources: the client fills in the RFC 6570 `uri_template` and reads the result.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpTemplateInfo {
+    pub server: String,
+    pub uri_template: String,
+    pub name: String,
+    pub title: Option<String>,
+    pub description: String,
+    pub mime: Option<String>,
+    pub completes: bool,
+}
+
+/// `result` of `list_mcp_context`: what a person can put into a message from the servers of a
+/// session (or a directory). Only approved servers that are running.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ListMcpContextResult {
+    pub prompts: Vec<McpPromptInfo>,
+    pub resources: Vec<McpResourceInfo>,
+    pub templates: Vec<McpTemplateInfo>,
+    /// Servers still starting, or still telling what they have: an `mcp_status` event says when to ask again.
+    pub starting: Vec<String>,
+}
+
+/// `result` of `get_mcp_prompt`: the prompt's messages as the text of the person's message, and
+/// the files and pictures in them as attachments. Nothing is sent yet.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpPromptResult {
+    pub text: String,
+    pub attachments: Vec<crate::AttachmentMeta>,
+    /// What the person should know (something was cut or left out), one line each.
+    pub notes: Vec<String>,
+}
+
+/// `result` of `read_mcp_resource`: the resource stored as attachments, for `send_message`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpResourceResult {
+    pub attachments: Vec<crate::AttachmentMeta>,
+    pub notes: Vec<String>,
+}
+
+/// What `complete_mcp_argument` asks values for: an argument of a prompt, or of a template.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct McpCompletionOf {
+    pub prompt: Option<String>,
+    pub template: Option<String>,
+    pub argument: String,
+    pub value: String,
+    /// The arguments filled in so far.
+    pub arguments: BTreeMap<String, String>,
+}
+
+/// `result` of `complete_mcp_argument`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpCompletionResult {
+    pub values: Vec<String>,
+}
+
+/// How the `source_path` of an attachment read from a server starts:
+/// `mcp-resource:<server>:<uri>`. Clients show it as the server's, and the model is told that it is
+/// data from that server.
+pub const MCP_RESOURCE_SOURCE: &str = "mcp-resource:";
+
+/// The server and the address in such a `source_path`.
+pub fn resource_source(source_path: Option<&str>) -> Option<(&str, &str)> {
+    source_path?.strip_prefix(MCP_RESOURCE_SOURCE)?.split_once(':')
 }
 
 /// Session meta key of the MCP state of a session (`loaded`: tools loaded by `mcp_search`).

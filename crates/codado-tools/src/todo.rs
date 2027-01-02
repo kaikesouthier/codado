@@ -32,11 +32,10 @@ fn schema() -> Value {
         "properties": {
             "items": {
                 "type": "array",
-                "description": "The complete task list, in order",
                 "items": {
                     "type": "object",
                     "properties": {
-                        "content": {"type": "string", "description": "Short imperative task, e.g. 'Add retry to SSE client'"},
+                        "content": {"type": "string"},
                         "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]}
                     },
                     "required": ["content", "status"],
@@ -64,10 +63,9 @@ impl Tool for TodoTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "todo".to_owned(),
-            description: "Create or update your task list for multi-step work (3 or more steps, or when the user \
-                gives several tasks). Send the FULL list every time; it replaces the previous one. Keep exactly \
-                one item in_progress while working and mark items completed as soon as they are done. The \
-                user sees the list. Skip it for trivial single-step tasks."
+            description: "Your task list, which the user sees: for work of three or more steps, or several tasks at once. Send the \
+                whole list every time. Exactly one item is in_progress while you work; mark items completed as soon as they are \
+                done."
                 .to_owned(),
             parameters: schema(),
         }

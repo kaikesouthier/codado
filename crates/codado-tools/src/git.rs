@@ -108,18 +108,17 @@ fn schema() -> Value {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["status", "diff", "log", "branch"],
-                "description": "status: changed files; diff: working tree changes against HEAD; log: recent commits; branch: local and remote branches"
+                "enum": ["status", "diff", "log", "branch"]
             },
             "path": {
                 "type": "string",
-                "description": "Optional file or directory to limit status, diff or log to"
+                "description": "Limit status, diff or log to this file or folder"
             },
             "max_entries": {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 100,
-                "description": "Commits (log) or branches (branch) to return (default 20)"
+                "description": "Commits or branches (default 20)"
             }
         },
         "additionalProperties": false
@@ -140,11 +139,8 @@ impl Tool for GitTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "git".to_owned(),
-            description: "Inspect the repository in the working directory without the shell: status (changed \
-                files), diff (working tree changes against HEAD), log (recent commits) and branch (branch list). \
-                Read-only. Outside auto mode, status and diff only run in folders the user trusts ([git] trusted_dirs), because \
-                reading the working tree can run programs named by the repository's configuration; elsewhere \
-                use log and branch, or the shell. Long output is truncated: narrow it with path."
+            description: "Look at the repository in the working directory, read-only: status (changed files), diff (against HEAD), \
+                log (recent commits), branch (branches)."
                 .to_owned(),
             parameters: schema(),
         }

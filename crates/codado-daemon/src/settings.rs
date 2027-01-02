@@ -80,9 +80,9 @@ const REMOVED_KEY_VAR: &str = "CODADO_REMOVED_API_KEY";
 const DEEPSEEK_ADDRESS: &str = "https://api.deepseek.com";
 
 /// Fields of `update_config` a provider entry may change.
-const PROVIDER_FIELDS: &[&str] = &["model_filter", "curate_models", "discover_models"];
+const PROVIDER_FIELDS: &[&str] = &["model_filter", "curate_models", "discover_models", "context_sizes"];
 /// Top-level fields `update_config` may change (`ui` with everything below it).
-const TOP_FIELDS: &[&str] = &["ui", "default_model", "default_effort", "permission_mode", "resume_on_start", "providers", "search", "desktop", "browser", "safety", "lsp", "memory"];
+const TOP_FIELDS: &[&str] = &["ui", "default_model", "default_effort", "agent_models", "permission_mode", "resume_on_start", "quick_reply", "providers", "search", "desktop", "browser", "safety", "lsp", "memory"];
 /// Fields of `[safety]` `update_config` may change: the user's own Settings › Safety. Only a
 /// client of the daemon sends `update_config`; no tool can, and config.toml itself is one of
 /// codado's own files, which the safety limits never let the agent change.
@@ -436,9 +436,12 @@ pub(crate) fn check_patch(patch: &Value, providers: &BTreeMap<String, ProviderCo
                     let Value::Object(fields) = entry else {
                         return Err(forbidden(&format!("providers.{id}")));
                     };
-                    for field in fields.keys() {
+                    for (field, v) in fields {
                         if !PROVIDER_FIELDS.contains(&field.as_str()) {
                             return Err(forbidden(&format!("providers.{id}.{field}")));
+                        }
+                        if field == "context_sizes" {
+                            check_context_sizes(v)?;
                         }
                     }
                 }
@@ -447,6 +450,15 @@ pub(crate) fn check_patch(patch: &Value, providers: &BTreeMap<String, ProviderCo
         }
     }
     Ok(())
+}
+
+/// The smallest and the largest context size a user may give a model.
+const CONTEXT_SIZES: std::ops::RangeInclusive<u64> = 4_000..=20_000_000;
+
+fn check_context_sizes(value: &Value) -> HubResult<()> {
+    let ok = value.is_null()
+        || value.as_object().is_some_and(|m| m.iter().all(|(id, v)| !id.trim().is_empty() && (v.is_null() || v.as_u64().is_some_and(|n| CONTEXT_SIZES.contains(&n)))));
+    if ok { Ok(()) } else { Err(HubError::Invalid("a context size is a number of tokens from 4,000 to 20,000,000".into())) }
 }
 
 /// Checks the `safety` part of a patch field by field: an action per category, two switches, and
@@ -1254,6 +1266,9 @@ pub(crate) fn file_with_provider_update(text: &str, id: &str, old: &ProviderConf
     put_field(entry, "discover_models", old.discover_models != new.discover_models, new.discover_models == base.discover_models, || {
         new.discover_models.into()
     });
+    let limit = |n: Option<u32>| move || i64::from(n.unwrap_or(0)).into();
+    put_field(entry, "max_concurrent", old.max_concurrent != new.max_concurrent, new.max_concurrent == base.max_concurrent, limit(new.max_concurrent));
+    put_field(entry, "requests_per_minute", old.requests_per_minute != new.requests_per_minute, new.requests_per_minute == base.requests_per_minute, limit(new.requests_per_minute));
     // (A base other than the defaults is the built-in entry of the same profile.)
     if entry.is_empty() && base != ProviderConfig::default() {
         providers_mut(&mut doc)?.remove(id);
@@ -1599,6 +1614,8 @@ impl HubInner {
             },
             curate_models: edit.curate_models.unwrap_or(old.curate_models),
             discover_models: edit.discover_models.unwrap_or(old.discover_models),
+            max_concurrent: edit.max_concurrent.map_or(old.max_concurrent, |n| (n > 0).then_some(n)),
+            requests_per_minute: edit.requests_per_minute.map_or(old.requests_per_minute, |n| (n > 0).then_some(n)),
             ..old.clone()
         };
         let old_var = key_var(id, &old, &live.providers);
@@ -1681,6 +1698,9 @@ impl HubInner {
         }
         check_patch(&patch, &live.providers)?;
         let next = patched_config(&live, &patch)?;
+        if patch.get("agent_models").is_some() {
+            crate::agent_models::clean(next.agent_models.clone()).map_err(HubError::Invalid)?;
+        }
         if patch.get("default_model").is_some_and(|v| !v.is_null()) && self.providers().get(&next.default_model.provider).is_none() {
             return Err(HubError::Invalid(format!(
                 "default_model {}: provider `{}` is not configured",
@@ -2458,9 +2478,11 @@ mod tests {
         for ok in [
             json!({"ui": {"theme": "light", "font_size": 15, "anything_new": [1, 2]}}),
             json!({"ui": null}),
-            json!({"default_model": "glm/glm-5.3", "default_effort": "max", "permission_mode": "read_only", "resume_on_start": false}),
+            json!({"default_model": "glm/glm-5.3", "default_effort": "max", "permission_mode": "read_only", "resume_on_start": false, "quick_reply": false}),
             json!({"providers": {"openrouter": {"model_filter": ["z-ai/"], "curate_models": false, "discover_models": true}}}),
             json!({"providers": {"deepseek": {"model_filter": null}}}),
+            json!({"providers": {"deepseek": {"context_sizes": {"my-model": 262_144, "other": null}}}}),
+            json!({"agent_models": ["glm/glm-5.3"]}),
             json!({"lsp": {"enabled": false, "warnings": true, "trusted_dirs": [if cfg!(windows) { "K:\\work\\app" } else { "/home/dev/app" }]}}),
             json!({"lsp": {"trusted_dirs": null, "enabled": null}}),
             json!({"memory": {"enabled": false}}),
@@ -2496,6 +2518,9 @@ mod tests {
         assert!(matches!(check_patch(&json!({"providers": {"new": {"curate_models": true}}}), &p), Err(HubError::ForbiddenField(_))));
         assert!(matches!(check_patch(&json!([1]), &p), Err(HubError::Invalid(_))));
         assert!(matches!(check_patch(&json!({"ui": 3}), &p), Err(HubError::Invalid(_))));
+        for bad in [json!({"m": 12}), json!({"m": "128k"}), json!(["m"]), json!({"m": 90_000_000})] {
+            assert!(matches!(check_patch(&json!({"providers": {"deepseek": {"context_sizes": bad}}}), &p), Err(HubError::Invalid(_))));
+        }
         for bad in [json!({"lsp": {"trusted_dirs": ["relative/dir"]}}), json!({"lsp": {"trusted_dirs": "C:\\x"}}), json!({"lsp": {"enabled": "yes"}})] {
             assert!(matches!(check_patch(&bad, &p), Err(HubError::Invalid(_))), "{bad}");
         }

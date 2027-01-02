@@ -10,8 +10,8 @@ import { getUiValue, setUiValue, useUiValue } from '@/lib/uiState';
 
 export type MainView = 'session' | 'home' | 'settings';
 /** One page of Settings (DESIGN.md §6.19): the nav item, the page title and this id are one thing. */
-export type SettingsSection = 'providers' | 'search' | 'browser' | 'desktop' | 'mcp' | 'defaults' | 'memory' | 'safety' | 'daemon' | 'appearance' | 'notifications' | 'keyboard';
-export const SETTINGS_SECTIONS: readonly SettingsSection[] = ['providers', 'search', 'browser', 'desktop', 'mcp', 'defaults', 'memory', 'safety', 'daemon', 'appearance', 'notifications', 'keyboard'];
+export type SettingsSection = 'providers' | 'search' | 'browser' | 'desktop' | 'mcp' | 'defaults' | 'agents' | 'memory' | 'safety' | 'daemon' | 'appearance' | 'notifications' | 'keyboard';
+export const SETTINGS_SECTIONS: readonly SettingsSection[] = ['providers', 'search', 'browser', 'desktop', 'mcp', 'defaults', 'agents', 'memory', 'safety', 'daemon', 'appearance', 'notifications', 'keyboard'];
 
 /**
  * Ids of the pages before the 2026-12 regrouping, still accepted wherever an id comes from outside
@@ -90,6 +90,9 @@ export interface SettingsRequest {
   at: number;
 }
 
+/** The project folder Settings was opened for (a banner of the other pane); null = the open session's. */
+export const SETTINGS_FOLDER_KEY = 'app:settings-folder';
+
 /** Set by [`openAddProvider`] until the Providers page has opened its dialog. */
 export const ADD_PROVIDER_KEY = 'app:add-provider';
 
@@ -108,9 +111,11 @@ export function useSettingsSection(): SettingsSection {
 /**
  * Open Settings. Without a section it returns to the page open last (Providers the first time);
  * with one (a current or legacy id) it opens that page, and `row` scrolls to one row and flashes it.
+ * `folder`: the project the page is about, when it is not the open session's.
  */
-export function openSettings(section?: SettingsSection | string, row?: string): void {
+export function openSettings(section?: SettingsSection | string, row?: string, folder?: string): void {
   const target = normalizeSettingsSection(section);
+  setUiValue<string | null>(SETTINGS_FOLDER_KEY, folder ?? null);
   if (target.section) {
     setUiValue(SETTINGS_SECTION_KEY, target.section);
     setUiValue<SettingsRequest>(SETTINGS_REQUEST_KEY, { section: target.section, row: row ?? target.row, at: Date.now() });
@@ -130,7 +135,7 @@ export function openPalette(scope: PaletteScope = 'all'): void {
 }
 
 /** Model picker anchor: closed, opened from the composer (opens upward) or the header pill (downward). */
-export type ModelPickerState = { open: false } | { open: true; from: 'composer' | 'header'; target?: 'session' | 'home' | 'default' };
+export type ModelPickerState = { open: false } | { open: true; from: 'composer' | 'header'; target?: 'session' | 'home' | 'default'; /** Opens on the models for agents. */ agents?: boolean };
 
 const PICKER_CLOSED: ModelPickerState = { open: false };
 
@@ -138,8 +143,8 @@ export function useModelPicker(): [ModelPickerState, (s: ModelPickerState) => vo
   return useUiValue<ModelPickerState>(MODEL_PICKER_KEY, PICKER_CLOSED);
 }
 
-export function openModelPicker(from: 'composer' | 'header', target?: 'session' | 'home' | 'default'): void {
-  setUiValue<ModelPickerState>(MODEL_PICKER_KEY, { open: true, from, target });
+export function openModelPicker(from: 'composer' | 'header', target?: 'session' | 'home' | 'default', agents = false): void {
+  setUiValue<ModelPickerState>(MODEL_PICKER_KEY, { open: true, from, target, ...(agents ? { agents } : {}) });
 }
 
 // ---------------------------------------------------------------------------------------------

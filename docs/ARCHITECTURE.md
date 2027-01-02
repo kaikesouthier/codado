@@ -37,10 +37,12 @@ crates/
                            DeepSeek + GLM profiles, retries, model catalog.
   codado-tools/            Tool trait impls: read, write, edit, shell, grep, glob, list, todo,
                            webfetch, job_output, job_kill, web_search, ask_user,
-                           file_outline, git, find_symbol, task. Path safety, output caps, file-time tracking.
+                           file_outline, git, task. Path safety, output caps, file-time tracking.
   codado-store/            SQLite persistence (dedicated thread + command queue) + blob store.
   codado-mcp/              Model Context Protocol client: JSON-RPC, stdio / Streamable HTTP /
                            legacy SSE transports, OAuth, server names; a test server (feature).
+  codado-ssh/              one SSH connection per server for the agents' `ssh`, `scp`, `plink`, `pscp`
+                           (docs/SHARED_SSH_PLAN.md); a test server (tests).
   codado-daemon/           session manager, agent loop, permissions, history→request converter,
                            axum HTTP/WS server, daemon.json discovery file; `mcp/` runs the
                            shared MCP servers (docs/MCP_PLAN.md).
@@ -75,6 +77,8 @@ dev/feature dep for snapshots). `testkit` depends on `core`. `bench` and `codado
       `assistant.tool_calls` + `role:"tool"` messages for the API.
   - `Attachment { attachment: AttachmentMeta }` — images and files on user messages (and images
     returned by tools). `AttachmentMeta { id, name, mime, size, sha256, kind: Image{width,height} | Text | Binary }`.
+  - `QuickReply { text }` — on a user message sent during a turn: the short answer given at once,
+    beside the turn ([QUICK_REPLY.md](QUICK_REPLY.md)).
 - `ToolOutput { content: String /* what the model sees */, is_error, truncated, metadata: serde_json::Value /* UI extras: diff, line counts, exit code */, attachments: Vec<AttachmentMeta> }`.
 - `Usage { input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_miss_tokens }`;
   `UsageTotals` adds `cost_usd` and `last_context_tokens` (= input tokens of the most recent request,
@@ -182,8 +186,9 @@ treat each as optional), implemented in `codado-daemon` (see `docs/handoff/codad
   query lists the most recently modified files.
 - `get_config` / `update_config { patch }` → `{ config: ConfigView }`. The patch is a JSON
   merge-patch on config.toml limited to `ui.*`, `default_model`, `default_effort`,
-  `permission_mode`, `resume_on_start` and `providers.<id>.{model_filter, curate_models,
-  discover_models}`; anything else (base URLs, headers, key names, `shell`, `limits`, adding or
+  `permission_mode`, `resume_on_start`, `quick_reply`, `agent_models` (the models agents of new
+  sessions may use) and `providers.<id>.{model_filter, curate_models, discover_models, context_sizes}`;
+  anything else (base URLs, headers, key names, `shell`, `limits`, adding or
   removing a provider) is `forbidden_field`. Written atomically (owner-only) and applied at once
   (new sessions get the new defaults; changed providers are rebuilt). `ConfigView` is `Config`
   without `api_key`, with every header value `"<redacted>"`, `base_url` without credentials, and
@@ -299,6 +304,8 @@ permission_mode = "ask_writes"         # auto | ask_writes | read_only
 profile = "deepseek"
 base_url = "https://api.deepseek.com"
 api_key_env = "DEEPSEEK_API_KEY"       # or api_key = "..."
+max_concurrent = 8                     # optional: the most requests at once, all sessions together
+requests_per_minute = 60               # optional; neither is needed (see "The request gate")
 [providers.glm]
 profile = "glm"
 base_url = "https://api.z.ai/api/coding/paas/v4"
@@ -328,6 +335,8 @@ enabled = true
 max_file_mb = 8                        # larger prior content is not kept (that file cannot be rewound)
 session_budget_mb = 256                # over it, a session's oldest kept content goes first
 keep_days = 30                         # 0: kept as long as the session
+[ssh]
+share = true                           # agents' `ssh` shares one connection per server (docs/SHARED_SSH_PLAN.md)
 [ui]                                   # client settings; unknown keys are kept
 theme = "dark"                         # dark | light | system (desktop)
 font_size = 14
@@ -379,6 +388,9 @@ Per session one `SessionActor` (tokio task + mpsc inbox). `send_message`:
    killed, parts marked `aborted`), on error, or at `max_steps` (default 500).
 Usage per request updates `UsageTotals` (cost from catalog prices; cache-hit tokens priced separately).
 
+A message the user sends during a turn also gets a quick reply (`quick_reply.rs`,
+[QUICK_REPLY.md](QUICK_REPLY.md)): one small request beside the turn, built like the turn's own.
+
 Keeping the context inside the window (`turn.rs`, `compact.rs`):
 - **Per-step output budget.** Each tool caps its own output (a read up to 90 000 characters, a
   fetch up to 100 000), and nothing used to cap a whole step. Now, when a step's calls start, the
@@ -403,6 +415,28 @@ What the model is told besides the conversation (`situation.rs`): `Part::Note`s,
 message (time, time away, context use, a stopped or failed last turn, a changed mode, branch or
 instructions file); during a turn another follows after 30 minutes, 20 % more context, a compaction or
 a mode change. What was last announced is in `Session.meta.situation`.
+
+**The request gate** (`gate.rs`). Every request to a provider (a turn's, a compaction's, a watchguard
+check's) goes through `hub.gate.stream(provider, req, asker, cancel)` instead of `provider.stream(req, cancel)`:
+- A *place* covers one request, from sending it to the end of its answer. Not the tools between two
+  requests and not the pause before a retry, so whoever holds one never waits for another: no deadlock. It is
+  given back when the stream ends, fails, is dropped or cancelled.
+- No limit configured and nothing refused: no limit. A 429 teaches one, per provider and model: half of
+  what was under way (requests sent before it, refused or answered, neither halve it again nor undo it). One more
+  may be tried after a round of answers, later if that was refused. Forgotten after 10 minutes in which it held
+  nobody back. A 429 inside an answer counts when the error's status, code or type says so.
+- Many keys have one limit for every model together. A model refused with at most one request of its own under way, or
+  fewer than it took before, while other models had some, teaches a limit for the whole provider, and the
+  agents' free place counts there. Two tries in a row that go through drop it: it was not the provider's.
+- `max_concurrent` and `requests_per_minute` hold for the whole provider, whatever is learned.
+- Order: sessions of the person (leads, forks, the prompt helper, watchguard checks), first come first
+  served; then agents, one agent tree after the other. Where three or more fit, agents leave one place free.
+- `Asker::of(hub, session)` decides that by itself; `Asker::person(session)` is for a request a person waits
+  for. `.telling(f)` hears when it waits. A turn then shows `waiting`, "for the provider"; a stop ends it at once,
+  and a daemon that stops leaves it to the next one.
+- The provider announces a retry before its pause (`StreamEvent::Retrying`) and keeps it as a moment, not a
+  duration: the gate waits for that moment and a new place, then polls on. `gate::Clock` is for a time limit on a
+  request: it stands still while the request waits.
 
 Unattended turns (`turn.rs`):
 - **Outages.** A step that fails because the provider is unavailable (`ProviderError::is_outage`, or an
@@ -548,7 +582,10 @@ so no crate creates a private directory with a plain `create_dir_all`).
   30 000 chars to the model (head + tail with a marker), full output kept as a blob. A command
   still running after 120 s, or after its `timeout_ms`, goes on as a background job; it is never killed
   for taking long. A command that takes at least half the RAM while the
-  computer is almost out of memory is stopped too (`memguard`, `limits.memory_guard`). `background: true` returns a
+  computer is almost out of memory is stopped too (`memguard`, `limits.memory_guard`). A build or test suite
+  waits (not counted in its time) while others run and the free RAM has no room for one more; after 10 minutes
+  without a start the first in the line starts anyway (`heavy.rs`; same setting). In the background, or once the
+  user steers, it waits as a job. `background: true` returns a
   `job_id`; `job_output { job_id }` and `job_kill { job_id }` manage it. The script lives in a
   private scratch directory (Unix: `$XDG_RUNTIME_DIR/codado`, else `<data_dir>/tmp`, mode 0700,
   refused unless owned by the current user; files are created exclusively with mode 0600 and

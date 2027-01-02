@@ -82,7 +82,7 @@ pub(crate) struct Judged {
 
 /// Sends the judging request. `Err` is a short reason (provider errors are already scrubbed of
 /// credentials by the provider layer).
-pub(crate) async fn judge(inner: &HubInner, model: &ModelRef, prompt: String, cancel: CancellationToken, timeout: Duration) -> Result<Judged, String> {
+pub(crate) async fn judge(inner: &HubInner, asker: crate::gate::Asker, model: &ModelRef, prompt: String, cancel: CancellationToken, timeout: Duration) -> Result<Judged, String> {
     let registry = inner.providers();
     let provider = registry.get(&model.provider).ok_or_else(|| format!("provider `{}` is not configured", model.provider))?;
     let info = registry.model_info(model);
@@ -99,8 +99,24 @@ pub(crate) async fn judge(inner: &HubInner, model: &ModelRef, prompt: String, ca
         session_key: None,
         extra: serde_json::Value::Null,
     };
+    let (text, reasoning_chars, usage) = ask(&inner.gate, asker, provider.as_ref(), req, cancel, timeout).await?;
+    let usage = usage.unwrap_or(Usage {
+        input_tokens: crate::hub::estimate_tokens(input_chars),
+        output_tokens: crate::hub::estimate_tokens(text.chars().count() + reasoning_chars),
+        estimated: true,
+        ..Usage::default()
+    });
+    let cost_usd = crate::turn::priced(Some(usage), info.as_ref()).and_then(|u| u.cost_usd).unwrap_or(0.0);
+    Ok(Judged { text, cost_usd: if cost_usd.is_finite() && cost_usd > 0.0 { cost_usd } else { 0.0 } })
+}
+
+/// The answer's text, how many characters of reasoning came before it, and the reported usage.
+async fn ask(gate: &crate::gate::Gate, asker: crate::gate::Asker, provider: &dyn codado_provider::Provider, req: ChatRequest, cancel: CancellationToken, timeout: Duration) -> Result<(String, usize, Option<Usage>), String> {
+    // The wait for its turn, now or before another try, does not count toward the check's time.
+    let (clock, asker) = crate::gate::Clock::of(asker);
+    let started = gate.stream(provider, req, asker, cancel.clone()).await;
     let run = async {
-        let mut events = provider.stream(req, cancel.clone()).await.map_err(|e| e.to_string())?;
+        let mut events = started.map_err(|e| e.to_string())?;
         let (mut text, mut reasoning_chars, mut usage) = (String::new(), 0usize, None::<Usage>);
         while let Some(ev) = events.next().await {
             match ev.map_err(|e| e.to_string())? {
@@ -116,25 +132,32 @@ pub(crate) async fn judge(inner: &HubInner, model: &ModelRef, prompt: String, ca
         }
         Ok::<_, String>((text, reasoning_chars, usage))
     };
-    let (text, reasoning_chars, usage) = tokio::select! {
+    tokio::select! {
         _ = cancel.cancelled() => return Err("the daemon is stopping".to_owned()),
-        r = tokio::time::timeout(timeout, run) => r.map_err(|_| format!("no answer within {} s", timeout.as_secs()))?,
+        r = clock.timeout(timeout, run) => r.ok_or_else(|| format!("no answer within {} s", timeout.as_secs()))?,
     }
-    .map_err(|e| one_line(&e, 200))?;
-    let usage = usage.unwrap_or(Usage {
-        input_tokens: crate::hub::estimate_tokens(input_chars),
-        output_tokens: crate::hub::estimate_tokens(text.chars().count() + reasoning_chars),
-        estimated: true,
-        ..Usage::default()
-    });
-    let cost_usd = crate::turn::priced(Some(usage), info.as_ref()).and_then(|u| u.cost_usd).unwrap_or(0.0);
-    Ok(Judged { text, cost_usd: if cost_usd.is_finite() && cost_usd > 0.0 { cost_usd } else { 0.0 } })
+    .map_err(|e| one_line(&e, 200))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use codado_core::SessionStatus;
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_another_try_does_not_use_up_the_checks_time() {
+        use crate::gate::{Asker, tests};
+        let answer = tests::held_up(Duration::from_secs(600), |gate| async move {
+            let asker = Asker::person(&codado_core::SessionId::from("ses_1".to_owned()));
+            ask(&gate, asker, &tests::Odd, tests::request("retry"), CancellationToken::new(), Duration::from_secs(60)).await
+        });
+        assert_eq!(answer.await.unwrap().0, "x");
+        // A provider that goes quiet still has only that long.
+        let gate = crate::gate::Gate::default();
+        let asker = Asker::person(&codado_core::SessionId::from("ses_1".to_owned()));
+        let e = ask(&gate, asker, &tests::Odd, tests::request("endless"), CancellationToken::new(), Duration::from_secs(60)).await.unwrap_err();
+        assert!(e.contains("no answer within 60 s"), "{e}");
+    }
 
     #[test]
     fn the_prompt_carries_objective_facts_and_digest() {

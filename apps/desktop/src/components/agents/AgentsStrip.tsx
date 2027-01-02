@@ -1,7 +1,7 @@
 import { ArrowUpRight, Bot, Columns2, MoreHorizontal, Network, Square } from 'lucide-react';
 import { memo, useState, type KeyboardEvent } from 'react';
 import { useActivity, useAgentRoot, useAgents, useFeature, useNow, usePendingPermissions } from '@/lib/api';
-import { AGENT_STATE_LABEL, agentActivityText, agentElapsedText, agentKindLabel, agentMetaOf, agentName, agentState, agentTokensText, isAgentLive } from '@/lib/agents';
+import { AGENT_STATE_LABEL, agentActivityText, agentElapsedText, agentMetaOf, agentName, agentRemarks, agentState, agentTokensText, agentTypeLabel, isAgentLive } from '@/lib/agents';
 import { formatCost, hasEstimatedCost } from '@/lib/format';
 import type { Session, SessionId } from '@/lib/protocol/types';
 import { Menu, cx } from '../common';
@@ -88,12 +88,13 @@ const AgentChip = memo(function AgentChip({ session, tabStop, onFocusItem }: { s
   const [menuOpen, setMenuOpen] = useState(false);
   const state = agentState(session.status, perms.length);
   const name = agentName(session);
-  const kind = agentMetaOf(session)?.kind ?? 'unknown';
+  const meta = agentMetaOf(session);
+  const remarks = agentRemarks(meta).join(' · ');
   const doing = state === 'running' ? agentActivityText(activity) : null;
   const stats = [agentTokensText(session), formatCost(session.usage.cost_usd, { estimated: hasEstimatedCost(session.usage.estimated_cost_usd) }), agentElapsedText(session, activity, now)].filter(Boolean).join(' · ');
   const openId = `${session.id}:open`;
   const menuId = `${session.id}:menu`;
-  const label = [`${name} (${agentKindLabel(kind)} agent)`, AGENT_STATE_LABEL[state], doing, stats].filter(Boolean).join(', ');
+  const label = [`${name} (${agentTypeLabel(meta)} agent)`, AGENT_STATE_LABEL[state], doing, remarks, stats].filter(Boolean).join(', ');
   return (
     <div
       data-agent-chip={session.id}
@@ -115,7 +116,11 @@ const AgentChip = memo(function AgentChip({ session, tabStop, onFocusItem }: { s
         <AgentGlyph state={state} />
         {/* The name keeps its width (up to 192 px); what it does gives way first. */}
         <span className="max-w-48 min-w-12 shrink-0 truncate font-medium text-fg-2">{name}</span>
-        {doing ? <span className="max-w-56 min-w-0 truncate text-fg-3">{doing}</span> : state === 'needs_you' ? <span className="shrink-0 font-medium text-warn">Needs you</span> : null}
+        {doing ? <span className="max-w-56 min-w-0 truncate text-fg-3">{doing}</span> : state === 'needs_you' ? <span className="shrink-0 font-medium text-warn">Needs you</span> : meta?.missing?.length ? (
+          <span className="shrink-0 font-medium text-warn" title={remarks}>
+            Incomplete
+          </span>
+        ) : null}
         <span className="tnum shrink-0 text-fg-3">{stats}</span>
       </button>
       <Menu

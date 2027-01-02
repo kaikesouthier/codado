@@ -41,6 +41,7 @@ pub struct JobInfo {
     pub id: JobId,
     pub session_id: SessionId,
     pub command: String,
+    /// 0 while it waits for memory to start with.
     pub pid: u32,
     pub shell: String,
     pub started_at: i64,
@@ -83,6 +84,8 @@ struct JobState {
     /// Absolute offset up to which output was returned to the model.
     cursor: u64,
     exit: Option<JobExit>,
+    /// 0 while its command waits for memory (`start_later`).
+    pid: u32,
 }
 
 struct Job {
@@ -99,8 +102,15 @@ impl Job {
 
     fn snapshot(&self) -> JobInfo {
         let mut info = self.info.clone();
-        info.exit = self.lock().exit.clone();
+        let st = self.lock();
+        (info.exit, info.pid) = (st.exit.clone(), st.pid);
         info
+    }
+
+    fn end(&self, exit: JobExit, events: &broadcast::Sender<JobEvent>) {
+        self.lock().exit = Some(exit.clone());
+        self.exited.send_replace(true);
+        let _ = events.send(JobEvent::Exited { job_id: self.info.id.clone(), session_id: self.info.session_id.clone(), exit });
     }
 
     async fn wait_exit(&self, timeout: Duration) -> bool {
@@ -254,9 +264,58 @@ impl JobRegistry {
         session: SessionId,
         command: String,
         shell: String,
-        mut running: Running,
+        running: Running,
         started_at: i64,
     ) -> JobId {
+        let pid = running.tree.pid();
+        let job = self.register(session, command, shell, pid, started_at);
+        let id = job.info.id.clone();
+        if let Some(j) = &self.journal {
+            j.record(id.as_str(), pid);
+        }
+        tokio::spawn(run_job(job, running, self.journal.clone(), self.events.clone()));
+        id
+    }
+
+    /// A job whose command starts later: `start` waits for what it needs, then starts it. Killing the
+    /// job before that drops `start`, and the command never runs.
+    pub(crate) fn start_later(
+        self: &Arc<Self>,
+        session: SessionId,
+        command: String,
+        shell: String,
+        start: impl Future<Output = Result<Running, String>> + Send + 'static,
+    ) -> JobId {
+        let job = self.register(session, command, shell, 0, now_ms());
+        let id = job.info.id.clone();
+        let (journal, events) = (self.journal.clone(), self.events.clone());
+        tokio::spawn(async move {
+            let started = tokio::select! {
+                biased;
+                () = job.kill.cancelled() => None,
+                r = start => Some(r),
+            };
+            match started {
+                Some(Ok(running)) => {
+                    let pid = running.tree.pid();
+                    job.lock().pid = pid;
+                    if let Some(j) = &journal {
+                        j.record(job.info.id.as_str(), pid);
+                    }
+                    run_job(job, running, journal, events).await;
+                }
+                failed => {
+                    if let Some(Err(why)) = &failed {
+                        job.lock().ring.push(why);
+                    }
+                    job.end(JobExit { code: None, killed: failed.is_none(), ended_at: now_ms(), over_memory: None }, &events);
+                }
+            }
+        });
+        id
+    }
+
+    fn register(&self, session: SessionId, command: String, shell: String, pid: u32, started_at: i64) -> Arc<Job> {
         let id = JobId::new();
         let (exited, _) = watch::channel(false);
         let job = Arc::new(Job {
@@ -264,61 +323,19 @@ impl JobRegistry {
                 id: id.clone(),
                 session_id: session.clone(),
                 command,
-                pid: running.tree.pid(),
+                pid,
                 shell,
                 started_at,
                 exit: None,
             },
             kill: CancellationToken::new(),
-            state: Mutex::new(JobState { ring: Ring { buf: String::new(), start: 0 }, cursor: 0, exit: None }),
+            state: Mutex::new(JobState { ring: Ring { buf: String::new(), start: 0 }, cursor: 0, exit: None, pid }),
             exited,
         });
-        {
-            let mut map = self.lock();
-            prune_exited(&mut map, &session);
-            map.insert(id.clone(), job.clone());
-        }
-        let journal = self.journal.clone();
-        if let Some(j) = &journal {
-            j.record(id.as_str(), job.info.pid);
-        }
-        let events = self.events.clone();
-        tokio::spawn(async move {
-            let j = job.clone();
-            let result = running
-                .pump(None, &job.kill, move |chunk| {
-                    if !chunk.model.is_empty() {
-                        j.lock().ring.push(&chunk.model);
-                    }
-                })
-                .await;
-            let exit = JobExit {
-                code: if result.ended == Ended::Exited { result.status.and_then(|s| s.code()) } else { None },
-                killed: result.ended != Ended::Exited,
-                ended_at: now_ms(),
-                over_memory: result.over_memory,
-            };
-            {
-                let mut st = job.lock();
-                if result.killed_leftovers && result.ended == Ended::Exited {
-                    st.ring.push("\n[background processes left running by the command were stopped]\n");
-                }
-                if let Some(why) = &exit.over_memory {
-                    st.ring.push(&format!("\n[{why}]\n"));
-                }
-                st.exit = Some(exit.clone());
-            }
-            if let Some(j) = &journal {
-                j.remove(job.info.id.as_str());
-            }
-            job.exited.send_replace(true);
-            let _ = events.send(JobEvent::Exited {
-                job_id: job.info.id.clone(),
-                session_id: job.info.session_id.clone(),
-                exit,
-            });
-        });
-        id
+        let mut map = self.lock();
+        prune_exited(&mut map, &session);
+        map.insert(id, job.clone());
+        job
     }
 
     fn get_owned(&self, session: &SessionId, id: &str) -> Result<Arc<Job>, String> {
@@ -340,6 +357,37 @@ impl JobRegistry {
             }
         }
     }
+}
+
+/// Reads a job's output until its command ends.
+async fn run_job(job: Arc<Job>, mut running: Running, journal: Option<Arc<crate::jobjournal::JobJournal>>, events: broadcast::Sender<JobEvent>) {
+    let j = job.clone();
+    let result = running
+        .pump(None, &job.kill, move |chunk| {
+            if !chunk.model.is_empty() {
+                j.lock().ring.push(&chunk.model);
+            }
+        })
+        .await;
+    let exit = JobExit {
+        code: if result.ended == Ended::Exited { result.status.and_then(|s| s.code()) } else { None },
+        killed: result.ended != Ended::Exited,
+        ended_at: now_ms(),
+        over_memory: result.over_memory,
+    };
+    {
+        let mut st = job.lock();
+        if result.killed_leftovers && result.ended == Ended::Exited {
+            st.ring.push("\n[background processes left running by the command were stopped]\n");
+        }
+        if let Some(why) = &exit.over_memory {
+            st.ring.push(&format!("\n[{why}]\n"));
+        }
+    }
+    if let Some(j) = &journal {
+        j.remove(job.info.id.as_str());
+    }
+    job.end(exit, &events);
 }
 
 impl Drop for JobRegistry {
@@ -385,6 +433,7 @@ fn elapsed(since_ms: i64, until_ms: i64) -> String {
 
 fn status_line(info: &JobInfo) -> String {
     match &info.exit {
+        None if info.pid == 0 => format!("Job {} waits for memory (for {}): other builds or tests are running. It starts by itself.", info.id, elapsed(info.started_at, now_ms())),
         None => format!("Job {} is still running (pid {}, for {}).", info.id, info.pid, elapsed(info.started_at, now_ms())),
         Some(e) if e.killed => format!("Job {} was killed after {}.", info.id, elapsed(info.started_at, e.ended_at)),
         Some(e) => match e.code {
@@ -462,8 +511,8 @@ fn job_output_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "job_id": {"type": "string", "description": "Job id the shell result gave"},
-            "wait_ms": {"type": "integer", "minimum": 0, "maximum": 1800000, "description": "Wait up to this many milliseconds for the job to end (returns as soon as it does, or when the user writes). Use it instead of asking again and again. Left out: returns new output at once, or waits up to a minute for some"}
+            "job_id": {"type": "string"},
+            "wait_ms": {"type": "integer", "minimum": 0, "maximum": 1800000, "description": "Wait this long for its end. Left out: new output at once, or within a minute"}
         },
         "required": ["job_id"],
         "additionalProperties": false
@@ -478,10 +527,9 @@ impl Tool for JobOutputTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "job_output".to_owned(),
-            description: "Get the output a background job (a shell command started with background=true, or moved there because it took long) produced since \
-                the last job_output call, plus whether it is still running or its exit code. If the \
-                next step depends on the job (a build, a test run), set wait_ms, e.g. 600000: the call returns as \
-                soon as the job ends. Otherwise do other work: you are told when a job ends."
+            description: "What a background job printed since you last asked, and whether it still runs or its exit code. If your \
+                next step depends on it (a build, a test run), set wait_ms, e.g. 600000: the call returns as soon as the job ends. \
+                Otherwise do other work: you are told when a job ends."
                 .to_owned(),
             parameters: job_output_schema(),
         }
@@ -561,7 +609,7 @@ fn job_kill_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "job_id": {"type": "string", "description": "Job id the shell result gave"}
+            "job_id": {"type": "string"}
         },
         "required": ["job_id"],
         "additionalProperties": false
@@ -573,8 +621,7 @@ impl Tool for JobKillTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "job_kill".to_owned(),
-            description: "Stop a background job of the shell tool, killing its whole process \
-                tree. Returns any output it produced since the last job_output call."
+            description: "Stop a background job with its whole process tree; returns its last output."
                 .to_owned(),
             parameters: job_kill_schema(),
         }
@@ -591,6 +638,7 @@ impl Tool for JobKillTool {
     fn permission(&self, input: &Value, ctx: &ToolCtx) -> PermissionInfo {
         let id = job_id_of(input, &job_kill_schema()).unwrap_or_default();
         let detail = match ctx.jobs.info(&JobId::from(id.trim())) {
+            Some(info) if info.pid == 0 => format!("Kill job {id} (not started yet): {}", info.command),
             Some(info) => format!("Kill job {id} (pid {}): {}", info.pid, info.command),
             None => format!("Kill job {id}"),
         };

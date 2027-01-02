@@ -204,7 +204,7 @@ struct UploadQuery {
     session_id: Option<String>,
 }
 
-fn sanitize_name(name: Option<&str>) -> String {
+pub(crate) fn sanitize_name(name: Option<&str>) -> String {
     let raw = name.unwrap_or("").trim();
     let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
     let clean: String = base.chars().filter(|c| !c.is_control()).take(MAX_NAME_CHARS).collect();
@@ -998,7 +998,10 @@ async fn execute(hub: &SessionHub, cmd: Command) -> Result<Value, ErrorInfo> {
         }
         Command::AgentWorktreeDiff { session_id } => to_value(hub.agent_worktree_diff(&session_id).await.map_err(hub_err)?),
         Command::ResolveAgentWorktree { session_id, action } => to_value(hub.resolve_agent_worktree(&session_id, action).await.map_err(hub_err)?),
-        Command::SetAgentOptions { session_id, worktrees, manager } => {
+        Command::SetAgentOptions { session_id, worktrees, manager, models } => {
+            if let Some(models) = models {
+                hub.set_agent_models(&session_id, models).await.map_err(hub_err)?;
+            }
             to_value(hub.set_agent_options(&session_id, worktrees, manager).await.map_err(hub_err)?)
         }
         Command::TerminalOpen { session_id, shell, cols, rows } => {
@@ -1029,6 +1032,13 @@ async fn execute(hub: &SessionHub, cmd: Command) -> Result<Value, ErrorInfo> {
                 false => Err(ErrorInfo::new("not_found", "there is no such note")),
             }
         }
+        Command::ListAgentTypes { project } => to_value(hub.list_agent_types(project.as_deref()).await.map_err(hub_err)?),
+        Command::SaveAgentType { project, replaces, path, agent_type } => to_value(hub.save_agent_type(project, replaces, path, *agent_type).await.map_err(hub_err)?),
+        Command::DeleteAgentType { project, name, path } => {
+            hub.delete_agent_type(project, name, path).await.map_err(hub_err)?;
+            Ok(json!({}))
+        }
+        Command::TrustAgentType { project, name, path, allow, fingerprint } => to_value(hub.trust_agent_type(project, name, path, allow, fingerprint).await.map_err(hub_err)?),
         Command::TerminalList { session_id } => to_value(codado_core::protocol::TerminalListResult {
             terminals: match &session_id {
                 Some(id) => terminal::list(id),
@@ -1068,6 +1078,17 @@ async fn execute(hub: &SessionHub, cmd: Command) -> Result<Value, ErrorInfo> {
         }
         Command::McpSignIn { name, project } => to_value(hub.mcp_sign_in(&name, project.as_deref()).await.map_err(hub_err)?),
         Command::McpSignOut { name, project } => hub.mcp_sign_out(&name, project.as_deref()).await.map(|()| json!({})).map_err(hub_err),
+        Command::ListMcpContext { session_id, cwd } => to_value(hub.list_mcp_context(session_id.as_ref(), cwd.as_deref()).await.map_err(hub_err)?),
+        Command::GetMcpPrompt { session_id, cwd, server, name, arguments } => {
+            to_value(hub.get_mcp_prompt(session_id.as_ref(), cwd.as_deref(), &server, &name, &arguments).await.map_err(hub_err)?)
+        }
+        Command::ReadMcpResource { session_id, cwd, server, uri } => {
+            to_value(hub.read_mcp_resource(session_id.as_ref(), cwd.as_deref(), &server, &uri).await.map_err(hub_err)?)
+        }
+        Command::CompleteMcpArgument { session_id, cwd, server, prompt, template, argument, value, arguments } => {
+            let of = codado_core::mcp::McpCompletionOf { prompt, template, argument, value, arguments };
+            to_value(hub.complete_mcp_argument(session_id.as_ref(), cwd.as_deref(), &server, of).await.map_err(hub_err)?)
+        }
         Command::SetSearchKey { engine, key } => {
             to_value(hub.set_search_key(&engine, key.as_ref().map(ApiKey::as_str)).await.map_err(hub_err)?)
         }

@@ -104,6 +104,7 @@ export const QueuedMessageSchema: z.ZodType<T.QueuedMessage> = z.object({
   created_at: num(),
   client_msg_id: nullableStr(),
   keep_tools: z.boolean().optional().catch(undefined),
+  quick_reply: z.string().nullish().catch(undefined),
 });
 
 export const TodoItemSchema: z.ZodType<T.TodoItem> = z.object({
@@ -175,15 +176,16 @@ const ToolCallPartSchema = z.object({
   ended_at: nullableNum(),
 });
 const AttachmentPartSchema = z.object({ type: z.literal('attachment'), attachment: AttachmentMetaSchema });
+const QuickReplyPartSchema = z.object({ type: z.literal('quick_reply'), text: str() });
 const UnknownPartSchema = z.object({ type: z.literal('unknown') });
 
-const KNOWN_PART_TYPES = new Set(['text', 'reasoning', 'tool_call', 'attachment', 'unknown']);
+const KNOWN_PART_TYPES = new Set(['text', 'reasoning', 'tool_call', 'attachment', 'quick_reply', 'unknown']);
 const UNKNOWN_PART: T.UnknownPart = { type: 'unknown' };
 
 export const PartSchema: z.ZodType<T.Part> = z
   .preprocess(
     (v) => (v && typeof v === 'object' && KNOWN_PART_TYPES.has((v as { type?: unknown }).type as string) ? v : UNKNOWN_PART),
-    z.discriminatedUnion('type', [TextPartSchema, ReasoningPartSchema, ToolCallPartSchema, AttachmentPartSchema, UnknownPartSchema]),
+    z.discriminatedUnion('type', [TextPartSchema, ReasoningPartSchema, ToolCallPartSchema, AttachmentPartSchema, QuickReplyPartSchema, UnknownPartSchema]),
   )
   .catch(() => ({ type: 'unknown' as const }));
 
@@ -236,6 +238,7 @@ export const ModelInfoSchema: z.ZodType<T.ModelInfo> = z.object({
   effort_levels: z.array(z.enum(['off', 'low', 'high', 'max'])).default(() => []).catch(() => []),
   pricing: PricingSchema.nullable().default(null),
   source: str(),
+  context_source: z.enum(['assumed', 'user']).nullish().catch(null),
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -264,6 +267,9 @@ export const ProviderConfigViewSchema: z.ZodType<T.ProviderConfigView> = z.objec
   discover_models: bool(true),
   model_filter: arr(z.string()),
   curate_models: bool(true),
+  // Kept absent: see EditProviderDialog.
+  max_concurrent: z.number().nullish(),
+  requests_per_minute: z.number().nullish(),
   has_api_key: bool(),
   api_key_hint: nullableStr(),
 });
@@ -399,7 +405,9 @@ export const ConfigViewSchema: z.ZodType<T.ConfigView> = z.object({
   default_effort: effort,
   permission_mode: permissionMode,
   resume_on_start: bool(true),
+  quick_reply: z.boolean().optional().catch(undefined),
   providers: z.record(z.string(), ProviderConfigViewSchema).default(() => ({})),
+  agent_models: z.array(z.string()).optional().catch(undefined),
   shell: ShellConfigSchema.default(() => ShellConfigSchema.parse({})),
   limits: LimitsSchema.default(() => LimitsSchema.parse({})),
   ui: UiConfigSchema.default(() => UiConfigSchema.parse({})),
@@ -413,6 +421,7 @@ export const ConfigViewSchema: z.ZodType<T.ConfigView> = z.object({
   lsp: LspConfigSchema.default(() => LspConfigSchema.parse({})),
   checkpoints: CheckpointsConfigSchema.default(() => CheckpointsConfigSchema.parse({})),
   memory: z.object({ enabled: z.boolean().default(true) }).optional(),
+  ssh: z.object({ share: z.boolean().default(true) }).optional(),
   revision: z.number().optional().catch(undefined),
   // A notice this client cannot read is dropped from the view.
   notices: arr(z.unknown()).transform((xs) => xs.flatMap((x) => {
@@ -516,6 +525,21 @@ export const McpServerStatusSchema: z.ZodType<T.McpServerStatus> = z.object({
 export const ListMcpServersResultSchema: z.ZodType<T.ListMcpServersResult> = z.object({
   servers: arr(McpServerStatusSchema),
   tool_search: z.enum(['auto', 'on', 'off', 'unknown']).default('auto').catch('unknown'),
+});
+
+const McpPromptInfoSchema: z.ZodType<T.McpPromptInfo> = z.object({
+  server: str(),
+  name: str(),
+  title: nullableStr(),
+  description: str(),
+  arguments: arr(z.object({ name: str(), title: nullableStr(), description: str(), required: bool() })),
+  completes: bool(),
+});
+export const ListMcpContextResultSchema: z.ZodType<T.ListMcpContextResult> = z.object({
+  prompts: arr(McpPromptInfoSchema),
+  resources: arr(z.object({ server: str(), uri: str(), name: str(), title: nullableStr(), description: str(), mime: nullableStr(), size: nullableNum() })),
+  templates: arr(z.object({ server: str(), uri_template: str(), name: str(), title: nullableStr(), description: str(), mime: nullableStr(), completes: bool() })),
+  starting: arr(z.string()),
 });
 
 export const LspServerStatusSchema: z.ZodType<T.LspServerStatus> = z.object({
@@ -823,7 +847,7 @@ const ResolveWorktreeResultSchema: z.ZodType<T.ResolveWorktreeResult> = z.object
   commit: nullableStr(),
 });
 
-const AgentOptionsSchema: z.ZodType<T.AgentOptions> = z.object({ worktrees: bool(), manager: bool() });
+const AgentOptionsSchema: z.ZodType<T.AgentOptions> = z.object({ worktrees: bool(), manager: bool(), models: z.array(z.string()).optional().catch(undefined) });
 
 /** A session's agent defaults (`meta.agent_options`); all off when absent. */
 export function agentOptionsFromMeta(meta: unknown): T.AgentOptions {
@@ -844,6 +868,37 @@ export const AgentLinkSchema: z.ZodType<T.AgentLink> = z.object({
 
 const AgentGroupSchema: z.ZodType<T.AgentGroup> = z.object({ root: z.string(), board: arr(BoardEntrySchema), links: arr(AgentLinkSchema) });
 
+const agentTypeShape = {
+  name: str(),
+  description: str(),
+  base: z.enum(['explore', 'general', 'unknown']).default('general').catch('unknown'),
+  models: arr(z.string()),
+  context: nullableNum(),
+  effort: z.enum(['off', 'low', 'high', 'max']).nullish().catch(null),
+  tools: arr(z.string()),
+  result: arr(z.string()),
+  limits: z.object({ steps: nullableNum(), usd: nullableNum(), minutes: nullableNum() }).optional(),
+  worktree: z.boolean().nullish().catch(null),
+  instructions: str(),
+};
+export const AgentTypeSchema: z.ZodType<T.AgentType> = z.object(agentTypeShape);
+export const AgentTypeViewSchema: z.ZodType<T.AgentTypeView> = z.object({
+  ...agentTypeShape,
+  source: z.enum(['built_in', 'user', 'project']).catch('user'),
+  state: z.enum(['active', 'pending', 'denied', 'broken']).catch('broken'),
+  path: nullableStr(),
+  fingerprint: nullableStr(),
+  problem: nullableStr(),
+  overridden: bool(),
+});
+export const AgentTypesResultSchema: z.ZodType<T.AgentTypesResult> = z.object({
+  types: arr(AgentTypeViewSchema),
+  user_dir: str(),
+  project_dir: nullableStr(),
+  tools: arr(z.string()),
+  read_tools: arr(z.string()),
+});
+
 export const AgentMetaSchema: z.ZodType<T.AgentMeta> = z.object({
   // `task` starts a `general` agent unless told otherwise.
   kind: z.enum(['explore', 'general', 'unknown']).default('general').catch('unknown'),
@@ -853,6 +908,9 @@ export const AgentMetaSchema: z.ZodType<T.AgentMeta> = z.object({
   depth: z.number().default(1).catch(1),
   reported_seq: nullableNum().catch(null),
   worktree: AgentWorktreeSchema.nullable().default(null).catch(null),
+  type: AgentTypeSchema.nullish().catch(null),
+  missing: arr(z.string()),
+  over: arr(z.string()),
 });
 
 /**
@@ -1205,6 +1263,10 @@ const RESULT_SCHEMAS: { [K in T.CommandType]: z.ZodType<T.CommandResults[K]> } =
   list_memories: z.object({ notes: arr(MemoryNoteSchema) }),
   save_memory: MemoryNoteSchema,
   delete_memory: empty,
+  list_agent_types: AgentTypesResultSchema,
+  save_agent_type: AgentTypeViewSchema,
+  delete_agent_type: empty,
+  trust_agent_type: AgentTypeViewSchema,
   terminal_open: TerminalInfoSchema,
   terminal_list: z.object({ terminals: arr(TerminalInfoSchema), shells: arr(z.object({ id: z.string(), label: str() })) }),
   terminal_attach: TerminalInfoSchema,
@@ -1254,6 +1316,10 @@ const RESULT_SCHEMAS: { [K in T.CommandType]: z.ZodType<T.CommandResults[K]> } =
   trust_mcp_server: z.object({ server: McpServerStatusSchema }),
   mcp_sign_in: z.object({ url: z.string() }),
   mcp_sign_out: empty,
+  list_mcp_context: ListMcpContextResultSchema,
+  get_mcp_prompt: z.object({ text: str(), attachments: arr(AttachmentMetaSchema), notes: arr(z.string()) }),
+  read_mcp_resource: z.object({ attachments: arr(AttachmentMetaSchema), notes: arr(z.string()) }),
+  complete_mcp_argument: z.object({ values: arr(z.string()) }),
   agent_worktree_diff: AgentWorktreeDiffSchema,
   resolve_agent_worktree: ResolveWorktreeResultSchema,
   set_agent_options: AgentOptionsSchema,
@@ -1399,6 +1465,10 @@ const COMMAND_SCHEMAS = {
   list_memories: z.object({ type: z.literal('list_memories') }),
   save_memory: z.object({ type: z.literal('save_memory'), project: nullable(z.string()), name: z.string(), description: z.string(), kind: MemoryKindSchema, text: z.string() }),
   delete_memory: z.object({ type: z.literal('delete_memory'), project: nullable(z.string()), name: z.string() }),
+  list_agent_types: z.object({ type: z.literal('list_agent_types'), project: nullable(z.string()) }),
+  save_agent_type: z.object({ type: z.literal('save_agent_type'), project: nullable(z.string()), replaces: nullable(z.string()), path: nullable(z.string()), agent_type: AgentTypeSchema }),
+  delete_agent_type: z.object({ type: z.literal('delete_agent_type'), project: nullable(z.string()), name: z.string(), path: nullable(z.string()) }),
+  trust_agent_type: z.object({ type: z.literal('trust_agent_type'), project: z.string(), name: z.string(), path: nullable(z.string()), allow: z.boolean().nullable(), fingerprint: nullable(z.string()) }),
   terminal_open: z.object({ type: z.literal('terminal_open'), session_id: sid, shell: nullable(z.string()), ...termSize }),
   terminal_list: z.object({ type: z.literal('terminal_list'), session_id: sid.nullable() }),
   terminal_attach: z.object({ type: z.literal('terminal_attach'), terminal_id: z.string(), ...termSize }),
@@ -1428,6 +1498,8 @@ const COMMAND_SCHEMAS = {
     model_filter: nullable(z.array(z.string())),
     curate_models: nullable(z.boolean()),
     discover_models: nullable(z.boolean()),
+    max_concurrent: nullable(z.number()),
+    requests_per_minute: nullable(z.number()),
     api_key: nullable(z.string()),
     force: z.boolean().optional(),
   }),
@@ -1515,9 +1587,30 @@ const COMMAND_SCHEMAS = {
   trust_mcp_server: z.object({ type: z.literal('trust_mcp_server'), project: z.string(), name: z.string(), allow: z.boolean().nullable(), fingerprint: nullable(z.string()) }),
   mcp_sign_in: z.object({ type: z.literal('mcp_sign_in'), name: z.string(), project: nullable(z.string()) }),
   mcp_sign_out: z.object({ type: z.literal('mcp_sign_out'), name: z.string(), project: nullable(z.string()) }),
+  list_mcp_context: z.object({ type: z.literal('list_mcp_context'), session_id: nullable(z.string()), cwd: nullable(z.string()) }),
+  get_mcp_prompt: z.object({
+    type: z.literal('get_mcp_prompt'),
+    session_id: nullable(z.string()),
+    cwd: nullable(z.string()),
+    server: z.string(),
+    name: z.string(),
+    arguments: z.record(z.string(), z.string()).optional(),
+  }),
+  read_mcp_resource: z.object({ type: z.literal('read_mcp_resource'), session_id: nullable(z.string()), cwd: nullable(z.string()), server: z.string(), uri: z.string() }),
+  complete_mcp_argument: z.object({
+    type: z.literal('complete_mcp_argument'),
+    session_id: nullable(z.string()),
+    cwd: nullable(z.string()),
+    server: z.string(),
+    prompt: nullable(z.string()),
+    template: nullable(z.string()),
+    argument: z.string(),
+    value: z.string(),
+    arguments: z.record(z.string(), z.string()).optional(),
+  }),
   agent_worktree_diff: z.object({ type: z.literal('agent_worktree_diff'), session_id: sid }),
   resolve_agent_worktree: z.object({ type: z.literal('resolve_agent_worktree'), session_id: sid, action: z.enum(['merge', 'keep', 'discard']) }),
-  set_agent_options: z.object({ type: z.literal('set_agent_options'), session_id: sid, worktrees: z.boolean().optional(), manager: z.boolean().optional() }),
+  set_agent_options: z.object({ type: z.literal('set_agent_options'), session_id: sid, worktrees: z.boolean().optional(), manager: z.boolean().optional(), models: z.array(z.string()).optional() }),
   get_agent_group: z.object({ type: z.literal('get_agent_group'), session_id: sid }),
 } satisfies { [K in T.CommandType]: z.ZodType<T.CommandOf<K>> };
 

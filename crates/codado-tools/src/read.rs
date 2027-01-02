@@ -52,9 +52,9 @@ fn schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "path": {"type": "string", "description": "File to read: absolute, or relative to the working directory"},
-            "offset": {"type": "integer", "minimum": 1, "description": "1-based line number to start from (default 1)"},
-            "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of lines to return (default 2000)"}
+            "path": {"type": "string", "description": "Absolute, or relative to the working directory"},
+            "offset": {"type": "integer", "minimum": 1, "description": "First line (default 1)"},
+            "limit": {"type": "integer", "minimum": 1, "description": "Lines to return (default 2000)"}
         },
         "required": ["path"],
         "additionalProperties": false
@@ -66,15 +66,9 @@ impl Tool for ReadTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "read".to_owned(),
-            description: "Read a file from the local filesystem. Text comes back with 1-based line numbers \
-                in `cat -n` style: the number right-aligned in 6 columns, then a tab, then the line. The \
-                number and tab are NOT part of the file; leave them out of edit's old_string. Returns up \
-                to 2000 lines per call starting at `offset` (default 1); lines longer than 2000 characters \
-                are cut. When more lines remain the output ends with a note giving the next offset. For \
-                large files, grep for the region you need first, then read it with offset/limit; prefer \
-                one larger read over many small ones. Images (PNG, JPEG, GIF, WebP, BMP) are shown to you \
-                directly when the model supports vision. Binary files are refused; list directories with \
-                the list tool."
+            description: "Read a file. Lines come as number, tab, line; the number and tab are not part of the file. \
+                Returns at most 2000 lines (each cut at 2000 characters) and says where to go on. Prefer one large read to \
+                many small ones. Images (PNG, JPEG, GIF, WebP, BMP) are shown to you. For a folder use list."
                 .to_owned(),
             parameters: schema(),
         }

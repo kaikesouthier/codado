@@ -3,6 +3,8 @@
 
 mod activity;
 mod actor;
+mod agent_models;
+mod agent_types;
 mod agents;
 mod catalog;
 mod checkpoints;
@@ -15,6 +17,7 @@ mod events;
 mod files;
 mod forks;
 mod handoff;
+mod gate;
 mod health;
 pub mod hub;
 mod jobs;
@@ -26,6 +29,7 @@ pub mod module;
 mod permissions;
 mod prompt;
 mod prompt_helper;
+mod quick_reply;
 mod resume;
 mod safety;
 mod server;
@@ -61,6 +65,8 @@ use tokio_util::sync::CancellationToken;
 pub const DEFAULT_HANDOFF_GRACE: Duration = Duration::from_secs(20);
 const DEFAULT_ACTOR_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// A merge into somebody's checkout gets this long to end before the daemon does.
+const MERGE_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub struct DaemonOptions {
     pub config: Config,
@@ -437,6 +443,7 @@ async fn supervise(s: Supervisor) -> anyhow::Result<()> {
         }
     }
     refresh.abort();
+    inner.agents.settle_merges(MERGE_TIMEOUT).await;
     inner.jobs.kill_all().await;
     inner.lsp.shutdown().await;
     if let Err(e) = inner.store.flush().await {

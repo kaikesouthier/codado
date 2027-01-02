@@ -7,6 +7,7 @@
  */
 import { agentFromMeta, agentOptionsFromMeta, compactionFromMeta, defaultWatchSettings, emptyUsageTotals, fileRewindsFromMeta, ProtocolError, watchFromMeta, WatchStatusSchema, withWatch } from '../protocol/schemas';
 import {
+  type AttachmentMeta,
   COMPACTION_META_KEY,
   FEATURE_ABORT_KEEP_AGENTS,
   FEATURE_CLIENT_MSG_ID,
@@ -61,6 +62,7 @@ import { relativeToCwd } from '../format';
 import { countDiff } from '../tools';
 import { fakeScreenshot } from './png';
 import { isMcpCommand, MockMcp } from './mcp';
+import { isAgentTypeCommand, MockAgentTypes } from './agentTypes';
 import { isMemoryCommand, MockMemory } from './memory';
 import { isTerminalCommand, MockTerminals } from './terminals';
 import { buildWorld, MOCK_PRESETS, mkSession, mockId, output, S1_LIVE_CONTINUATION, S1_LIVE_THINKING, type MockSessionState, type MockWorld, type Scenario } from './fixtures';
@@ -289,7 +291,7 @@ export class MockDaemon {
   private readonly rewinds = new Map<string, MockRewind>();
 
   constructor(options: MockDaemonOptions = {}) {
-    const scenario = (['main', 'empty', 'long', 'idle', 'permission', 'states', 'fresh'].includes(options.scenario ?? '') ? options.scenario : 'main') as Scenario;
+    const scenario = (['main', 'empty', 'long', 'idle', 'permission', 'states', 'fresh', 'quick'].includes(options.scenario ?? '') ? options.scenario : 'main') as Scenario;
     this.world = buildWorld(scenario, options.now ?? Date.now());
     this.startedAt = this.world.now - (3 * 24 + 4) * 3_600_000;
     this.appContainer = options.appContainer ?? null;
@@ -334,6 +336,7 @@ export class MockDaemon {
 
   /** The notes of the `memory` tool. */
   readonly memory = new MockMemory();
+  readonly agentTypes = new MockAgentTypes();
   /** The user's terminals (tests read `terminals.ran`). */
   readonly terminals = new MockTerminals(
     (ev) => this.defer(() => this.emit(ev)),
@@ -1099,9 +1102,15 @@ export class MockDaemon {
 
   private dispatch(cmd: Command): unknown {
     const w = this.world;
-    if (isMcpCommand(cmd)) return (this.mcp ??= new MockMcp((ev) => this.emit(ev), w.now)).handle(cmd);
+    if (isMcpCommand(cmd)) return (this.mcp ??= new MockMcp((ev) => this.emit(ev), w.now, (name, mime, text, source) => {
+      const bytes = new TextEncoder().encode(text);
+      const meta: AttachmentMeta = { id: mockId('att'), name, mime, size: bytes.byteLength, sha256: '', kind: { type: 'text' }, source_path: source };
+      w.attachments.set(meta.id, { meta, bytes: () => bytes });
+      return meta;
+    })).handle(cmd);
     if (isTerminalCommand(cmd)) return this.terminals.handle(cmd);
     if (isMemoryCommand(cmd)) return this.memory.handle(cmd);
+    if (isAgentTypeCommand(cmd)) return this.agentTypes.handle(cmd);
     switch (cmd.type) {
       case 'hello':
         return {
@@ -1127,6 +1136,7 @@ export class MockDaemon {
           },
           Date.now(),
         );
+        if (w.config.agent_models?.length) session.meta = { ...(session.meta as object), agent_options: { worktrees: false, manager: false, models: [...w.config.agent_models] } };
         w.sessions.set(session.id, { session, messages: [], permissions: [] });
         this.emit({ type: 'session_upserted', session: clone(session) });
         return clone(session);
@@ -1274,7 +1284,7 @@ export class MockDaemon {
           throw new ProtocolError({ code: 'stale', message: 'the settings changed since this change was made; read them again and retry' });
         // The daemon's allowlist (crates/codado-daemon/src/settings.rs `check_patch`).
         const p = cmd.patch as Record<string, unknown>;
-        const allowed = new Set(['ui', 'default_model', 'default_effort', 'permission_mode', 'resume_on_start', 'providers', 'search', 'desktop', 'browser', 'safety', 'lsp', 'memory']);
+        const allowed = new Set(['ui', 'default_model', 'default_effort', 'permission_mode', 'resume_on_start', 'quick_reply', 'providers', 'search', 'desktop', 'browser', 'safety', 'lsp', 'memory', 'agent_models']);
         for (const k of Object.keys(p)) if (!allowed.has(k)) throw new ProtocolError({ code: 'forbidden_field', message: `${k} cannot be changed from a client; edit config.toml by hand` });
         checkDesktopPatch(p.desktop);
         checkBrowserPatch(p.browser);
@@ -1283,11 +1293,17 @@ export class MockDaemon {
         for (const [id, entry] of Object.entries((p.providers ?? {}) as Record<string, Record<string, unknown> | null>)) {
           if (!w.config.providers[id]) throw new ProtocolError({ code: 'forbidden_field', message: `provider ${id} is not configured` });
           for (const f of Object.keys(entry ?? {}))
-            if (!['model_filter', 'curate_models', 'discover_models'].includes(f)) throw new ProtocolError({ code: 'forbidden_field', message: `providers.${id}.${f} cannot be changed from a client` });
+            if (!['model_filter', 'curate_models', 'discover_models', 'context_sizes'].includes(f)) throw new ProtocolError({ code: 'forbidden_field', message: `providers.${id}.${f} cannot be changed from a client` });
         }
         if (typeof p.default_model === 'string' && !w.config.providers[p.default_model.split('/')[0]!]) throw new ProtocolError({ code: 'invalid', message: 'default_model must name a configured provider' });
         w.config = mergePatch(clone(w.config) as unknown as JsonValue, cmd.patch as unknown as JsonValue, DEFAULT_CONFIG_FIELDS as unknown as JsonValue) as unknown as ConfigView;
         w.config.revision = (w.config.revision ?? 0) + 1;
+        for (const [id, entry] of Object.entries((p.providers ?? {}) as Record<string, { context_sizes?: Record<string, number | null> } | null>))
+          for (const [model, size] of Object.entries(entry?.context_sizes ?? {})) {
+            const m = w.models.find((x) => x.provider === id && x.id === model);
+            if (m?.context_source) Object.assign(m, { context_window: size ?? 131_072, context_source: size ? 'user' : 'assumed' });
+            this.emit({ type: 'models_updated', count: w.models.length });
+          }
         this.emit({ type: 'config_updated', config: clone(w.config) });
         return { config: clone(w.config) };
       }
@@ -1497,6 +1513,8 @@ export class MockDaemon {
           discover_models: true,
           model_filter: [],
           curate_models: true,
+          max_concurrent: null,
+          requests_per_minute: null,
           has_api_key: cmd.api_key !== null,
           api_key_hint: cmd.api_key ? `…${cmd.api_key.slice(-4)}` : null,
         };
@@ -1539,6 +1557,8 @@ export class MockDaemon {
           model_filter: cmd.model_filter ?? prov.model_filter,
           curate_models: cmd.curate_models ?? prov.curate_models,
           discover_models: cmd.discover_models ?? prov.discover_models,
+          max_concurrent: (cmd.max_concurrent ?? prov.max_concurrent) || null,
+          requests_per_minute: (cmd.requests_per_minute ?? prov.requests_per_minute) || null,
           api_key_env: moved ? `${cmd.id.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_API_KEY_2` : prov.api_key_env,
           has_api_key: hasKey,
           api_key_hint: cmd.api_key ? `…${cmd.api_key.slice(-4)}` : hasKey ? prov.api_key_hint : null,
@@ -1789,7 +1809,7 @@ export class MockDaemon {
       case 'set_agent_options': {
         const st = this.state(cmd.session_id);
         const prev = agentOptionsFromMeta(st.session.meta);
-        const opts = { worktrees: cmd.worktrees ?? prev.worktrees, manager: cmd.manager ?? prev.manager };
+        const opts = { worktrees: cmd.worktrees ?? prev.worktrees, manager: cmd.manager ?? prev.manager, models: cmd.models ?? prev.models ?? [] };
         const meta = st.session.meta && typeof st.session.meta === 'object' && !Array.isArray(st.session.meta) ? { ...st.session.meta } : {};
         meta.agent_options = opts;
         st.session.meta = meta;
@@ -2115,6 +2135,8 @@ const DEFAULT_CONFIG_FIELDS = {
   default_effort: 'high',
   permission_mode: 'ask_writes',
   resume_on_start: true,
+  quick_reply: true,
+  agent_models: [],
   ui: { collapse_reasoning: true, fps: 60, mouse: true, inline_images: true, theme: 'dark', font_size: 14, notifications: true },
   search: { mode: 'all', order: ['serper', 'deepseek', 'brave', 'tavily', 'exa', 'searxng'], disabled: ['duckduckgo'], max_results: 8, cache_minutes: 15, searxng_url: '' },
   desktop: { enabled: false, deny_apps: [], allow_apps: [], signal: 'turn', whole_screen: true },

@@ -75,6 +75,12 @@ pub trait Provider: Send + Sync {
         profile::ReasoningRoundtrip::Always
     }
 
+    /// Whether a request may say `tool_choice: "none"` (`ChatRequest::extra`) beside its tools: the
+    /// model then answers in text. False where it is undocumented or refused.
+    fn accepts_tool_choice_none(&self) -> bool {
+        false
+    }
+
     /// Starts a streaming completion. Retries (429/5xx/network) happen inside, before the first
     /// byte, and are reported as `StreamEvent::Retrying`. The stream ends after `Finish` (or an
     /// error). Dropping the stream or cancelling the token aborts the HTTP request promptly.

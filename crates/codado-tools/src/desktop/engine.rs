@@ -77,11 +77,10 @@ pub struct Seen {
 }
 
 /// A crop refers to the full image, so it is sent only while the full image is surely among the
-/// images the model's requests carry: the daemon's converter sends the latest 20 images within
-/// 20 MiB of base64 (`MAX_REQUEST_IMAGES`, `REQUEST_IMAGE_BUDGET`). Every image since the call
+/// images the model's requests carry: the daemon's converter sends at least the latest 10 images within
+/// 10 MiB of base64 (half of `MAX_REQUEST_IMAGES` and `REQUEST_IMAGE_BUDGET`, see `plan_images`). Every image since the call
 /// that took the full image counts, whatever tool attached it (the full image, zooms, crops,
-/// other tools' images), the crop included: at most half of each limit, so the full image also
-/// outlasts the next several images.
+/// other tools' images), the crop included.
 pub const CROP_IMAGES: u64 = 10;
 /// See [`CROP_IMAGES`].
 pub const CROP_IMAGE_BYTES: u64 = 10 << 20;

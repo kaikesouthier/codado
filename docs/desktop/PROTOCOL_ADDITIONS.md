@@ -157,16 +157,17 @@ the dependent UI instead of breaking it.
 ## Security rules for these commands (from docs/security/SECURITY_REVIEW.md, WP9/WP10)
 
 - **update_config field allowlist.** Accept only: `ui.*`, `default_model`, `default_effort`,
-  `permission_mode`, `resume_on_start`, `providers.<id>.{model_filter, curate_models,
+  `permission_mode`, `resume_on_start`, `quick_reply`, `providers.<id>.{model_filter, curate_models,
   discover_models}`. Reject (error `forbidden_field`): `base_url`, `headers`, `api_key`,
   `api_key_env`, `shell.*`, adding or removing providers, `limits.*`. Those require editing
   config.toml by hand; Settings offers an "Open config file" button (native opener, Tauri side).
   Providers are added, changed and removed with `add_provider`, `update_provider` and
   `remove_provider`, under the rules below.
 - **update_provider.** `{ "type": "update_provider", "id", "base_url"?, "headers"?: { name: value |
-  null }, "model_filter"?, "curate_models"?, "discover_models"?, "api_key"?, "force"? }` →
+  null }, "model_filter"?, "curate_models"?, "discover_models"?, "max_concurrent"?,
+  "requests_per_minute"?, "api_key"?, "force"? }` →
   `{ provider, updated, test: TestProviderResult | null, key_cleared }`. Fields left out stay as
-  they are; `headers` is a merge-patch (values are write-only, like keys). The address follows
+  they are; 0 removes one of the two limits; `headers` is a merge-patch (values are write-only, like keys). The address follows
   `add_provider`'s rules. Nothing the provider has reaches a different origin (scheme, host or
   port): the entry gets a new key variable, picked like `add_provider`'s (empty, unless it is the
   preset's or built-in provider's own variable on that service's own address), the in-memory key

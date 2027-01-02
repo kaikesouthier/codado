@@ -362,11 +362,15 @@ impl StreamTranslator {
             let api = ApiError::from_value(&value);
             self.last_error_code = api.code.clone();
             self.last_error_status = api.status;
+            let limited = api.is_rate_limit();
             let mut message = if api.message.is_empty() { snippet(data, 500) } else { api.message };
             if let Some(code) = &api.code
                 && !message.contains(code.as_str())
             {
                 message = format!("{message} (code {code})");
+            }
+            if limited {
+                return Err(ProviderError::Http { status: 429, code: api.code, message, retry_after: None });
             }
             return Err(ProviderError::Stream(message));
         }
@@ -804,10 +808,24 @@ pub(crate) struct ApiError {
     pub code: Option<String>,
     /// A numeric `code` that looks like an HTTP status (OpenRouter mid-stream errors).
     pub status: Option<u16>,
+    /// The error's `type` (`rate_limit_error`, ...).
+    pub kind: Option<String>,
     pub message: String,
 }
 
 impl ApiError {
+    /// Whether it says, by its status, code or type (never its words alone), what an HTTP 429
+    /// says: too many requests. Sent inside an answer that began with 200 it is still one.
+    pub(crate) fn is_rate_limit(&self) -> bool {
+        match self.code.as_deref().and_then(crate::error::business_code_retryable) {
+            Some(true) => return self.code.as_deref() == Some("1302"),
+            Some(false) => return false,
+            None => {}
+        }
+        let named = |s: &Option<String>| matches!(s.as_deref(), Some("429" | "rate_limit" | "rate_limited" | "rate_limit_error" | "rate_limit_exceeded" | "too_many_requests"));
+        self.status == Some(429) || named(&self.code) || named(&self.kind)
+    }
+
     pub(crate) fn from_value(v: &Value) -> Self {
         let (code, message) = error_from_value(v);
         let inner = v.get("error").unwrap_or(v);
@@ -827,7 +845,8 @@ impl ApiError {
         } else {
             code
         };
-        Self { code, status, message }
+        let kind = inner.get("type").and_then(Value::as_str).map(str::to_owned);
+        Self { code, status, kind, message }
     }
 }
 
@@ -1658,6 +1677,28 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(t.last_error_code(), Some("502"));
+    }
+
+    #[test]
+    fn a_rate_limit_inside_an_answer_is_a_429() {
+        let error = |json: &str| StreamTranslator::new(TranslateOptions::default()).push_data(json, &mut VecDeque::new()).unwrap_err();
+        for json in [
+            r#"{"error":{"code":429,"message":"Provider returned error"}}"#,
+            r#"{"error":{"code":"1302","message":"too many requests at once"}}"#,
+            r#"{"error":{"type":"rate_limit_error","message":"slow down"}}"#,
+            r#"{"error":{"code":"rate_limit_exceeded","message":"slow down"}}"#,
+        ] {
+            let e = error(json);
+            assert!(e.status() == Some(429) && e.is_outage(), "{json}: {e:?}");
+        }
+        for json in [
+            r#"{"error":{"code":502,"message":"upstream said 429"}}"#,
+            r#"{"error":{"message":"rate limit, maybe"}}"#,
+            r#"{"error":{"code":"1305","message":"overloaded"}}"#,
+            r#"{"error":{"code":"1308","type":"rate_limit_error","message":"your plan is used up"}}"#,
+        ] {
+            assert!(matches!(error(json), ProviderError::Stream(_)), "{json}");
+        }
     }
 
     #[test]

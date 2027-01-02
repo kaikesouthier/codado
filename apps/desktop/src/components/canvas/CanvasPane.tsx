@@ -15,7 +15,7 @@ import { IconButton, Lightbox, Menu, Segmented, Tooltip, cx } from '../common';
 import { clampPaneWidth, readPaneWidth, savePaneWidth } from '../browser/paneState';
 import { ResizeHandle } from '../browser/BrowserPane';
 import { draftKey } from '../composer/send';
-import { useDesigns, type Design, type DesignLook, type DesignShot } from './canvasState';
+import { useDesigns, usePickedDesign, type Design, type DesignLook, type DesignShot } from './canvasState';
 
 /** How often the live page's files are looked at for changes. */
 const POLL_MS = 700;
@@ -87,12 +87,8 @@ export interface CanvasPaneProps {
 export function CanvasPane({ sessionId, onClose, reserve }: CanvasPaneProps) {
   const cwd = useSession(sessionId)?.cwd ?? null;
   const designs = useDesigns(sessionId);
-  const [picked, setPicked] = useState<string | null>(null);
-  const design = designs.find((d) => d.path === picked) ?? designs[0];
+  const [design, setPicked] = usePickedDesign(sessionId, designs);
   const latest = design?.looks[design.looks.length - 1];
-  // The agent looked at another design: show that one.
-  const newest = designs[0]?.looks[designs[0].looks.length - 1]?.callId;
-  useEffect(() => setPicked(null), [newest]);
 
   const [width, setWidth] = useState(readPaneWidth);
   const [size, setSize] = useState<string | null>(null);
@@ -197,7 +193,7 @@ export function CanvasPane({ sessionId, onClose, reserve }: CanvasPaneProps) {
           <X size={15} strokeWidth={1.75} />
         </IconButton>
       </div>
-      {design && latest ? (
+      {design && (latest || live.url) ? (
         <>
           <div className="flex shrink-0 items-center gap-2 overflow-x-auto px-3 py-2">
             <Segmented label="Window size" value={shown} onChange={setSize} items={offered.map((s) => ({ value: s, label: sizeLabel(s) }))} />
@@ -211,7 +207,7 @@ export function CanvasPane({ sessionId, onClose, reserve }: CanvasPaneProps) {
             {(scale, height) =>
               live.url && !old ? (
                 <LivePage key={live.url} url={live.url} version={live.version} frame={frameOf(shown, latest)} scale={scale} height={height} pointing={pointing} onPicked={onPicked} onStop={() => setPointing(false)} onEscape={() => setLarge(false)} />
-              ) : (
+              ) : !latest ? null : (
                 <Pictures look={old ?? latest} size={shown} width={frameOf(shown, latest).width * scale} />
               )
             }
@@ -221,7 +217,7 @@ export function CanvasPane({ sessionId, onClose, reserve }: CanvasPaneProps) {
       ) : (
         <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 p-8 text-center text-sm text-fg-2">
           <Palette size={20} strokeWidth={1.5} aria-hidden className="text-fg-3" />
-          <p className="max-w-64">Ask for a page, a poster, a logo or a screen. It shows here while the agent works on it.</p>
+          <p className="max-w-64">{design ? (live.tried ? "This file can't be shown here: it is gone, or outside the session's folder." : 'Opening…') : "Ask for a page, a poster, a logo or a screen. It shows here while the agent works on it."}</p>
         </div>
       )}
     </aside>
@@ -229,17 +225,21 @@ export function CanvasPane({ sessionId, onClose, reserve }: CanvasPaneProps) {
 }
 
 /** The live page's address, and a version that changes with its files. */
-function useLivePage(design: Design | undefined, cwd: string | null, reloads: number): { url: string | null; version: string } {
+function useLivePage(design: Design | undefined, cwd: string | null, reloads: number): { url: string | null; version: string; tried: boolean } {
   const path = design && !isAddress(design.path) ? design.path : null;
   const [page, setPage] = useState<{ path: string; url: string; version: number } | null>(null);
+  const [tried, setTried] = useState<string | null>(null);
   useEffect(() => {
     const show = getBridge().canvasShow;
-    if (!path || !cwd || !show) return setPage(null);
+    if (!path || !cwd || !show) {
+      setTried(path);
+      return setPage(null);
+    }
     let on = true;
     show(path, cwd).then(
       (r) => on && setPage(r && { path, ...r }),
       () => on && setPage(null),
-    );
+    ).finally(() => on && setTried(path));
     return () => {
       on = false;
     };
@@ -263,7 +263,7 @@ function useLivePage(design: Design | undefined, cwd: string | null, reloads: nu
     }, POLL_MS);
     return () => clearInterval(timer);
   }, [url]);
-  return { url, version: `${reloads}.${page?.version ?? 0}` };
+  return { url, version: `${reloads}.${page?.version ?? 0}`, tried: tried === path };
 }
 
 /** The area the design sits in; measures itself and says how large to draw it. */

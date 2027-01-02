@@ -116,6 +116,8 @@ const BUILTIN: &[&str] = &[
 /// read). `untrusted` is what the call's own check found (a shell command that fetches).
 pub(crate) fn brings_untrusted_content(tool: &str, targets: Option<&[PathBuf]>, cwd: &Path, input: &Value, untrusted: bool) -> bool {
     match tool {
+        // codado's own text.
+        "browser" if input.get("guide").and_then(Value::as_bool) == Some(true) => false,
         "webfetch" | "web_search" | "browser" | "git" | "job_output" | "terminal" | "agent_read" | "agent_wait" => true,
         "shell" => untrusted,
         // An agent's report comes back in the result only when the call waits for it.

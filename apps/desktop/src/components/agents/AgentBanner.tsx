@@ -1,6 +1,6 @@
 import { ArrowLeft, Bot } from 'lucide-react';
 import { useAgent, useSession } from '@/lib/api';
-import { agentKindLabel } from '@/lib/agents';
+import { agentRemarks, agentTypeLabel } from '@/lib/agents';
 import type { SessionId } from '@/lib/protocol/types';
 import { openAgent } from './agentUi';
 
@@ -15,7 +15,8 @@ export function AgentBanner({ sessionId }: { sessionId: SessionId }) {
   const parent = useSession(session?.parent_id);
   if (!session || !agent) return null;
   const parentTitle = parent?.title || (parent ? 'Untitled' : 'a session that is gone');
-  const kind = agentKindLabel(agent.kind);
+  const kind = agentTypeLabel(agent);
+  const remarks = agentRemarks(agent).join(' · ');
   const pid = parent?.id;
   return (
     <div
@@ -47,6 +48,11 @@ export function AgentBanner({ sessionId }: { sessionId: SessionId }) {
         </span>
         <span className="shrink-0">{kind}</span>
         {agent.spawned_by === 'user' ? <span className="shrink-0">· started by you</span> : null}
+        {remarks ? (
+          <span className="min-w-0 truncate text-warn" title={remarks}>
+            · {remarks}
+          </span>
+        ) : null}
       </span>
       <span className="flex-1" />
       {pid ? (

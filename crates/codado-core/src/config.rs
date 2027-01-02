@@ -10,9 +10,15 @@ use std::collections::BTreeMap;
 pub struct Config {
     pub default_model: ModelRef,
     pub default_effort: Effort,
+    /// The models a new chat's agents may use (docs/TEAMS_PLAN.md). Empty: the chat's own model, or
+    /// any the lead names.
+    pub agent_models: Vec<ModelRef>,
     pub permission_mode: PermissionMode,
     /// Continue sessions that were running when the daemon stopped.
     pub resume_on_start: bool,
+    /// A message sent while a turn runs gets a short answer at once, from one small extra request
+    /// beside the turn (docs/QUICK_REPLY.md).
+    pub quick_reply: bool,
     pub providers: BTreeMap<String, ProviderConfig>,
     pub shell: ShellConfig,
     pub limits: Limits,
@@ -44,6 +50,23 @@ pub struct Config {
     pub checkpoints: CheckpointsConfig,
     /// The notes sessions keep for later ones (the `memory` tool, docs/MEMORY_PLAN.md).
     pub memory: MemoryConfig,
+    /// SSH from the agents' commands (docs/SHARED_SSH_PLAN.md). A config.toml setting only.
+    pub ssh: SshConfig,
+}
+
+/// `[ssh]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SshConfig {
+    /// `ssh`, `scp`, `plink` and `pscp` in an agent's command run over one connection per server, kept open and
+    /// shared by every agent. Off: each command connects for itself.
+    pub share: bool,
+}
+
+impl Default for SshConfig {
+    fn default() -> Self {
+        Self { share: true }
+    }
 }
 
 /// `[memory]`.
@@ -94,8 +117,10 @@ impl Default for Config {
         Self {
             default_model: ModelRef::new("deepseek", "deepseek-flash"),
             default_effort: Effort::High,
+            agent_models: Vec::new(),
             permission_mode: PermissionMode::AskWrites,
             resume_on_start: true,
+            quick_reply: true,
             providers,
             shell: ShellConfig::default(),
             limits: Limits::default(),
@@ -111,6 +136,7 @@ impl Default for Config {
             lsp: LspConfig::default(),
             checkpoints: CheckpointsConfig::default(),
             memory: MemoryConfig::default(),
+            ssh: SshConfig::default(),
         }
     }
 }
@@ -175,6 +201,10 @@ pub struct ProviderConfig {
     pub idle_timeout_secs: u64,
     /// Extra or overriding model entries for this provider.
     pub models: Vec<ModelInfo>,
+    /// Context sizes (tokens) the user gave for models whose provider does not tell them, by model
+    /// id. What the provider does tell wins.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub context_sizes: BTreeMap<String, u64>,
     /// Fetch the live model list from the provider's `GET /models`.
     pub discover_models: bool,
     /// When non-empty, only discovered models whose id matches one of these substrings are kept
@@ -183,6 +213,13 @@ pub struct ProviderConfig {
     /// Hide noise from discovered lists: `:batch`/`:free` variants, `~` aliases, dated
     /// snapshots, expired and tool-less models, and versions superseded within a family.
     pub curate_models: bool,
+    /// The most requests at once, all sessions and agents together; the others wait their turn.
+    /// `None` (or 0): no limit but what the provider's own refusals teach.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_concurrent: Option<u32>,
+    /// The most requests in any 60 seconds. `None` (or 0): no limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requests_per_minute: Option<u32>,
 }
 
 // A stray `{:?}` of a config (log line, error chain, panic message) must never print a credential:
@@ -203,9 +240,12 @@ impl std::fmt::Debug for ProviderConfig {
             .field("connect_timeout_secs", &self.connect_timeout_secs)
             .field("idle_timeout_secs", &self.idle_timeout_secs)
             .field("models", &self.models)
+            .field("context_sizes", &self.context_sizes)
             .field("discover_models", &self.discover_models)
             .field("model_filter", &self.model_filter)
             .field("curate_models", &self.curate_models)
+            .field("max_concurrent", &self.max_concurrent)
+            .field("requests_per_minute", &self.requests_per_minute)
             .finish()
     }
 }
@@ -241,6 +281,7 @@ fn redact_url(raw: &str) -> String {
 impl Default for ProviderConfig {
     fn default() -> Self {
         Self {
+            context_sizes: BTreeMap::new(),
             profile: ProfileKind::OpenaiCompat,
             preset: None,
             base_url: String::new(),
@@ -254,6 +295,8 @@ impl Default for ProviderConfig {
             discover_models: true,
             model_filter: Vec::new(),
             curate_models: true,
+            max_concurrent: None,
+            requests_per_minute: None,
         }
     }
 }
@@ -647,8 +690,11 @@ impl Default for UiConfig {
 pub struct ConfigView {
     pub default_model: ModelRef,
     pub default_effort: Effort,
+    /// Always sent: a client knows from it that the daemon can keep such lists.
+    pub agent_models: Vec<ModelRef>,
     pub permission_mode: PermissionMode,
     pub resume_on_start: bool,
+    pub quick_reply: bool,
     pub providers: BTreeMap<String, ProviderConfigView>,
     pub shell: ShellConfig,
     pub limits: Limits,
@@ -666,6 +712,8 @@ pub struct ConfigView {
     pub checkpoints: CheckpointsConfig,
     #[serde(default)]
     pub memory: MemoryConfig,
+    #[serde(default)]
+    pub ssh: SshConfig,
     /// Counts the changes of the configuration in effect since the daemon started (a client's
     /// change, or a hand edit of config.toml the daemon reloaded). `update_config` with
     /// `base_revision` is refused (`stale`) once it moved on, so a list built from an older copy
@@ -756,6 +804,9 @@ pub struct ProviderConfigView {
     pub discover_models: bool,
     pub model_filter: Vec<String>,
     pub curate_models: bool,
+    /// Sent as null when not set: a client that gets neither field talks to a daemon without limits.
+    pub max_concurrent: Option<u32>,
+    pub requests_per_minute: Option<u32>,
     pub has_api_key: bool,
     pub api_key_hint: Option<String>,
 }
@@ -784,6 +835,8 @@ impl ProviderConfigView {
             discover_models: p.discover_models,
             model_filter: p.model_filter.clone(),
             curate_models: p.curate_models,
+            max_concurrent: p.max_concurrent,
+            requests_per_minute: p.requests_per_minute,
             has_api_key: key.has_api_key,
             api_key_hint: key.api_key_hint,
         }
@@ -797,8 +850,10 @@ impl ConfigView {
         Self {
             default_model: config.default_model.clone(),
             default_effort: config.default_effort,
+            agent_models: config.agent_models.clone(),
             permission_mode: config.permission_mode,
             resume_on_start: config.resume_on_start,
+            quick_reply: config.quick_reply,
             providers: config
                 .providers
                 .iter()
@@ -817,6 +872,7 @@ impl ConfigView {
             lsp: config.lsp.redacted(),
             checkpoints: config.checkpoints.clone(),
             memory: config.memory.clone(),
+            ssh: config.ssh.clone(),
             revision: 0,
             notices: Vec::new(),
         }
@@ -919,12 +975,24 @@ mod tests {
         assert!(serde_json::from_value::<UiConfig>(serde_json::json!({"theme": "neon"})).is_err());
     }
 
+    /// How a client tells a daemon that would save a limit from one that would not.
+    #[test]
+    fn config_view_says_that_a_limit_is_not_set() {
+        let mut config = Config::default();
+        config.providers.insert("custom".into(), ProviderConfig::default());
+        let view = serde_json::to_value(ConfigView::new(&config, |_, _| KeyStatus::default())).unwrap();
+        let custom = view["providers"]["custom"].as_object().unwrap();
+        assert!(custom["max_concurrent"].is_null() && custom["requests_per_minute"].is_null(), "{custom:?}");
+    }
+
     #[test]
     fn config_view_never_carries_credentials() {
         let mut config = Config::default();
         let mut p = ProviderConfig {
             base_url: "https://user:pw-secret@gw.example/v1?key=q-secret#f-secret".into(),
             api_key: Some("sk-live-key-secret".into()),
+            max_concurrent: Some(4),
+            requests_per_minute: Some(60),
             ..ProviderConfig::default()
         };
         p.headers.insert("X-Api-Key".into(), "hdr-secret".into());

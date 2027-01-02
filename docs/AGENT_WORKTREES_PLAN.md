@@ -99,7 +99,7 @@ The error says why and that `task` without `worktree` runs the agent in the lead
 Its report gains one line: the branch, commits on it, files changed (+/−) and uncommitted files,
 against where it started (`base`, or `carried_commit`). The lead and the user then decide:
 
-- **Merge** (`agent_merge { agent_id }`, desktop Merge, TUI `/worktree merge`): codado records the
+- **Merge** (`agent_merge`, desktop Merge, TUI `/worktree merge`): codado records the
   agent's uncommitted work on its branch as a snapshot commit (like `git stash`: plumbing, no hooks),
   then runs `git merge --no-ff --no-gpg-sign` of the branch in the lead's checkout (on whatever
   branch is checked out there now). Refused with nothing changed when the branch changes files
@@ -117,7 +117,20 @@ against where it started (`base`, or `carried_commit`). The lead and the user th
   agent later removes the worktree but keeps the branch.
 - **Discard:** the worktree is removed and the branch deleted (asks: the work is lost).
 
+`agent_merge` takes one agent (`agent_id`), several (`agent_ids`) or all of them (`all: "finished"`: the
+session's own agents that are done, and whose own agents are, with a worktree that is still open; a kept one is
+only taken by name). One after another in the order they finished, a line each; a conflict or refusal is
+reported and the others go on (the same reason for several agents is said once). The user is asked once, with the branches listed; an agent that finishes after the
+question is not taken along. How to merge is said once for all: at the end of `agent_wait`, and in the report of the
+last agent to finish.
+
+A branch somebody merged by hand, with nothing new since, is not merged again: Merge says so and removes the worktree
+and the branch, also while the checkout has staged changes or is mid-merge; not on a detached `HEAD`.
+
 Merge and Discard wait for the agent: they are refused while it runs (stop it first); Keep is not.
+Into one checkout they go one at a time, whoever asks (an agent, the app, the TUI).
+One that has begun goes on to its end and is recorded, even when the turn that asked is stopped; a daemon that
+stops waits for it (20 s at most). `carry_changes` reads the lead's files between merges, never during one.
 A merged or discarded agent can no longer be continued (`agent_send` says why): its folder is gone.
 
 `agent_merge` is mutating: it asks in the ask modes, runs in `auto`, is refused read-only. Agents

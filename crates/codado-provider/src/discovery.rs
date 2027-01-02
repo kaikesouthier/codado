@@ -661,6 +661,7 @@ fn merge_with_builtin(provider_id: &str, d: DiscoveredModel, builtin: &[ModelInf
         effort_levels: d.effort_levels.unwrap_or_else(|| base.effort_levels.clone()),
         pricing: d.pricing.or(base.pricing),
         source: "discovered".to_owned(),
+        context_source: if d.context_window.is_some() { None } else { base.context_source },
     }
 }
 

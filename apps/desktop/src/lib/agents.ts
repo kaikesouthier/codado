@@ -53,6 +53,19 @@ export function agentKindLabel(kind: AgentKind): string {
   return kind === 'unknown' ? 'agent' : kind;
 }
 
+/** Its type's name, or the plain kind. */
+export function agentTypeLabel(meta: Pick<AgentMeta, 'kind' | 'type'> | null | undefined): string {
+  return meta?.type?.name || agentKindLabel(meta?.kind ?? 'unknown');
+}
+
+/** What to know about an agent's report: parts it lacks, limits it passed. Empty when all is well. */
+export function agentRemarks(meta: Pick<AgentMeta, 'missing' | 'over'> | null | undefined): string[] {
+  const out: string[] = [];
+  if (meta?.missing?.length) out.push(`Report incomplete: no ${meta.missing.join(', ')}`);
+  if (meta?.over?.length) out.push(`Past its limits: ${meta.over.join(', ')}`);
+  return out;
+}
+
 /** What the agent is called: its description, else its session title. */
 export function agentName(s: Pick<Session, 'title' | 'parent_id' | 'meta'>): string {
   return agentMetaOf(s)?.description.trim() || s.title.trim() || 'Agent';
@@ -88,6 +101,11 @@ export const AGENT_STATE_LABEL: Record<AgentState, string> = {
   unknown: 'Unknown',
 };
 
+/** A turn whose request waits because its provider takes no more for now (the daemon's request gate). */
+export function waitsForProvider(a: SessionActivity | null | undefined): boolean {
+  return a?.kind === 'waiting' && a.title === 'for the provider';
+}
+
 /** What a running agent does right now, from its `session_activity` ("Search · retry in crates/"). */
 export function agentActivityText(a: SessionActivity | null | undefined): string | null {
   if (!a) return null;
@@ -100,7 +118,8 @@ export function agentActivityText(a: SessionActivity | null | undefined): string
     case 'text':
       return 'Writing';
     case 'waiting':
-      return a.title === 'for a free place' ? 'Waiting for a free place' : 'Waiting for the model';
+      if (a.title === 'for a free place') return 'Waiting for a free place';
+      return waitsForProvider(a) ? 'Waiting: the provider is busy' : 'Waiting for the model';
     default:
       return null;
   }

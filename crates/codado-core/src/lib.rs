@@ -1,6 +1,7 @@
 //! Shared types for every codado crate. The only I/O here is in [`paths`]: where codado keeps its
 //! files and how the owner-only directories among them are created.
 
+pub mod agent_type;
 pub mod blob;
 pub mod chat;
 pub mod config;

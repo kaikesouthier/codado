@@ -44,8 +44,8 @@ fn schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "url": {"type": "string", "description": "http:// or https:// URL to fetch"},
-            "max_chars": {"type": "integer", "minimum": 100, "maximum": 100000, "description": "Maximum characters of text to return (default 20000)"}
+            "url": {"type": "string"},
+            "max_chars": {"type": "integer", "minimum": 100, "maximum": 100000, "description": "Default 20000"}
         },
         "required": ["url"],
         "additionalProperties": false
@@ -101,11 +101,8 @@ impl Tool for WebFetchTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "webfetch".to_owned(),
-            description: "Fetch a web page or file over http(s) with GET and return it as text: HTML is converted \
-                to plain text (links become numbered references listed at the end), JSON and other text \
-                formats are returned as-is. Returns at most max_chars characters (default 20000, max 100000). \
-                30-second timeout, 5 MB download limit; binary content such as images or PDFs is refused. \
-                Only public internet hosts can be fetched, and the user is asked before each new host."
+            description: "Fetch a public web page or text file (GET) as plain text, its links numbered and listed at the end. Not \
+                for images, PDFs or anything over 5 MB."
                 .to_owned(),
             parameters: schema(),
         }
